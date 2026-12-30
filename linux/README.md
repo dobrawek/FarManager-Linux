@@ -28,7 +28,7 @@ The read-only far-preview tool exercises the POSIX backend and ncursesw
 terminal in two independent directory views. It is a diagnostic harness.
 The original Far panel and console classes are not linked yet. Use arrows
 to select a directory, Enter to open it, Backspace to go up, Tab to switch,
-r to reload and F10 or q to exit. Paths resolve to their physical locations.
+Home/End or PgUp/PgDn to jump, Ctrl+R or r to reload and F10 or q to exit. Paths resolve to their physical locations.
 Control and zero-width characters appear as question marks.
 
 Both tools use a Linux subset of os::fs::enum_files with Far's original
@@ -51,3 +51,17 @@ Generated files belong under bin/. The build creates source symlinks in
 bin/src so quoted includes can resolve Linux headers before Windows ones.
 Shared headers still come directly from upstream. If an interface changes,
 adapt the Linux layer and rerun the tests.
+
+
+## Screen integration
+
+Both views derive from the original ScreenObject in far/scrobj.cpp.
+Far handles positioning, visibility and redraw. The preview supplies the
+directory layout and calls ProcessKey with upstream Manager::Key objects.
+Terminal commands map to a subset of Far key codes. Input records model
+key presses only. They are internal C++ data, without Windows ABI compatibility.
+
+The terminal adapter uses ncursesw to save regions. Full window management,
+shadows and the original FileList are still pending. The linker drops unused
+shadow methods. The preview uses ownerless views and rejects requests for
+window-manager refresh.

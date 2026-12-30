@@ -23,6 +23,7 @@ with tempfile.TemporaryDirectory() as root:
     left = Path(root, "left")
     right = Path(root, "right")
     (left / "alpha").mkdir(parents=True)
+    (left / "alpha" / "inside-first").touch()
     (left / "żółć").mkdir()
     (left / "żółć" / "inside-left").touch()
     (right / "child").mkdir(parents=True)
@@ -35,6 +36,10 @@ with tempfile.TemporaryDirectory() as root:
                             stdout=slave, stderr=slave, env=dict(os.environ, TERM="xterm-256color"))
     try:
         expect("name?[31m")
+        os.write(master, b"\x1b[F\x1b[H\r")
+        expect("inside-first")
+        os.write(master, b"\x7f")
+        expect("alpha")
         os.write(master, b"\x1b[B\r")
         expect("inside-left")
         os.write(master, b"\x7f")

@@ -1,20 +1,24 @@
 ﻿#include "platform.fs.hpp"
-#include "../console/terminal.hpp"
+#include "../console/input.hpp"
 
 #include <clocale>
 #include <iostream>
 
 namespace fs = std::filesystem;
 using terminal::color;
-using terminal::key;
+
 
 static bool directory(const os::fs::find_data& Entry)
 {
 	return Entry.Attributes & FILE_ATTRIBUTE_DIRECTORY;
 }
 
-struct listing
+struct listing final: ScreenObject
 {
+	explicit listing(const terminal::session& Output): ScreenObject(nullptr), Screen(Output) {}
+
+	const terminal::session& Screen;
+	bool Active{};
 	fs::path Path;
 	std::vector<os::fs::find_data> Entries;
 	size_t Index{};
@@ -52,22 +56,46 @@ struct listing
 		}
 	}
 
-	void handle(key Key)
+	bool ProcessKey(const Manager::Key& Key) override
 	{
-		if (Key == key::up && Index)
-			--Index;
-		if (Key == key::down && Index + 1 < Entries.size())
-			++Index;
-		if (Key == key::enter && !Entries.empty() && directory(Entries[Index]))
-			load(Path / os::fs::native_path(Entries[Index].FileName));
-		if (Key == key::parent)
-			load(Path.parent_path());
-		if (Key == key::refresh)
-			load(Path);
+		const auto Last = Entries.empty()? 0 : Entries.size() - 1;
+		const auto Page = static_cast<size_t>(std::max(1, ObjHeight() - 2));
+		switch (Key())
+		{
+		case KEY_UP: if (Index) --Index; break;
+		case KEY_DOWN: if (Index < Last) ++Index; break;
+		case KEY_HOME: Index = 0; break;
+		case KEY_END: Index = Last; break;
+		case KEY_PGUP: Index -= std::min(Index, Page); break;
+		case KEY_PGDN: Index += std::min(Last - Index, Page); break;
+		case KEY_ENTER:
+			if (!Entries.empty() && directory(Entries[Index]))
+				load(Path / os::fs::native_path(Entries[Index].FileName));
+			break;
+		case KEY_BS: load(Path.parent_path()); break;
+		case KEY_CTRLR: load(Path); break;
+		default: return false;
+		}
+		return true;
 	}
 
-	void draw(const terminal::session& Screen, int X, int Width, int Rows, bool Active) const
+	void present(rectangle Area, bool Focused)
 	{
+		Active = Focused;
+		if (GetPosition() != Area)
+			SetPosition(Area);
+		if (IsVisible())
+			Redraw();
+		else
+			Show();
+	}
+
+private:
+	void DisplayObject() override
+	{
+		const auto X = GetPosition().left;
+		const auto Width = ObjWidth();
+		const auto Rows = ObjHeight() - 2;
 		Screen.line({ X, 0 }, Width, (Active? L"> " : L"  ") + os::fs::decode(Path.c_str()).value(),
 			Active? color::selected : color::title);
 		const auto First = Index / Rows * Rows;
@@ -79,7 +107,7 @@ struct listing
 				Label = (directory(Entries[I])? L"/ " : L"  ") + Entries[I].FileName;
 			Screen.line({ X, Y + 1 }, Width, Label, Active && I == Index && !Label.empty()? color::selected : color::normal);
 		}
-		Screen.line({ X, Rows + 1 }, Width, Status.empty()? std::to_wstring(Entries.size()) + L" entries" : Status, color::title);
+		Screen.line({ X, Rows + 1 }, Width, Status.empty()? std::to_wstring(Entries.size()) + (Entries.size() == 1? L" entry" : L" entries") : Status, color::title);
 	}
 };
 
@@ -87,40 +115,40 @@ int main(int argc, char** argv)
 {
 	if (argc > 3 || !std::setlocale(LC_CTYPE, "C.UTF-8"))
 		return 2;
-	listing Lists[2];
-	for (int I = 0; I < 2; ++I)
-	{
-		Lists[I].load(argc > I + 1? argv[I + 1] : ".");
-		if (Lists[I].Path.empty())
-		{
-			std::cerr << "Cannot open initial directory\n";
-			return 1;
-		}
-	}
-
 	try
 	{
 		terminal::session Screen;
+		listing Lists[]{ listing(Screen), listing(Screen) };
+		for (int I = 0; I < 2; ++I)
+		{
+			Lists[I].load(argc > I + 1? argv[I + 1] : ".");
+			if (Lists[I].Path.empty())
+				throw std::runtime_error("Cannot open initial directory");
+		}
 		int Active = 0;
 		for (;;)
 		{
 			const auto Size = Screen.begin_frame();
-			if (Size.x < 32 || Size.y < 5)
+			if (Size.x < 32 || Size.y < 5 || Size.x > 32767 || Size.y > 32767)
+			{
+				for (auto& List: Lists)
+					List.Hide();
 				Screen.line({ 0, 0 }, Size.x, L"Resize terminal");
+			}
 			else
 			{
 				const int Half = Size.x / 2;
-				Lists[0].draw(Screen, 0, Half - 1, Size.y - 3, Active == 0);
-				Lists[1].draw(Screen, Half, Size.x - Half, Size.y - 3, Active == 1);
+				Lists[0].present({ 0, 0, Half - 2, Size.y - 2 }, Active == 0);
+				Lists[1].present({ Half, 0, Size.x - 1, Size.y - 2 }, Active == 1);
 				Screen.line({ 0, Size.y - 1 }, Size.x, L"Tab switch   ↑↓ move   Enter open   Backspace up   r reload   F10/q exit", color::selected);
 			}
-			const auto Key = Screen.read();
-			if (Key == key::quit)
+			const auto Key = far_key(Screen.read());
+			if (Key() == KEY_F10)
 				break;
-			if (Key == key::toggle)
+			if (Key() == KEY_TAB)
 				Active ^= 1;
-			else
-				Lists[Active].handle(Key);
+			else if (Lists[Active].IsVisible())
+				Lists[Active].ProcessKey(Key);
 		}
 	}
 	catch (const std::exception& Error)

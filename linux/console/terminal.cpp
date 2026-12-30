@@ -20,6 +20,8 @@ namespace terminal
 		set_escdelay(50);
 		define_key("\033[A", KEY_UP);
 		define_key("\033[B", KEY_DOWN);
+		define_key("\033[H", KEY_HOME);
+		define_key("\033[F", KEY_END);
 		if (has_colors())
 		{
 			start_color();
@@ -69,10 +71,14 @@ namespace terminal
 		{
 		case KEY_UP: return key::up;
 		case KEY_DOWN: return key::down;
+		case KEY_HOME: return key::home;
+		case KEY_END: return key::end;
+		case KEY_PPAGE: return key::page_up;
+		case KEY_NPAGE: return key::page_down;
 		case KEY_ENTER: case '\n': case '\r': return key::enter;
 		case KEY_BACKSPACE: case 127: case 8: return key::parent;
 		case '\t': return key::toggle;
-		case 'r': return key::refresh;
+		case 18: case 'r': return key::refresh;
 		case ERR: case 3: case 27: case 'q': case KEY_F(10): return key::quit;
 		default: return key::other;
 		}

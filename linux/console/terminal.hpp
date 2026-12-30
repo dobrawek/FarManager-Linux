@@ -4,7 +4,7 @@
 
 namespace terminal
 {
-	enum class key { up, down, enter, parent, toggle, quit, refresh, other };
+	enum class key { up, down, home, end, page_up, page_down, enter, parent, toggle, quit, refresh, other };
 	enum class color { normal = 1, selected, title };
 
 	class session
