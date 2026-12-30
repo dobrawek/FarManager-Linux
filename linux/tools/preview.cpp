@@ -24,7 +24,8 @@ struct listing final: ScreenObject
 	size_t Index{};
 	string Status;
 
-	void load(const fs::path& Target)
+	// Selects the entry called Name or, if there is none, the one nearest to Fallback.
+	void load(const fs::path& Target, const string& Name = {}, size_t Fallback = 0)
 	{
 		try
 		{
@@ -45,15 +46,24 @@ struct listing final: ScreenObject
 					return directory(A);
 				return A.FileName < B.FileName;
 			});
+			// Name may refer to the current Entries, so look it up before replacing them.
+			const auto Found = std::ranges::find(Items, Name, &os::fs::find_data::FileName);
+			Index = Found != Items.end()?
+				static_cast<size_t>(Found - Items.begin()) :
+				std::min(Fallback, Items.empty()? 0 : Items.size() - 1);
 			Path = Next;
 			Entries = std::move(Items);
-			Index = 0;
 			Status = Files.skipped()? L"Skipped entries: " + std::to_wstring(Files.skipped()) : L"";
 		}
 		catch (const fs::filesystem_error& Error)
 		{
 			Status = os::fs::decode(Error.code().message().c_str()).value_or(L"Cannot read directory");
 		}
+	}
+
+	void reload()
+	{
+		load(Path, Entries.empty()? string{} : Entries[Index].FileName, Index);
 	}
 
 	bool ProcessKey(const Manager::Key& Key) override
@@ -72,8 +82,13 @@ struct listing final: ScreenObject
 			if (!Entries.empty() && directory(Entries[Index]))
 				load(Path / os::fs::native_path(Entries[Index].FileName));
 			break;
-		case KEY_BS: load(Path.parent_path()); break;
-		case KEY_CTRLR: load(Path); break;
+		case KEY_BS:
+			if (Path.has_relative_path())
+				load(Path.parent_path(), os::fs::decode(Path.filename().c_str()).value_or(L""));
+			else
+				reload();
+			break;
+		case KEY_CTRLR: reload(); break;
 		default: return false;
 		}
 		return true;
