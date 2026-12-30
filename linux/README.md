@@ -30,11 +30,16 @@ The original Far panel and console classes are not linked yet. Use arrows
 to select a directory, Enter to open it, Backspace to go up, Tab to switch,
 Home/End or PgUp/PgDn to jump, Ctrl+R or r to reload and F10 or q to exit.
 Press F1 or ? for keyboard help in a terminal of at least 32 × 8 cells.
-Paths resolve to their physical locations.
+Paths resolve to their physical locations. Backspace selects the directory
+you just left. Refresh keeps the selected name when possible. For files,
+the footer shows logical size and allocated bytes on disk.
 Control and zero-width characters appear as question marks.
 
 Both tools use a Linux subset of os::fs::enum_files with Far's original
-enumerator and CmpName. FileSize covers regular files. Attributes currently
+enumerator and CmpName. FileSize covers regular files.
+AllocationSizeRaw reports allocated bytes, FileId is the inode number
+and LastWriteTime uses nanoseconds since the Unix epoch, clamped to the
+signed 64-bit range. Attributes currently
 report directories and symbolic links. Unreadable metadata and invalid
 UTF-8 names are counted and skipped. far-mask takes a basename mask
 without slashes and prints matching names verbatim, including control

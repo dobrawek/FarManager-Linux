@@ -123,7 +123,19 @@ private:
 				Label = (directory(Entries[I])? L"/ " : L"  ") + Entries[I].FileName;
 			Screen.line({ X, Y + 1 }, Width, Label, Active && I == Index && !Label.empty()? color::selected : color::normal);
 		}
-		Screen.line({ X, Rows + 1 }, Width, Status.empty()? std::to_wstring(Entries.size()) + (Entries.size() == 1? L" entry" : L" entries") : Status, color::title);
+		Screen.line({ X, Rows + 1 }, Width, footer(), color::title);
+	}
+
+	string footer() const
+	{
+		if (!Status.empty())
+			return Status;
+		if (Entries.empty() || directory(Entries[Index]))
+			return std::to_wstring(Entries.size()) + (Entries.size() == 1? L" entry" : L" entries");
+
+		const auto& File = Entries[Index];
+		return std::to_wstring(File.FileSize) + L" B | " +
+			std::to_wstring(File.AllocationSizeRaw) + L" B on disk";
 	}
 };
 

@@ -24,7 +24,8 @@ with tempfile.TemporaryDirectory() as root:
     left = Path(root, "left")
     right = Path(root, "right")
     (left / "alpha").mkdir(parents=True)
-    (left / "alpha" / "inside-first").touch()
+    first = left / "alpha" / "inside-first"
+    first.write_bytes(b"x" * 12345)
     (left / "żółć").mkdir()
     (left / "żółć" / "inside-left").touch()
     (right / "child").mkdir(parents=True)
@@ -44,7 +45,7 @@ with tempfile.TemporaryDirectory() as root:
         expect("Any key to close")
         os.write(master, b"\x1b")
         os.write(master, b"\x1b[F\x1b[H\r")
-        expect("inside-first")
+        expect(f"12345 B | {first.stat().st_blocks * 512} B on disk")
         os.write(master, b"\x7f")
         expect("alpha")
         os.write(master, b"\x1b[B\r")
