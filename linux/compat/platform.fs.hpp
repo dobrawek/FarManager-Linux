@@ -1,5 +1,7 @@
 ﻿#pragma once
 
+#include <chrono>
+#include <ctime>
 #include <filesystem>
 #include <utility>
 #include "common/enumerator.hpp"
@@ -13,7 +15,10 @@ namespace os::fs
 	struct find_data
 	{
 		string FileName;
+		std::chrono::sys_time<std::chrono::nanoseconds> LastWriteTime{};
 		unsigned long long FileSize{};
+		unsigned long long AllocationSizeRaw{};
+		unsigned long long FileId{};
 		DWORD Attributes{};
 	};
 
@@ -37,4 +42,6 @@ namespace os::fs
 
 	std::optional<string> decode(const char* Text);
 	std::filesystem::path native_path(string_view Text);
+	// Saturates if the value is not representable in 64-bit nanoseconds.
+	std::chrono::sys_time<std::chrono::nanoseconds> to_sys_time(const timespec& Time);
 }

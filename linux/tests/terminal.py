@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -28,6 +29,9 @@ with tempfile.TemporaryDirectory() as root:
     (left / "żółć" / "inside-left").touch()
     (right / "child").mkdir(parents=True)
     (right / "child" / "inside-right").touch()
+    for name, marker in [("nest", "opened-2"), ("omega", "opened-3")]:
+        (right / name).mkdir()
+        (right / name / marker).touch()
     (left / "name\x1b[31m").touch()
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (24, 120))
@@ -55,6 +59,49 @@ with tempfile.TemporaryDirectory() as root:
             termios.tcsetwinsize(slave, size)
             proc.send_signal(signal.SIGWINCH)
             expect(label)
+
+        # Selection is checked by what Enter opens. Wait for each listing before the
+        # next key: curses skips frames while input is pending and only sends changed
+        # cells, so awaited names must not share letters with the text they replace.
+        os.write(master, b"\x7f")
+        expect("nest")
+        os.write(master, b"\x1b[F\r")
+        expect("opened-3")
+
+        # Going up selects the directory we came from.
+        os.write(master, b"\x7f")
+        expect("nest")
+        os.write(master, b"\r")
+        expect("opened-3")
+        os.write(master, b"\x7f")
+        expect("nest")
+
+        # Reload follows the name even though a new entry shifts its index.
+        (right / "born").mkdir()
+        os.write(master, b"r")
+        expect("born")
+        os.write(master, b"\r")
+        expect("opened-3")
+        os.write(master, b"\x7f")
+        expect("born")
+
+        # Reload after deleting the selected last entry falls back to the new last one.
+        shutil.rmtree(right / "omega")
+        (right / "born").rmdir()
+        (right / "fresh").mkdir()
+        os.write(master, b"r")
+        expect("fresh")
+        os.write(master, b"\r")
+        expect("opened-2")
+
+        # Going up from a deleted directory falls back to the first entry.
+        shutil.rmtree(right / "nest")
+        (right / "child" / "landed").touch()
+        os.write(master, b"\x7f")
+        expect("fresh")
+        os.write(master, b"\r")
+        expect("landed")
+
         os.write(master, b"q")
         assert proc.wait(timeout=3) == 0
         assert original == termios.tcgetattr(slave)

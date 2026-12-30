@@ -1,6 +1,7 @@
 ﻿#include "platform.fs.hpp"
 #include "processname.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <cwchar>
 #include <sys/stat.h>
@@ -21,6 +22,16 @@ namespace os::fs
 	std::filesystem::path native_path(string_view Text)
 	{
 		return std::filesystem::path(std::u32string(Text.begin(), Text.end()));
+	}
+
+	std::chrono::sys_time<std::chrono::nanoseconds> to_sys_time(const timespec& Time)
+	{
+		using std::chrono::nanoseconds;
+		const auto Count = std::clamp<__int128>(
+			static_cast<__int128>(Time.tv_sec) * 1'000'000'000 + Time.tv_nsec,
+			nanoseconds::min().count(),
+			nanoseconds::max().count());
+		return std::chrono::sys_time<nanoseconds>(nanoseconds(static_cast<nanoseconds::rep>(Count)));
 	}
 
 	enum_files::enum_files(string_view Object, bool ScanSymlink):
@@ -71,6 +82,10 @@ namespace os::fs
 			if (S_ISDIR(Info.st_mode))
 				Value.Attributes |= FILE_ATTRIBUTE_DIRECTORY;
 			Value.FileSize = S_ISREG(Info.st_mode)? Info.st_size : 0;
+			// st_blocks is in 512-byte units, regardless of st_blksize.
+			Value.AllocationSizeRaw = static_cast<unsigned long long>(Info.st_blocks) * 512;
+			Value.FileId = Info.st_ino;
+			Value.LastWriteTime = to_sys_time(Info.st_mtim);
 			return true;
 		}
 		return false;
