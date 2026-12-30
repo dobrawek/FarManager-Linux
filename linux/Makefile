@@ -29,7 +29,7 @@ bin/far-mask: prepare
 
 check: all
 	$(CXX) $(FLAGS) -c "$(CATCH).cpp" -o bin/catch.o
-	$(CXX) $(NATIVE) -DENABLE_TESTS $(SOURCES) platform/names.cpp platform/fs.cpp tests/core.cpp \
+	$(CXX) $(NATIVE) -DENABLE_TESTS $(SOURCES) platform/names.cpp platform/fs.cpp platform/filesystemwatcher.cpp tests/core.cpp \
 		$(UI) tests/screen.cpp bin/catch.o $(LDFLAGS) $(LDLIBS) $(UI_LIBS) -o bin/core-test
 	./bin/core-test
 	sh tests/mask.sh
@@ -40,5 +40,5 @@ bin/scrobj.o bin/savescr.o: bin/%.o: prepare
 	$(CXX) $(NATIVE) -include compat/screen/ui.hpp -c bin/src/$*.cpp -o $@
 
 bin/far-preview: bin/scrobj.o bin/savescr.o
-	$(CXX) $(NATIVE) bin/src/processname.cpp platform/names.cpp platform/fs.cpp \
+	$(CXX) $(NATIVE) bin/src/processname.cpp platform/names.cpp platform/fs.cpp platform/filesystemwatcher.cpp \
 		$(UI) tools/preview.cpp $(LDFLAGS) $(LDLIBS) $(UI_LIBS) -o $@

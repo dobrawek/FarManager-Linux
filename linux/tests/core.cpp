@@ -1,4 +1,5 @@
 ﻿#include "testing.hpp"
+#include "filesystemwatcher.hpp"
 #include "namelist.hpp"
 #include "platform.fs.hpp"
 #include "processname.hpp"
@@ -10,6 +11,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <system_error>
@@ -71,6 +73,25 @@ TEST_CASE("POSIX directory enumeration")
 
 namespace
 {
+	struct temp_directory
+	{
+		std::filesystem::path Path;
+
+		temp_directory()
+		{
+			std::string Template = "bin/far-test.XXXXXX";
+			if (!mkdtemp(Template.data()))
+				throw std::system_error(errno, std::generic_category(), "mkdtemp");
+			Path = Template;
+		}
+
+		~temp_directory()
+		{
+			std::error_code Error;
+			std::filesystem::remove_all(Path, Error);
+		}
+	};
+
 	void check_metadata(const os::fs::find_data& Item, const struct stat& Info)
 	{
 		REQUIRE(Item.FileId == Info.st_ino);
@@ -105,25 +126,7 @@ TEST_CASE("POSIX time conversion")
 
 TEST_CASE("POSIX file metadata")
 {
-	struct temp_directory
-	{
-		std::filesystem::path Path;
-
-		temp_directory()
-		{
-			std::string Template = "bin/metadata-test.XXXXXX";
-			if (!mkdtemp(Template.data()))
-				throw std::system_error(errno, std::generic_category(), "mkdtemp");
-			Path = Template;
-		}
-
-		~temp_directory()
-		{
-			std::error_code Error;
-			std::filesystem::remove_all(Path, Error);
-		}
-	}
-	const Directory;
+	const temp_directory Directory;
 
 	const auto File = Directory.Path / "file";
 	const auto Link = Directory.Path / "link";
@@ -168,4 +171,171 @@ TEST_CASE("POSIX file metadata")
 	check_metadata(Find(Link, false), LinkInfo);
 	// A broken link falls back to its own metadata.
 	check_metadata(Find(Broken, true), BrokenInfo);
+}
+
+namespace
+{
+	string wide(const std::filesystem::path& Path)
+	{
+		return os::fs::decode(Path.c_str()).value();
+	}
+
+	void write_file(const std::filesystem::path& Path)
+	{
+		std::ofstream File(Path);
+		File << "data";
+		File.close();
+		REQUIRE(File.good());
+	}
+
+	// Events are coalesced and reported exactly once.
+	void check_changed(FileSystemWatcher& Watcher)
+	{
+		REQUIRE(Watcher.changed());
+		REQUIRE_FALSE(Watcher.changed());
+	}
+}
+
+TEST_CASE("Directory monitoring")
+{
+	const temp_directory Directory;
+	const auto File = Directory.Path / "file";
+	const auto Renamed = Directory.Path / "renamed";
+
+	FileSystemWatcher Watcher({}, wide(Directory.Path));
+	REQUIRE_FALSE(Watcher.changed());
+
+	write_file(File);
+	write_file(Directory.Path / "another");
+	check_changed(Watcher);
+
+	write_file(File);
+	check_changed(Watcher);
+
+	REQUIRE(chmod(File.c_str(), 0400) == 0);
+	check_changed(Watcher);
+
+	std::filesystem::rename(File, Renamed);
+	check_changed(Watcher);
+
+	REQUIRE(std::filesystem::remove(Renamed));
+	check_changed(Watcher);
+
+	// Already active
+	Watcher.restart_if_needed();
+	REQUIRE_FALSE(Watcher.changed());
+}
+
+TEST_CASE("Directory monitoring: unavailable")
+{
+	const temp_directory Directory;
+	const auto Target = Directory.Path / os::fs::native_path(L"żółć");
+
+	const string Invalid(1, static_cast<wchar_t>(0xD800));
+	FileSystemWatcher InvalidWatcher({}, Invalid);
+	InvalidWatcher.restart_if_needed();
+	REQUIRE_FALSE(InvalidWatcher.changed());
+
+	FileSystemWatcher Watcher({}, wide(Directory.Path) + L"/żółć");
+	REQUIRE_FALSE(Watcher.changed());
+
+	// Not a directory
+	write_file(Target);
+	Watcher.restart_if_needed();
+	REQUIRE_FALSE(Watcher.changed());
+
+	REQUIRE(std::filesystem::remove(Target));
+	REQUIRE(std::filesystem::create_directory(Target));
+	Watcher.restart_if_needed();
+	check_changed(Watcher);
+
+	write_file(Target / "file");
+	check_changed(Watcher);
+}
+
+TEST_CASE("Directory monitoring: deleted or moved")
+{
+	const temp_directory Directory;
+	const auto Target = Directory.Path / "target";
+	const auto Moved = Directory.Path / "moved";
+	REQUIRE(std::filesystem::create_directory(Target));
+
+	FileSystemWatcher Watcher({}, wide(Target));
+
+	SECTION("Deleted")
+	{
+		REQUIRE(std::filesystem::remove(Target));
+		check_changed(Watcher);
+	}
+
+	SECTION("Moved")
+	{
+		std::filesystem::rename(Target, Moved);
+		check_changed(Watcher);
+		write_file(Moved / "file");
+		REQUIRE_FALSE(Watcher.changed());
+	}
+
+	Watcher.restart_if_needed();
+	REQUIRE_FALSE(Watcher.changed());
+
+	REQUIRE(std::filesystem::create_directory(Target));
+	Watcher.restart_if_needed();
+	check_changed(Watcher);
+
+	write_file(Target / "file");
+	check_changed(Watcher);
+}
+
+TEST_CASE("Directory monitoring: queue overflow")
+{
+	size_t Limit{};
+	if (!(std::ifstream("/proc/sys/fs/inotify/max_queued_events") >> Limit) || !Limit || Limit > 65536)
+		SKIP("The inotify queue limit is unknown or too large");
+
+	const temp_directory Directory;
+	const auto Target = Directory.Path / "target";
+	const auto Moved = Directory.Path / "moved";
+	REQUIRE(std::filesystem::create_directory(Target));
+	const std::filesystem::path Files[]{ Target / "a", Target / "b" };
+	for (const auto& File: Files)
+		write_file(File);
+
+	FileSystemWatcher Watcher({}, wide(Target));
+
+	// Alternate the files, since the kernel merges identical consecutive events.
+	auto Succeeded = true;
+	for (size_t I = 0; I <= Limit; ++I)
+		Succeeded = !chmod(Files[I % 2].c_str(), 0600) && Succeeded;
+	REQUIRE(Succeeded);
+
+	// A large queue may take more than one call to drain.
+	const auto Drain = [&]
+	{
+		REQUIRE(Watcher.changed());
+		auto Pending = true;
+		for (int I = 0; Pending && I < 16; ++I)
+			Pending = Watcher.changed();
+		REQUIRE_FALSE(Pending);
+	};
+
+	SECTION("Same directory")
+	{
+		Drain();
+	}
+
+	SECTION("Replaced directory")
+	{
+		// The queue is full, so IN_MOVE_SELF is lost.
+		std::filesystem::rename(Target, Moved);
+		REQUIRE(std::filesystem::create_directory(Target));
+		Drain();
+
+		write_file(Moved / "a");
+		REQUIRE_FALSE(Watcher.changed());
+	}
+
+	// Active without an explicit restart
+	write_file(Target / "a");
+	check_changed(Watcher);
 }
