@@ -1,11 +1,12 @@
 ﻿#pragma once
 
 #include "common/2d/point.hpp"
+#include "screen/plugin.hpp"
 
 namespace terminal
 {
-	enum class key { up, down, home, end, page_up, page_down, enter, parent, toggle, quit, refresh, other };
-	enum class color { normal = 1, selected, title };
+	enum class key { up, down, home, end, page_up, page_down, enter, parent, toggle, help, quit, refresh, other };
+	using color = FarColor;
 
 	class session
 	{

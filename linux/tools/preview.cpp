@@ -1,5 +1,6 @@
 ﻿#include "platform.fs.hpp"
 #include "../console/input.hpp"
+#include "screen/console.hpp"
 
 #include <clocale>
 #include <iostream>
@@ -111,6 +112,36 @@ private:
 	}
 };
 
+class help_box final: public ScreenObjectWithShadow
+{
+public:
+	explicit help_box(const terminal::session& Output): ScreenObjectWithShadow(nullptr), Screen(Output)
+	{
+		SetRestoreScreenMode(true);
+	}
+
+private:
+	void DisplayObject() override
+	{
+		const auto Area = GetPosition();
+		const string_view Lines[]{
+			L" Far Manager Linux preview",
+			L" Arrows    Select entry",
+			L" Enter     Open directory",
+			L" Backspace Parent directory",
+			L" Tab       Switch panel",
+			L" Ctrl+R    Reload",
+			L" Any key to close"
+		};
+		for (int I = 0; I < ObjHeight(); ++I)
+			Screen.line({ Area.left, Area.top + I }, ObjWidth(), Lines[I],
+				I == 0 || I == ObjHeight() - 1? color::selected : color::normal);
+		Shadow();
+	}
+
+	const terminal::session& Screen;
+};
+
 int main(int argc, char** argv)
 {
 	if (argc > 3 || !std::setlocale(LC_CTYPE, "C.UTF-8"))
@@ -140,12 +171,23 @@ int main(int argc, char** argv)
 				const int Half = Size.x / 2;
 				Lists[0].present({ 0, 0, Half - 2, Size.y - 2 }, Active == 0);
 				Lists[1].present({ Half, 0, Size.x - 1, Size.y - 2 }, Active == 1);
-				Screen.line({ 0, Size.y - 1 }, Size.x, L"Tab switch   ↑↓ move   Enter open   Backspace up   r reload   F10/q exit", color::selected);
+				Screen.line({ 0, Size.y - 1 }, Size.x, L"F1 Help   Tab switch   ↑↓ move   Enter open   Backspace up   r reload   F10/q exit", color::selected);
 			}
 			const auto Key = far_key(Screen.read());
 			if (Key() == KEY_F10)
 				break;
-			if (Key() == KEY_TAB)
+			if (Key() == KEY_F1 && Lists[Active].IsVisible() && Size.y >= 8)
+			{
+				help_box Help(Screen);
+				const auto X = (Size.x - 30) / 2;
+				const auto Y = (Size.y - 8) / 2;
+				Help.SetPosition({ X, Y, X + 27, Y + 6 });
+				Help.Show();
+				Screen.read();
+				Help.Hide();
+				console.Commit();
+			}
+			else if (Key() == KEY_TAB)
 				Active ^= 1;
 			else if (Lists[Active].IsVisible())
 				Lists[Active].ProcessKey(Key);

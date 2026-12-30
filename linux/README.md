@@ -28,7 +28,9 @@ The read-only far-preview tool exercises the POSIX backend and ncursesw
 terminal in two independent directory views. It is a diagnostic harness.
 The original Far panel and console classes are not linked yet. Use arrows
 to select a directory, Enter to open it, Backspace to go up, Tab to switch,
-Home/End or PgUp/PgDn to jump, Ctrl+R or r to reload and F10 or q to exit. Paths resolve to their physical locations.
+Home/End or PgUp/PgDn to jump, Ctrl+R or r to reload and F10 or q to exit.
+Press F1 or ? for keyboard help in a terminal of at least 32 × 8 cells.
+Paths resolve to their physical locations.
 Control and zero-width characters appear as question marks.
 
 Both tools use a Linux subset of os::fs::enum_files with Far's original
@@ -61,7 +63,9 @@ directory layout and calls ProcessKey with upstream Manager::Key objects.
 Terminal commands map to a subset of Far key codes. Input records model
 key presses only. They are internal C++ data, without Windows ABI compatibility.
 
-The terminal adapter uses ncursesw to save regions. Full window management,
-shadows and the original FileList are still pending. The linker drops unused
-shadow methods. The preview uses ownerless views and rejects requests for
-window-manager refresh.
+The original SaveScreen and ScreenObjectWithShadow classes handle the
+help overlay. The Linux backend stores text, attributes and cursor state
+in memory and renders the visible cells through ncursesw. Restoring an
+area after a resize clips it to the new viewport. The preview uses a
+small internal color palette. Full window management and the original
+FileList remain pending.

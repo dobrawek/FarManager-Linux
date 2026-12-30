@@ -28,6 +28,7 @@ Manager::Key far_key(terminal::key Key)
 	case key::parent: return Event(KEY_BS, VK_BACK, L'\b');
 	case key::toggle: return Event(KEY_TAB, VK_TAB, L'\t');
 	case key::refresh: return Event(KEY_CTRLR, 'R', 18, LEFT_CTRL_PRESSED);
+	case key::help: return Event(KEY_F1, VK_F1);
 	case key::quit: return Event(KEY_F10, VK_F10);
 	case key::other: return {};
 	}

@@ -36,6 +36,9 @@ with tempfile.TemporaryDirectory() as root:
                             stdout=slave, stderr=slave, env=dict(os.environ, TERM="xterm-256color"))
     try:
         expect("name?[31m")
+        os.write(master, b"\x1bOP")
+        expect("Any key to close")
+        os.write(master, b"\x1b")
         os.write(master, b"\x1b[F\x1b[H\r")
         expect("inside-first")
         os.write(master, b"\x7f")
@@ -46,6 +49,8 @@ with tempfile.TemporaryDirectory() as root:
         expect("alpha")
         os.write(master, b"\t\r")
         expect("inside-right")
+        os.write(master, b"?")
+        expect("Any key to close")
         for size, label in [((3, 25), "Resize terminal"), ((20, 100), "inside-right")]:
             termios.tcsetwinsize(slave, size)
             proc.send_signal(signal.SIGWINCH)
