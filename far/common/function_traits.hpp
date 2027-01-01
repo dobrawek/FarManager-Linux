@@ -76,6 +76,10 @@ struct function_traits<result(args...), void>: detail::function_traits_impl<resu
 template<typename result, typename... args>
 struct function_traits<result(*)(args...), void>: detail::function_traits_impl<result, void, args...> {};
 
+// E.g. C library functions in glibc
+template<typename result, typename... args>
+struct function_traits<result(*)(args...) noexcept, void>: detail::function_traits_impl<result, void, args...> {};
+
 template<typename T>
 struct function_traits<
 	T,

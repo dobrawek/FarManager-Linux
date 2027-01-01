@@ -48,6 +48,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 //----------------------------------------------------------------------------
 
+#ifdef _WIN32
 template<>
 struct formattable<SYSTEMTIME>
 {
@@ -64,9 +65,11 @@ struct formattable<SYSTEMTIME>
 		);
 	}
 };
+#endif
 
 namespace os::chrono
 {
+#ifdef _WIN32
 	nt_clock::time_point nt_clock::now() noexcept
 	{
 		static const auto Get = imports.GetSystemTimePreciseAsFileTime? imports.GetSystemTimePreciseAsFileTime : GetSystemTimeAsFileTime;
@@ -75,6 +78,7 @@ namespace os::chrono
 		Get(&Time);
 		return from_filetime(Time);
 	}
+#endif
 
 	static constexpr nt_clock::duration posix_shift()
 	{
@@ -121,6 +125,12 @@ namespace os::chrono
 		return Duration / 1_hns;
 	}
 
+	uint16_t time::milliseconds() const
+	{
+		return static_cast<uint16_t>(Hectonanoseconds / (1ms / 1_hns));
+	}
+
+#ifdef _WIN32
 	static time make_time(SYSTEMTIME const Time)
 	{
 		return
@@ -147,11 +157,6 @@ namespace os::chrono
 			.wSecond = Time.Seconds,
 			.wMilliseconds = Time.milliseconds(),
 		};
-	}
-
-	uint16_t time::milliseconds() const
-	{
-		return static_cast<uint16_t>(Hectonanoseconds / (1ms / 1_hns));
 	}
 
 	utc_time now_utc()
@@ -320,6 +325,143 @@ namespace os::chrono
 		});
 		return Value;
 	}
+#else
+	nt_clock::time_point nt_clock::now() noexcept
+	{
+		timespec Time{};
+		if (clock_gettime(CLOCK_REALTIME, &Time) != 0)
+			Time = { .tv_sec = std::time({}), .tv_nsec = 0 }; // Seconds are better than nothing
+
+		return from_time_t(Time.tv_sec) + hectonanoseconds(Time.tv_nsec / 100);
+	}
+
+	// The same range as in FILETIME
+	static constexpr auto max_time = std::numeric_limits<int64_t>::max();
+
+	static time make_time(tm const& Tm, time_point const TimePoint)
+	{
+		return
+		{
+			.Year = static_cast<uint16_t>(Tm.tm_year + 1900),
+			.Month = static_cast<uint8_t>(Tm.tm_mon + 1),
+			.Day = static_cast<uint8_t>(Tm.tm_mday),
+			.Hours = static_cast<uint8_t>(Tm.tm_hour),
+			.Minutes = static_cast<uint8_t>(Tm.tm_min),
+			.Seconds = static_cast<uint8_t>(Tm.tm_sec),
+			.Hectonanoseconds = static_cast<uint32_t>(TimePoint.time_since_epoch() % 1s / 1_hns),
+		};
+	}
+
+	static bool timepoint_to_time(time_point const TimePoint, time& Time, decltype(gmtime_r) const Convert)
+	{
+		if (TimePoint.time_since_epoch().count() > static_cast<unsigned long long>(max_time))
+			return false;
+
+		// Not to_time_t: the durations are unsigned and the dates before 1970 are valid
+		const auto PosixTime = static_cast<std::time_t>(TimePoint.time_since_epoch() / 1s) - static_cast<std::time_t>(posix_shift() / 1s);
+
+		tm Tm;
+		if (!Convert(&PosixTime, &Tm))
+			return false;
+
+		Time = make_time(Tm, TimePoint);
+		return true;
+	}
+
+	static bool time_to_timepoint(time const& Time, time_point& TimePoint, decltype(timegm) const Convert)
+	{
+		const tm Source
+		{
+			.tm_sec = Time.Seconds,
+			.tm_min = Time.Minutes,
+			.tm_hour = Time.Hours,
+			.tm_mday = Time.Day,
+			.tm_mon = Time.Month - 1,
+			.tm_year = Time.Year - 1900,
+			.tm_isdst = -1,
+		};
+
+		// timegm and mktime silently normalise invalid values, e.g. 32 Jan -> 1 Feb
+		auto Normalised = Source;
+		timegm(&Normalised);
+
+		if (
+			Normalised.tm_sec != Source.tm_sec ||
+			Normalised.tm_min != Source.tm_min ||
+			Normalised.tm_hour != Source.tm_hour ||
+			Normalised.tm_mday != Source.tm_mday ||
+			Normalised.tm_mon != Source.tm_mon ||
+			Normalised.tm_year != Source.tm_year ||
+			Time.Hectonanoseconds >= 1s / 1_hns
+		)
+			return false;
+
+		auto Tm = Source;
+		// -1 is a valid result, so this is the only way to detect an error
+		Tm.tm_wday = -1;
+		const auto PosixTime = Convert(&Tm);
+		if (Tm.tm_wday == -1)
+			return false;
+
+		const auto Seconds = PosixTime + static_cast<std::time_t>(posix_shift() / 1s);
+		if (Seconds < 0 || Seconds > (max_time - Time.Hectonanoseconds) / static_cast<int64_t>(1s / 1_hns))
+			return false;
+
+		TimePoint = time_point(std::chrono::seconds(Seconds) + hectonanoseconds(Time.Hectonanoseconds));
+		return true;
+	}
+
+	utc_time now_utc()
+	{
+		utc_time UtcTime;
+		(void)timepoint_to_utc(nt_clock::now(), UtcTime);
+		return UtcTime;
+	}
+
+	local_time now_local()
+	{
+		local_time LocalTime;
+		(void)timepoint_to_localtime(nt_clock::now(), LocalTime);
+		return LocalTime;
+	}
+
+	bool timepoint_to_utc(time_point const TimePoint, utc_time& UtcTime)
+	{
+		return timepoint_to_time(TimePoint, UtcTime, gmtime_r);
+	}
+
+	bool utc_to_timepoint(utc_time const UtcTime, time_point& TimePoint)
+	{
+		return time_to_timepoint(UtcTime, TimePoint, timegm);
+	}
+
+	bool timepoint_to_localtime(time_point const TimePoint, local_time& LocalTime)
+	{
+		return timepoint_to_time(TimePoint, LocalTime, localtime_r);
+	}
+
+	bool localtime_to_timepoint(local_time const LocalTime, time_point& TimePoint)
+	{
+		return time_to_timepoint(LocalTime, TimePoint, mktime);
+	}
+
+	void sleep_for(std::chrono::milliseconds const Duration)
+	{
+		std::this_thread::sleep_for(Duration);
+	}
+
+	// get_process_creation_time is not available yet: it depends on the representation of process handles
+
+	string wall_time(time_point const Time)
+	{
+		local_time LocalTime;
+		if (!timepoint_to_localtime(Time, LocalTime))
+			return {};
+
+		// TODO: POSIX locales do not have a format without seconds
+		return far::format(L"{:02}:{:02}"sv, LocalTime.Hours, LocalTime.Minutes);
+	}
+#endif
 }
 
 #ifdef ENABLE_TESTS

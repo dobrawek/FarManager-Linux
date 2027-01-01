@@ -57,7 +57,7 @@ public:
 	~global();
 
 	HANDLE MainThreadHandle() const {return m_MainThreadHandle.native_handle();}
-	bool IsMainThread() const {return GetCurrentThreadId() == m_MainThreadId;}
+	bool IsMainThread() const {return os::get_current_thread_id() == m_MainThreadId;}
 	std::chrono::steady_clock::duration FarUpTime() const;
 
 	void FolderChanged();

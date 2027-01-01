@@ -91,7 +91,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 //----------------------------------------------------------------------------
 
-#if LIBRARY(GNU) || LIBRARY(LLVM)
+#if (LIBRARY(GNU) || LIBRARY(LLVM)) && defined _WIN32
 
 #ifndef _CRT_CONST_CORRECT_OVERLOADS
 // These inline implementations in cwchar are wrong and non-compilable if _CONST_RETURN is defined.

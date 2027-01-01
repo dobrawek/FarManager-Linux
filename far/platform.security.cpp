@@ -35,6 +35,18 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // Self:
 #include "platform.security.hpp"
 
+#ifndef _WIN32
+
+namespace os::security
+{
+	bool is_admin()
+	{
+		return geteuid() == 0;
+	}
+}
+
+#else
+
 // Internal:
 #include "elevation.hpp"
 #include "log.hpp"
@@ -605,3 +617,5 @@ namespace os::security
 		return false;
 	}
 }
+
+#endif

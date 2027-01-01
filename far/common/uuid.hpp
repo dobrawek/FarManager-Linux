@@ -37,7 +37,11 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <optional>
 #include <string_view>
 
+#ifdef _WIN32
 #include <rpc.h>
+#else
+#include "../platform.sdk/sdk_posix.h"
+#endif
 
 //----------------------------------------------------------------------------
 

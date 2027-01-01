@@ -1,0 +1,174 @@
+# Opt-in native Linux (ELF) build with the host GCC. Work in progress, see README.linux.md.
+#
+# This is a thin wrapper: the source list, the compile rules, the flags and the generated headers
+# all come from the original makefile_gcc. Only what is specific to Windows is replaced here.
+
+# Keep this target first: it must win over "all" in makefile_gcc.
+.PHONY: native
+native:
+
+ifdef CLANG
+$(error makefile_gcc_linux supports only GCC)
+endif
+
+# These goals come from makefile_gcc and make sense only for a Windows executable.
+WINDOWS_GOALS := $(filter all build include docs depfile lng dirs,$(MAKECMDGOALS))
+ifneq (,$(WINDOWS_GOALS))
+$(error "$(WINDOWS_GOALS)" is not available in the Linux build)
+endif
+
+# The precompiled header rule is not used here
+override NO_PCH = 1
+# Real machine code in the objects, not GIMPLE
+override NO_LTO = 1
+# lng.generator.exe is a Windows binary
+override PYTHON = 1
+PYTHONBIN = python3
+
+# ENABLE_TESTS changes the content of the objects, so they must not be shared between the two modes
+override EXEDIR = $(DIRNAME).$(DIRBIT).linux$(if $(filter 1,$(ENABLE_TESTS)),,.notests).gcc/
+# Everything must stay in the output directory: "clean" empties this one, and the default is shared with the Windows build
+override FARINCLUDE = $(EXEDIR)Include/
+
+include ./makefile_gcc
+
+# CC and CXX can be set independently or through an inherited GCC_PREFIX, so ask both what they really are.
+NATIVE_MACROS := $(sort __GNUC__ __linux__ __x86_64__)
+compiler_macros = $(sort $(filter $(NATIVE_MACROS) __ILP32__ __clang__ __INTEL_COMPILER,$(shell $(1) -dM -E -x $(2) /dev/null)))
+
+ifneq ($(NATIVE_MACROS),$(call compiler_macros,$(CC),c))
+$(error CC="$(CC)" is not a native x86_64 Linux GCC. Check CC and GCC_PREFIX ("$(GCC_PREFIX)"). Use makefile_gcc for Windows)
+endif
+
+ifneq ($(NATIVE_MACROS),$(call compiler_macros,$(CXX),c++))
+$(error CXX="$(CXX)" is not a native x86_64 Linux GCC. Check CXX and GCC_PREFIX ("$(GCC_PREFIX)"). Use makefile_gcc for Windows)
+endif
+
+# Windows-only flags:
+# - COFF option of the assembler
+# - far_assert is hooked into the Windows CRT through _wassert, glibc has no such entry point
+comma := ,
+CPPFLAGS := $(subst -D _wassert=far_assert,,$(filter-out -Wa$(comma)-mbig-obj,$(CPPFLAGS)))
+
+# Show all the remaining errors, not only the first one
+CPPFLAGS += -Wno-fatal-errors -MMD -MP
+
+# far.rc is a Windows resource script
+NATIVE_OBJS := $(filter-out %.rc.o,$(OBJS))
+GENERATED := $(addprefix $(BOOTSTRAPDIR),copyright.inc farversion.inc lang.inc)
+
+.DELETE_ON_ERROR:
+
+$(OBJDIR) $(BOOTSTRAPDIR):
+	$(MKDIR) $@
+
+$(GENERATED) $(BOOTSTRAPDIR)farlang.templ: | $(BOOTSTRAPDIR)
+
+$(BOOTSTRAPDIR)lang.inc: $(BOOTSTRAPDIR)farlang.templ
+	$(MSG)
+	$(LGEN) -nc -oh "$(BOOTSTRAPDIR)" -ol "$(EXEDIR)" "$<"
+
+$(NATIVE_OBJS): | $(OBJDIR) $(GENERATED)
+
+native: $(NATIVE_OBJS)
+
+# The original entry point
+.PHONY: main
+main: $(OBJDIR)main.o
+
+# These units have nothing to compile by design, so their objects are allowed to be empty:
+# headers.cpp contains only an #include, the others contain only tests.
+EMPTY_SRCS = headers.cpp
+ifneq ($(ENABLE_TESTS),1)
+EMPTY_SRCS += common.tests.cpp testing.cpp
+endif
+
+# Shell function, the same contract for "status" and "check": prints what is wrong with the object, if anything.
+DEFINE_VERIFY = verify() { \
+		[ -f $$1 ] || { echo "no object"; return 1; }; \
+		LC_ALL=C readelf -h $$1 2>/dev/null | grep -q 'Type: *REL' || { echo "not a relocatable ELF object"; return 1; }; \
+		case " $(patsubst %.cpp,$(OBJDIR)%.o,$(EMPTY_SRCS)) " in *" $$1 "*) return 0;; esac; \
+		[ -n "$$(nm --defined-only $$1 2>/dev/null)" ] || { echo "empty object"; return 1; }; \
+	}
+
+# Rebuild everything from scratch, then report what is ready and the first error of each unit that is not.
+# The old objects are removed first: whatever exists afterwards has been compiled by this very run.
+# The exit code is non-zero as long as anything fails.
+STATUS_LOG = $(OBJDIR)status.log
+
+.PHONY: status
+status: | $(OBJDIR)
+	$(if $(strip $(foreach i,n q t,$(findstring $(i),$(firstword -$(MAKEFLAGS))))),$(error "status" cannot be used with -n, -q or -t))
+	@rm -f $(NATIVE_OBJS) || exit 1; \
+	$(DEFINE_VERIFY); \
+	Result=0; \
+	$(MAKE) -f $(THIS_MAKE) -k -Otarget --no-print-directory native > $(STATUS_LOG) 2>&1 || Result=$$?; \
+	Ready=0; Total=0; Failed=; \
+	for i in $(NATIVE_OBJS); do \
+		Total=$$((Total + 1)); \
+		Unit=$$(basename $$i .o).cpp; \
+		if Reason=$$(verify $$i); then Ready=$$((Ready + 1)); echo "OK      $$Unit"; else Failed="$$Failed$$Unit=$$Reason;"; fi; \
+	done; \
+	$(GAWK) -v "failed=$$Failed" '/^[A-Za-z0-9_.]+\.cpp$$/ { unit = $$0; next } / error: / && unit && !(unit in first) { first[unit] = $$0 } \
+		END { n = split(failed, units, ";"); for (i = 1; i < n; ++i) { split(units[i], u, "="); printf "FAILED  %s: %s\n", u[1], u[1] in first? first[u[1]] : u[2] } }' $(STATUS_LOG); \
+	echo "$$Ready of $$Total translation units compiled, full log: $(STATUS_LOG)"; \
+	[ $$Ready -eq $$Total ] || [ $$Result -ne 0 ] || Result=1; \
+	exit $$Result
+
+# Regression check: the units that are already known to compile.
+# Extend the list when more units are ported, never remove anything from it.
+READY_SRCS = \
+	char_width.cpp \
+	clipboard.cpp \
+	color_picker.cpp \
+	color_picker_256.cpp \
+	colormix.cpp \
+	common.tests.cpp \
+	components.cpp \
+	console_session.cpp \
+	desktop.cpp \
+	dlgedit.cpp \
+	eol.cpp \
+	FarDlgBuilder.cpp \
+	farversion.cpp \
+	filemasks.cpp \
+	format.cpp \
+	grabber.cpp \
+	headers.cpp \
+	keybar.cpp \
+	lockscrn.cpp \
+	menubar.cpp \
+	message.cpp \
+	modal.cpp \
+	namelist.cpp \
+	palette.cpp \
+	platform.chrono.cpp \
+	platform.security.cpp \
+	plugsettings.cpp \
+	poscache.cpp \
+	preservestyle.cpp \
+	processname.cpp \
+	refreshwindowmanager.cpp \
+	savescr.cpp \
+	scrobj.cpp \
+	scrsaver.cpp \
+	tinyxml.cpp \
+	tvar.cpp \
+	vmenu2.cpp \
+	window.cpp \
+
+.PHONY: check
+check: $(patsubst %.cpp,$(OBJDIR)%.o,$(READY_SRCS))
+	@$(DEFINE_VERIFY); \
+	for i in $^; do \
+		Reason=$$(verify $$i) || { echo "$$i: $$Reason"; exit 1; }; \
+	done
+	@echo "$(words $^) translation units compiled to native ELF objects"
+
+clean: clean_native
+
+.PHONY: clean_native
+clean_native:
+	$(RM) $(NATIVE_OBJS:.o=.d) $(STATUS_LOG)
+
+-include $(NATIVE_OBJS:.o=.d)

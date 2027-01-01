@@ -40,6 +40,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "disable_warnings_in_std_begin.hpp"
 //----------------------------------------------------------------------------
 
+#ifdef _WIN32
+
 #if !LIBRARY(MSVC)
 #include <w32api.h>
 
@@ -111,6 +113,15 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #endif
 
 #include "platform.sdk.hpp"
+
+#else
+
+#include <time.h>
+#include <unistd.h>
+
+#include "platform.sdk/sdk_posix.h"
+
+#endif
 
 //----------------------------------------------------------------------------
 #include "disable_warnings_in_std_end.hpp"

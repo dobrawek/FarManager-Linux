@@ -52,7 +52,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // External:
 #include "format.hpp"
 
+#ifdef _WIN32
 #include <process.h>
+#endif
 
 //----------------------------------------------------------------------------
 
@@ -65,6 +67,7 @@ namespace os::concurrency
 		return Str;
 	}
 
+#ifdef _WIN32
 	critical_section::critical_section()
 	{
 		InitializeCriticalSection(&m_Object);
@@ -84,6 +87,20 @@ namespace os::concurrency
 	{
 		LeaveCriticalSection(&m_Object);
 	}
+#else
+	critical_section::critical_section() = default;
+	critical_section::~critical_section() = default;
+
+	void critical_section::lock()
+	{
+		m_Object.lock();
+	}
+
+	void critical_section::unlock()
+	{
+		m_Object.unlock();
+	}
+#endif
 
 
 	thread::~thread()

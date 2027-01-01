@@ -163,8 +163,12 @@ struct std::hash<UUID>
 {
 	size_t operator()(const UUID& Value) const noexcept
 	{
+#ifdef _WIN32
 		RPC_STATUS Status;
 		return UuidHash(const_cast<UUID*>(&Value), &Status);
+#else
+		return std::hash<std::string_view>{}({ reinterpret_cast<char const*>(&Value), sizeof(Value) });
+#endif
 	}
 };
 

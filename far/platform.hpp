@@ -65,10 +65,12 @@ namespace os
 
 	namespace detail
 	{
+#ifdef _WIN32
 		[[nodiscard]]
 		UNICODE_STRING make_readonly_unicode_string(string_view Str);
 		[[nodiscard]]
 		string_view make_string_view(UNICODE_STRING Str);
+#endif
 
 		[[nodiscard]]
 		bool is_buffer_too_small(NTSTATUS Status);
@@ -317,20 +319,34 @@ namespace os
 	[[nodiscard]]
 	bool GetComputerName(string& Name);
 
+#ifdef _WIN32
 	[[nodiscard]]
 	bool GetComputerNameEx(COMPUTER_NAME_FORMAT NameFormat, string& Name);
+#endif
 
 	[[nodiscard]]
 	bool GetUserName(string& Name);
 
+#ifdef _WIN32
 	[[nodiscard]]
 	bool GetUserNameEx(EXTENDED_NAME_FORMAT NameFormat, string& Name);
+#endif
 
 	[[nodiscard]]
 	bool get_locale_value(LCID LcId, LCTYPE Id, string& Value);
 
 	[[nodiscard]]
 	bool get_locale_value(LCID LcId, LCTYPE Id, int& Value);
+
+	[[nodiscard]]
+	inline DWORD get_current_thread_id()
+	{
+#ifdef _WIN32
+		return GetCurrentThreadId();
+#else
+		return gettid();
+#endif
+	}
 
 	[[nodiscard]]
 	handle OpenCurrentThread();
@@ -423,6 +439,7 @@ namespace os
 		};
 	}
 
+#ifdef _WIN32
 	namespace netapi
 	{
 		namespace detail
@@ -440,6 +457,7 @@ namespace os
 		template<class T>
 		using ptr = std::unique_ptr<T, detail::deleter<T>>;
 	}
+#endif
 
 	namespace uuid
 	{

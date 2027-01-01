@@ -49,6 +49,10 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 namespace os::security
 {
+	[[nodiscard]]
+	bool is_admin();
+
+#ifdef _WIN32
 	namespace detail
 	{
 		struct sid_deleter
@@ -64,9 +68,6 @@ namespace os::security
 
 	[[nodiscard]]
 	sid_ptr make_admin_sid();
-
-	[[nodiscard]]
-	bool is_admin();
 
 	[[nodiscard]]
 	TOKEN_ELEVATION_TYPE elevation_type();
@@ -127,6 +128,7 @@ namespace os::security
 
 	[[nodiscard]]
 	bool set_owner(string const& Object, SE_OBJECT_TYPE ObjectType, string const& Computer, string const& Owner);
+#endif
 }
 
 #endif // PLATFORM_SECURITY_HPP_08ED45C7_0FD0_43D5_8838_F9B6F8EFD31C

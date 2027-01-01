@@ -259,8 +259,8 @@ bool TVar::isNumericZero() const
 TEST_CASE("TVar")
 {
 	const auto
-		IntMin = std::numeric_limits<int64_t>::min(),
-		IntMax = std::numeric_limits<int64_t>::max();
+		IntMin = std::numeric_limits<long long>::min(),
+		IntMax = std::numeric_limits<long long>::max();
 
 	static const struct tests
 	{

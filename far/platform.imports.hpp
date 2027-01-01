@@ -47,6 +47,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 //----------------------------------------------------------------------------
 
+// Optional functions from the Windows system libraries
+#ifdef _WIN32
+
 namespace os::detail
 {
 
@@ -277,5 +280,7 @@ namespace os::detail
 		return m_Pointer;
 	}
 }
+
+#endif
 
 #endif // PLATFORM_IMPORTS_HPP_0589C56B_4071_48EE_B07F_312C2E392280

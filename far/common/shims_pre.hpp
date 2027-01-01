@@ -89,7 +89,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 //----------------------------------------------------------------------------
 
-#if LIBRARY(GNU) || LIBRARY(LLVM)
+#if (LIBRARY(GNU) || LIBRARY(LLVM)) && defined _WIN32
 
 // Disable _wassert (redefined to far_assert) in cassert
 #define __ASSERT_H_

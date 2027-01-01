@@ -799,7 +799,7 @@ struct FAR_CHAR_INFO
 #endif
 };
 #ifdef FAR_USE_INTERNALS
-static_assert(sizeof(FAR_CHAR_INFO) == 32);
+static_assert(sizeof(FAR_CHAR_INFO) == (sizeof(wchar_t) == 2? 32 : 40));
 #endif // END FAR_USE_INTERNALS
 
 struct FarDialogItem

@@ -124,8 +124,14 @@ inline namespace literals
 // char must be unsigned: we use it for indexing in a few places
 static_assert(std::unsigned_integral<char>);
 
+#ifdef _WIN32
 // wchar_t must be 16-bit: we have lookup tables
 static_assert(sizeof(wchar_t) == 2);
+#else
+// wchar_t is UTF-32 here. -fshort-wchar is not an option: it is not compatible with std::wstring and wcs* in libstdc++ and glibc.
+// The code that really depends on UTF-16 has its own assertions and has to be ported separately.
+static_assert(sizeof(wchar_t) == 4);
+#endif
 
 // C and by extension C++ standard define it as uint_least16_t, which is insane.
 static_assert(sizeof(char16_t) == 2);

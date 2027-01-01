@@ -54,7 +54,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 global::global() :
 	g_strFarModuleName(os::fs::get_current_process_file_name()),
-	m_MainThreadId(GetCurrentThreadId()),
+	m_MainThreadId(os::get_current_thread_id()),
 	m_MainThreadHandle(os::OpenCurrentThread()),
 	m_FarStartTime(std::chrono::steady_clock::now()),
 	Opt(std::make_unique<Options>()),

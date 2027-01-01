@@ -228,7 +228,7 @@ using rgb_context = rgb_context_t<rgb, color_256_dialog_items>;
 struct color_256_state
 {
 	using items = color_256_dialog_items;
-	using rgb_context = rgb_context;
+	using rgb_context = ::rgb_context;
 	static constexpr size_t Depth = 6;
 
 	uint8_t CurColor{};

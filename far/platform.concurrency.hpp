@@ -74,7 +74,12 @@ namespace os::concurrency
 		void unlock();
 
 	private:
+#ifdef _WIN32
 		CRITICAL_SECTION m_Object;
+#else
+		// Critical sections are recursive and we rely on that
+		std::recursive_mutex m_Object;
+#endif
 	};
 
 	class thread: public handle
@@ -191,7 +196,9 @@ namespace os::concurrency
 
 		void set() const;
 		void reset() const;
+#ifdef _WIN32
 		void associate(OVERLAPPED& o) const;
+#endif
 	};
 
 	class timer
