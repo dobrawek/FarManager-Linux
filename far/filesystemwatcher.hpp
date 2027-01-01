@@ -68,6 +68,7 @@ private:
 	string m_Directory;
 	os::critical_section m_CS;
 	os::event m_Event{ os::event::type::manual, os::event::state::nonsignaled };
+#ifdef _WIN32
 	// https://docs.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesw
 	// If the buffer overflows, ReadDirectoryChangesW will still return true, but the entire contents
 	// of the buffer are discarded and the BytesReturned parameter will be zero, which indicates
@@ -81,6 +82,8 @@ private:
 	// Just closing the handle does, even though it's not documented.
 	// It must be destroyed before the associated event.
 	os::handle m_DirectoryHandle;
+#endif
+	// The implementation is not ported yet, so there is no state for other platforms here
 };
 
 #endif // FILESYSTEMWATCHER_HPP_A4DC2834_A694_4E86_B8BA_FDA8DBF728CD

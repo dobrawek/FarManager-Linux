@@ -53,6 +53,9 @@ CPPFLAGS := $(subst -D _wassert=far_assert,,$(filter-out -Wa$(comma)-mbig-obj,$(
 # Show all the remaining errors, not only the first one
 CPPFLAGS += -Wno-fatal-errors -MMD -MP
 
+# The tests are linked only with the code they use, see TEST_SRCS
+CPPFLAGS += -ffunction-sections -fdata-sections
+
 # far.rc is a Windows resource script
 NATIVE_OBJS := $(filter-out %.rc.o,$(OBJS))
 GENERATED := $(addprefix $(BOOTSTRAPDIR),copyright.inc farversion.inc lang.inc)
@@ -118,40 +121,57 @@ status: | $(OBJDIR)
 # Regression check: the units that are already known to compile.
 # Extend the list when more units are ported, never remove anything from it.
 READY_SRCS = \
+	cache.cpp \
 	char_width.cpp \
 	clipboard.cpp \
+	cmdline.cpp \
 	color_picker.cpp \
 	color_picker_256.cpp \
 	colormix.cpp \
 	common.tests.cpp \
 	components.cpp \
 	console_session.cpp \
+	ctrlobj.cpp \
 	desktop.cpp \
 	dlgedit.cpp \
 	eol.cpp \
 	FarDlgBuilder.cpp \
 	farversion.cpp \
 	filemasks.cpp \
+	filepanels.cpp \
+	filetype.cpp \
+	foldtree.cpp \
 	format.cpp \
+	global.cpp \
 	grabber.cpp \
 	headers.cpp \
+	help.cpp \
+	hmenu.cpp \
 	keybar.cpp \
+	language.cpp \
 	lockscrn.cpp \
+	manager.cpp \
 	menubar.cpp \
 	message.cpp \
+	mkdir.cpp \
 	modal.cpp \
 	namelist.cpp \
 	palette.cpp \
+	panel.cpp \
 	platform.chrono.cpp \
+	platform.fs.cpp \
 	platform.security.cpp \
 	plugsettings.cpp \
 	poscache.cpp \
+	preservelongname.cpp \
 	preservestyle.cpp \
 	processname.cpp \
 	refreshwindowmanager.cpp \
 	savescr.cpp \
+	scantree.cpp \
 	scrobj.cpp \
 	scrsaver.cpp \
+	shortcuts.cpp \
 	tinyxml.cpp \
 	tvar.cpp \
 	vmenu2.cpp \
@@ -165,10 +185,43 @@ check: $(patsubst %.cpp,$(OBJDIR)%.o,$(READY_SRCS))
 	done
 	@echo "$(words $^) translation units compiled to native ELF objects"
 
+# Unit tests from the original units that can already be linked natively.
+# --gc-sections drops the functions that are not used by the tests and depend on the units that are not ported yet.
+# If a test does need something like that, it is a linker error.
+TEST_SRCS = \
+	platform.chrono.cpp \
+	platform.fs.cpp \
+
+TEST_RUNNER = $(OBJDIR)testing_native
+TEST_OBJS = $(TEST_RUNNER).o $(patsubst %.cpp,$(OBJDIR)%.o,$(TEST_SRCS))
+
+$(TEST_RUNNER).o: | $(OBJDIR) $(GENERATED)
+# Catch2 uses AT&T syntax
+$(TEST_RUNNER).o: CPPFLAGS += -masm=att
+
+$(TEST_RUNNER): $(TEST_OBJS)
+	@echo Linking $@
+	$(CXX) -m$(DIRBIT) -o $@ $^ -Xlinker --gc-sections
+
+# All the temporary files stay in the output directory
+.PHONY: test
+ifeq ($(ENABLE_TESTS),1)
+test: $(TEST_RUNNER)
+	TMPDIR="$(abspath $(OBJDIR))" $(TEST_RUNNER) --warn NoAssertions
+
+check: | test
+else
+test:
+	$(error "test" requires ENABLE_TESTS=1)
+endif
+
+# The flags are a part of the makefiles, so the objects built with the old ones are out of date
+$(NATIVE_OBJS) $(TEST_RUNNER).o: makefile_gcc_linux makefile_gcc makefile_gcc_common
+
 clean: clean_native
 
 .PHONY: clean_native
 clean_native:
-	$(RM) $(NATIVE_OBJS:.o=.d) $(STATUS_LOG)
+	$(RM) $(NATIVE_OBJS:.o=.d) $(STATUS_LOG) $(TEST_RUNNER) $(TEST_RUNNER).o $(TEST_RUNNER).d
 
--include $(NATIVE_OBJS:.o=.d)
+-include $(NATIVE_OBJS:.o=.d) $(TEST_RUNNER).d

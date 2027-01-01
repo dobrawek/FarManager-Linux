@@ -36,6 +36,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "platform.fs.hpp"
 
 // Internal:
+#ifdef _WIN32
 #include "cvtname.hpp"
 #include "drivemix.hpp"
 #include "elevation.hpp"
@@ -47,22 +48,37 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "exception_handler.hpp"
 #include "mix.hpp"
 #include "log.hpp"
+#else
+#include "string_utils.hpp"
+#include "exception.hpp"
+#include "mix.hpp"
+#endif
 
 // Platform:
 #include "platform.hpp"
 #include "platform.imports.hpp"
+#ifdef _WIN32
 #include "platform.reg.hpp"
 #include "platform.version.hpp"
+#endif
 
 // Common:
 #include "common.hpp"
 #include "common/algorithm.hpp"
+#include "common/string_utils.hpp"
 #include "common/uuid.hpp"
 
 // External:
 
+#ifndef _WIN32
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#include <sys/statvfs.h>
+#endif
+
 //----------------------------------------------------------------------------
 
+#ifdef _WIN32
 namespace
 {
 	class i_find_file_handle_impl
@@ -128,9 +144,11 @@ namespace
 		}
 	}
 }
+#endif
 
 namespace os::fs
 {
+#ifdef _WIN32
 	namespace detail
 	{
 		void find_handle_closer::operator()(HANDLE Handle) const noexcept
@@ -150,6 +168,491 @@ namespace os::fs
 				LOGWARNING(L"FindVolumeClose(): {}"sv, last_error());
 		}
 	}
+#else
+	namespace detail
+	{
+		void directory_closer::operator()(DIR* const Directory) const noexcept
+		{
+			const auto Error = errno;
+			closedir(Directory);
+			errno = Error;
+		}
+
+		file_descriptor::file_descriptor(int const Descriptor):
+			m_Descriptor(Descriptor)
+		{
+		}
+
+		file_descriptor::file_descriptor(file_descriptor&& rhs) noexcept:
+			m_Descriptor(std::exchange(rhs.m_Descriptor, -1))
+		{
+		}
+
+		file_descriptor& file_descriptor::operator=(file_descriptor&& rhs) noexcept
+		{
+			if (this != &rhs)
+			{
+				close();
+				m_Descriptor = std::exchange(rhs.m_Descriptor, -1);
+			}
+
+			return *this;
+		}
+
+		file_descriptor::~file_descriptor()
+		{
+			close();
+		}
+
+		file_descriptor::operator bool() const noexcept
+		{
+			return m_Descriptor >= 0;
+		}
+
+		int file_descriptor::native_handle() const
+		{
+			return m_Descriptor;
+		}
+
+		void file_descriptor::close()
+		{
+			if (m_Descriptor < 0)
+				return;
+
+			const auto Error = errno;
+			// No retries on EINTR: the descriptor is released anyway
+			::close(std::exchange(m_Descriptor, -1));
+			errno = Error;
+		}
+	}
+
+	// Returns an empty string if Str contains something that cannot be a part of a name.
+	static std::string to_native(string_view const Str)
+	{
+		std::string Result;
+		Result.reserve(Str.size());
+
+		const auto push = [&](uint32_t const Byte)
+		{
+			Result.push_back(static_cast<char>(Byte));
+		};
+
+		for (const auto Char: Str)
+		{
+			const auto Code = static_cast<uint32_t>(Char);
+
+			if (!Code)
+				return {};
+
+			if (Code < 0x80)
+			{
+				push(Code);
+			}
+			else if (Code < 0x800)
+			{
+				push(0xC0 | Code >> 6);
+				push(0x80 | (Code & 0x3F));
+			}
+			else if (in_closed_range(0xDC80u, Code, 0xDCFFu))
+			{
+				// See from_native
+				push(Code & 0xFF);
+			}
+			else if (in_closed_range(0xD800u, Code, 0xDFFFu) || Code > 0x10FFFF)
+			{
+				return {};
+			}
+			else if (Code < 0x10000)
+			{
+				push(0xE0 | Code >> 12);
+				push(0x80 | (Code >> 6 & 0x3F));
+				push(0x80 | (Code & 0x3F));
+			}
+			else
+			{
+				push(0xF0 | Code >> 18);
+				push(0x80 | (Code >> 12 & 0x3F));
+				push(0x80 | (Code >> 6 & 0x3F));
+				push(0x80 | (Code & 0x3F));
+			}
+		}
+
+		return Result;
+	}
+
+	// A name is just a sequence of bytes. Whatever is not valid UTF-8 must survive the round trip,
+	// otherwise we will not be able to access the file, so invalid bytes are mapped to U+DC80 - U+DCFF.
+	static string from_native(std::string_view const Str)
+	{
+		string Result;
+		Result.reserve(Str.size());
+
+		for (size_t i = 0; i != Str.size();)
+		{
+			const auto byte = [&](size_t const Index){ return static_cast<uint32_t>(static_cast<unsigned char>(Str[Index])); };
+
+			const auto First = byte(i);
+			const size_t Size =
+				First < 0x80? 1 :
+				in_closed_range(0xC2u, First, 0xDFu)? 2 :
+				in_closed_range(0xE0u, First, 0xEFu)? 3 :
+				in_closed_range(0xF0u, First, 0xF4u)? 4 :
+				0;
+
+			auto Valid = Size && Size <= Str.size() - i;
+			auto Code = Size > 1? First & (0x7Fu >> Size) : First;
+
+			for (size_t n = 1; Valid && n < Size; ++n)
+			{
+				const auto Next = byte(i + n);
+				Valid = (Next & 0xC0) == 0x80;
+				Code = Code << 6 | (Next & 0x3F);
+			}
+
+			if (Valid && (
+				(Size == 3 && (Code < 0x800 || in_closed_range(0xD800u, Code, 0xDFFFu))) ||
+				(Size == 4 && !in_closed_range(0x10000u, Code, 0x10FFFFu))
+			))
+				Valid = false;
+
+			Result.push_back(static_cast<wchar_t>(Valid? Code : 0xDC00 | First));
+			i += Valid? Size : 1;
+		}
+
+		return Result;
+	}
+
+	static string full_path(string_view const Path)
+	{
+		if (Path.empty())
+			return {};
+
+		string Result;
+
+		if (Path.front() != L'/')
+		{
+			Result = get_current_directory();
+
+			if (!Result.empty() && Result.back() != L'/')
+				Result += L'/';
+		}
+
+		Result += Path;
+
+		// "link/" is the target, not the link
+		while (Result.size() > 1 && Result.back() == L'/')
+			Result.pop_back();
+
+		return Result;
+	}
+
+	// An empty result is not a valid path, so the system functions fail with ENOENT
+	static std::string native_path(string_view const Path)
+	{
+		return to_native(full_path(Path));
+	}
+
+	static string_view name_part(string_view const Path)
+	{
+		const auto Pos = Path.rfind(L'/');
+		return Pos == Path.npos? Path : Path.substr(Pos + 1);
+	}
+
+	static bool has_wildcards(string_view const Str)
+	{
+		return Str.find_first_of(L"*?"sv) != Str.npos;
+	}
+
+	static bool match_wildcards(string_view const Str, string_view const Mask)
+	{
+		size_t StrPos = 0, MaskPos = 0, StarPos = Mask.npos, StarStrPos = 0;
+
+		while (StrPos != Str.size())
+		{
+			if (MaskPos != Mask.size() && Mask[MaskPos] == L'*')
+			{
+				StarPos = MaskPos++;
+				StarStrPos = StrPos;
+			}
+			else if (MaskPos != Mask.size() && (Mask[MaskPos] == L'?' || Mask[MaskPos] == Str[StrPos]))
+			{
+				++MaskPos;
+				++StrPos;
+			}
+			else if (StarPos != Mask.npos)
+			{
+				MaskPos = StarPos + 1;
+				StrPos = ++StarStrPos;
+			}
+			else
+				return false;
+		}
+
+		return Mask.find_first_not_of(L'*', MaskPos) == Mask.npos;
+	}
+
+	static bool get_status(int const Directory, const char* const Name, int const Flags, struct statx& Status)
+	{
+		return ::statx(Directory, Name, Flags, STATX_BASIC_STATS | STATX_BTIME, &Status) == 0;
+	}
+
+	static bool get_link_status(std::string const& Path, struct statx& Status)
+	{
+		return get_status(AT_FDCWD, Path.c_str(), AT_SYMLINK_NOFOLLOW, Status);
+	}
+
+	static constexpr int64_t hns_per_second = 10'000'000;
+
+	// 1 Jan 1970
+	static int64_t posix_epoch()
+	{
+		return chrono::nt_clock::to_hectonanoseconds(chrono::nt_clock::from_time_t(0));
+	}
+
+	static chrono::time_point to_time_point(statx_timestamp const& Time)
+	{
+		// time_point is unsigned
+		if (Time.tv_sec < -posix_epoch() / hns_per_second)
+			return {};
+
+		return chrono::nt_clock::from_hectonanoseconds(posix_epoch() + Time.tv_sec * hns_per_second + Time.tv_nsec / 100);
+	}
+
+	// As usual, the default value means "do not change"
+	static timespec to_timespec(chrono::time_point const Time)
+	{
+		if (Time == chrono::time_point{})
+			return { .tv_sec = 0, .tv_nsec = UTIME_OMIT };
+
+		const auto Value = chrono::nt_clock::to_hectonanoseconds(Time) - posix_epoch();
+		const auto Remainder = (Value % hns_per_second + hns_per_second) % hns_per_second;
+
+		return { .tv_sec = (Value - Remainder) / hns_per_second, .tv_nsec = Remainder * 100 };
+	}
+
+	static bool is_hidden_name(string_view const Name)
+	{
+		return Name.starts_with(L'.') && Name != L"."sv && Name != L".."sv;
+	}
+
+	// A link to a directory is presented in the same way as in Windows: both flags are set
+	static attributes get_attributes(int const Directory, const char* const NativeName, string_view const Name, struct statx const& Status)
+	{
+		attributes Result{};
+
+		switch (Status.stx_mode & S_IFMT)
+		{
+		case S_IFREG:
+			break;
+
+		case S_IFDIR:
+			Result |= FILE_ATTRIBUTE_DIRECTORY;
+			break;
+
+		case S_IFLNK:
+			Result |= FILE_ATTRIBUTE_REPARSE_POINT;
+			if (struct statx Target; get_status(Directory, NativeName, 0, Target) && S_ISDIR(Target.stx_mode))
+				Result |= FILE_ATTRIBUTE_DIRECTORY;
+			break;
+
+		default:
+			Result |= FILE_ATTRIBUTE_DEVICE;
+			break;
+		}
+
+		// Links do not have their own permissions
+		if (!S_ISLNK(Status.stx_mode) && !(Status.stx_mode & (S_IWUSR | S_IWGRP | S_IWOTH)))
+			Result |= FILE_ATTRIBUTE_READONLY;
+
+		if (is_hidden_name(Name))
+			Result |= FILE_ATTRIBUTE_HIDDEN;
+
+		return Result? Result : FILE_ATTRIBUTE_NORMAL;
+	}
+
+	static bool fill_find_data(int const Directory, const char* const NativeName, string_view const Name, find_data& Data)
+	{
+		struct statx Status;
+		if (!get_status(Directory, NativeName, AT_SYMLINK_NOFOLLOW, Status))
+			return false;
+
+		Data = {};
+		Data.FileName = Name;
+
+		// Not all file systems have it
+		if (Status.stx_mask & STATX_BTIME)
+			Data.CreationTime = to_time_point(Status.stx_btime);
+
+		Data.LastAccessTime = to_time_point(Status.stx_atime);
+		Data.LastWriteTime = to_time_point(Status.stx_mtime);
+		Data.ChangeTime = to_time_point(Status.stx_ctime);
+
+		if (S_ISREG(Status.stx_mode))
+		{
+			Data.FileSize = Status.stx_size;
+			Data.AllocationSizeRaw = Status.stx_blocks * 512;
+		}
+
+		Data.FileId = Status.stx_ino;
+		Data.Attributes = get_attributes(Directory, NativeName, Name, Status);
+
+		if (S_ISLNK(Status.stx_mode))
+			Data.ReparseTag = IO_REPARSE_TAG_SYMLINK;
+
+		return true;
+	}
+
+	static bool read_link(const char* const Path, string& Target)
+	{
+		for (std::string Buffer(1024, '\0');; Buffer.resize(Buffer.size() * 2))
+		{
+			const auto Size = readlink(Path, Buffer.data(), Buffer.size());
+			if (Size < 0)
+				return false;
+
+			if (static_cast<size_t>(Size) < Buffer.size())
+			{
+				Target = from_native({ Buffer.data(), static_cast<size_t>(Size) });
+				return true;
+			}
+		}
+	}
+
+	// Inheritance is supported, security descriptors are not
+	static bool check_security_attributes(const SECURITY_ATTRIBUTES* const SecurityAttributes)
+	{
+		if (!SecurityAttributes || !SecurityAttributes->lpSecurityDescriptor)
+			return true;
+
+		errno = ENOTSUP;
+		return false;
+	}
+
+	static detail::file_descriptor open_file(string_view const Object, DWORD const DesiredAccess, const SECURITY_ATTRIBUTES* const SecurityAttributes, DWORD const CreationDistribution, DWORD const FlagsAndAttributes)
+	{
+		if (!check_security_attributes(SecurityAttributes))
+			return {};
+
+		// Fail rather than silently ignore something that the caller relies on
+		constexpr DWORD Supported =
+			FILE_ATTRIBUTE_READONLY |
+			FILE_ATTRIBUTE_HIDDEN | // See below
+			FILE_ATTRIBUTE_NORMAL |
+			FILE_ATTRIBUTE_TEMPORARY | // Only a hint
+			FILE_FLAG_WRITE_THROUGH |
+			FILE_FLAG_NO_BUFFERING |
+			FILE_FLAG_RANDOM_ACCESS |
+			FILE_FLAG_SEQUENTIAL_SCAN |
+			FILE_FLAG_BACKUP_SEMANTICS | // Always on
+			FILE_FLAG_POSIX_SEMANTICS | // Obviously
+			FILE_FLAG_OPEN_REPARSE_POINT;
+
+		constexpr DWORD SupportedAccess =
+			GENERIC_READ | GENERIC_WRITE | GENERIC_ALL |
+			FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA |
+			FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
+
+		const auto Path = full_path(Object);
+
+		if (DesiredAccess & ~SupportedAccess || FlagsAndAttributes & ~Supported || (FlagsAndAttributes & FILE_ATTRIBUTE_HIDDEN && !is_hidden_name(name_part(Path))))
+		{
+			errno = ENOTSUP;
+			return {};
+		}
+
+		int Flags = O_NOCTTY;
+
+		switch (CreationDistribution)
+		{
+		case CREATE_NEW:        Flags |= O_CREAT | O_EXCL;  break;
+		case CREATE_ALWAYS:     Flags |= O_CREAT | O_TRUNC; break;
+		case OPEN_EXISTING:                                 break;
+		case OPEN_ALWAYS:       Flags |= O_CREAT;           break;
+		case TRUNCATE_EXISTING: Flags |= O_TRUNC;           break;
+		default:
+			errno = EINVAL;
+			return {};
+		}
+
+		const auto
+			Read = (DesiredAccess & (GENERIC_READ | GENERIC_ALL | FILE_READ_DATA)) != 0,
+			Overwrite = (DesiredAccess & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA)) != 0,
+			Append = (DesiredAccess & FILE_APPEND_DATA) != 0,
+			Write = Overwrite || Append,
+			AttributesOnly = !Read && !Write;
+
+		// Never destroy the content unless the caller has explicitly requested the access that allows that.
+		// The right to append is not enough.
+		if (Flags & O_TRUNC && !Overwrite)
+		{
+			errno = EACCES;
+			return {};
+		}
+
+		Flags |= Read && Write? O_RDWR : Write? O_WRONLY : O_RDONLY;
+
+		if (Append && !Overwrite)
+			Flags |= O_APPEND;
+
+		if (FlagsAndAttributes & FILE_FLAG_WRITE_THROUGH)
+			Flags |= O_SYNC;
+
+		if (FlagsAndAttributes & FILE_FLAG_NO_BUFFERING)
+			Flags |= O_DIRECT;
+
+		if (FlagsAndAttributes & FILE_FLAG_OPEN_REPARSE_POINT)
+			Flags |= O_NOFOLLOW;
+
+		if (!SecurityAttributes || !SecurityAttributes->bInheritHandle)
+			Flags |= O_CLOEXEC;
+
+		const mode_t Mode = FlagsAndAttributes & FILE_ATTRIBUTE_READONLY? 0444 : 0666;
+		const auto NativePath = to_native(Path);
+
+		const auto open_native = [&](const char* const Name, int const OpenFlags)
+		{
+			int Descriptor;
+			do
+				Descriptor = open(Name, OpenFlags, Mode);
+			while (Descriptor < 0 && errno == EINTR);
+
+			return detail::file_descriptor(Descriptor);
+		};
+
+		if (AttributesOnly)
+		{
+			// Does not require any permissions for the file itself and does not allow to access the content
+			const auto PathFlags = O_PATH | (Flags & (O_NOFOLLOW | O_CLOEXEC));
+
+			if (!(Flags & O_EXCL))
+			{
+				auto Existing = open_native(NativePath.c_str(), PathFlags);
+				if (Existing || errno != ENOENT || !(Flags & O_CREAT))
+					return Existing;
+			}
+
+			// O_PATH cannot create files
+			const auto Created = open_native(NativePath.c_str(), Flags);
+			if (!Created)
+				return {};
+
+			return open_native(("/proc/self/fd/" + std::to_string(Created.native_handle())).c_str(), PathFlags & ~O_NOFOLLOW);
+		}
+
+		auto Result = open_native(NativePath.c_str(), Flags);
+
+		if (Result)
+		{
+			// Only hints
+			if (FlagsAndAttributes & FILE_FLAG_SEQUENTIAL_SCAN)
+				(void)posix_fadvise(Result.native_handle(), 0, 0, POSIX_FADV_SEQUENTIAL);
+			else if (FlagsAndAttributes & FILE_FLAG_RANDOM_ACCESS)
+				(void)posix_fadvise(Result.native_handle(), 0, 0, POSIX_FADV_RANDOM);
+		}
+
+		return Result;
+	}
+#endif
 
 	namespace state
 	{
@@ -217,6 +720,7 @@ namespace os::fs
 			return { L'\\', L'\\', L'?', L'\\', Letter, L':', L'\\' };
 		}
 
+#ifdef _WIN32
 		unsigned get_type(string_view const Path)
 		{
 			bool IsRoot = false;
@@ -232,6 +736,7 @@ namespace os::fs
 
 			return GetDriveType(NtPath.c_str());
 		}
+#endif
 	}
 
 	//-------------------------------------------------------------------------
@@ -259,6 +764,7 @@ namespace os::fs
 
 	//-------------------------------------------------------------------------
 
+#ifdef _WIN32
 	static string enum_files_prepare(const string_view Object)
 	{
 		string PreparedObject = nt_path(Object);
@@ -756,6 +1262,93 @@ namespace os::fs
 
 		return true;
 	}
+#else
+	enum_files::enum_files(string_view const Object, bool /*ScanSymlink*/):
+		m_Object(full_path(Object))
+	{
+	}
+
+	bool enum_files::get(bool const Reset, find_data& Value) const
+	{
+		const auto Name = name_part(m_Object);
+
+		if (Reset)
+		{
+			m_Directory.reset();
+
+			if (Name.empty())
+			{
+				errno = ENOENT;
+				return false;
+			}
+
+			if (!has_wildcards(Name))
+				return fill_find_data(AT_FDCWD, to_native(m_Object).c_str(), Name, Value);
+
+			const auto Directory = string_view(m_Object).substr(0, m_Object.size() - Name.size());
+			m_Directory.reset(opendir(Directory.empty()? "." : to_native(Directory).c_str()));
+		}
+
+		if (!m_Directory)
+			return false;
+
+		for (;;)
+		{
+			errno = 0;
+			const auto Entry = readdir(m_Directory.get());
+			if (!Entry)
+				return false;
+
+			if (Entry->d_name == "."sv || Entry->d_name == ".."sv)
+				continue;
+
+			const auto EntryName = from_native(Entry->d_name);
+			if (!match_wildcards(EntryName, Name))
+				continue;
+
+			if (fill_find_data(dirfd(m_Directory.get()), Entry->d_name, EntryName, Value))
+				return true;
+
+			// Already deleted
+			if (errno == ENOENT)
+				continue;
+
+			// It is possible to have a permission to list a directory, but not to access its items.
+			// The item exists, so return at least what we know about it.
+			Value = {};
+			Value.FileName = EntryName;
+			Value.FileId = Entry->d_ino;
+			Value.Attributes =
+				(Entry->d_type == DT_DIR? FILE_ATTRIBUTE_DIRECTORY : 0) |
+				(Entry->d_type == DT_LNK? FILE_ATTRIBUTE_REPARSE_POINT : 0) |
+				(is_hidden_name(EntryName)? FILE_ATTRIBUTE_HIDDEN : 0);
+
+			if (!Value.Attributes)
+				Value.Attributes = FILE_ATTRIBUTE_NORMAL;
+
+			if (Entry->d_type == DT_LNK)
+				Value.ReparseTag = IO_REPARSE_TAG_SYMLINK;
+
+			return true;
+		}
+	}
+
+	bool is_allocation_size_read(find_data const&)
+	{
+		// 0 is a valid value for sparse and inline files
+		return true;
+	}
+
+	bool get_allocation_size(string_view const FileName, unsigned long long& AllocationSize)
+	{
+		struct statx Status;
+		if (!get_link_status(native_path(FileName), Status))
+			return false;
+
+		AllocationSize = Status.stx_blocks * 512;
+		return true;
+	}
+#endif
 
 	//-------------------------------------------------------------------------
 
@@ -766,6 +1359,7 @@ namespace os::fs
 	{
 	}
 
+#ifdef _WIN32
 	file::file(handle&& Handle):
 		m_Handle(std::move(Handle)),
 		m_Pointer(),
@@ -776,6 +1370,7 @@ namespace os::fs
 		SetFilePointerEx(m_Handle.native_handle(), {}, &NewPointer, FILE_CURRENT);
 		m_Pointer = NewPointer.QuadPart;
 	}
+#endif
 
 	file::operator bool() const noexcept
 	{
@@ -789,9 +1384,24 @@ namespace os::fs
 		m_Pointer = 0;
 		m_NeedSyncPointer = false;
 
+#ifdef _WIN32
 		const auto TemplateFileHandle = TemplateFile? TemplateFile->m_Handle.native_handle() : nullptr;
 
 		m_Handle = create_file(Object, DesiredAccess, ShareMode, SecurityAttributes, CreationDistribution, FlagsAndAttributes, TemplateFileHandle, ForceElevation);
+#else
+		m_Handle.close();
+		m_PointerError = 0;
+		m_AppendOnly = false;
+
+		// There are no mandatory locks in POSIX, so ShareMode has no effect
+		if (TemplateFile || ForceElevation)
+			errno = ENOTSUP;
+		else
+			m_Handle = open_file(Object, DesiredAccess, SecurityAttributes, CreationDistribution, FlagsAndAttributes);
+
+		if (m_Handle)
+			m_AppendOnly = (DesiredAccess & FILE_APPEND_DATA) && !(DesiredAccess & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA));
+#endif
 
 		if (!m_Handle)
 		{
@@ -809,6 +1419,7 @@ namespace os::fs
 	{
 		assert(NumberOfBytesToRead <= std::numeric_limits<DWORD>::max());
 
+#ifdef _WIN32
 		SyncPointer();
 
 		NumberOfBytesRead = 0;
@@ -816,6 +1427,20 @@ namespace os::fs
 
 		if (!ReadFile(m_Handle.native_handle(), Buffer, static_cast<DWORD>(NumberOfBytesToRead), &BytesRead, nullptr))
 			return false;
+#else
+		NumberOfBytesRead = 0;
+
+		if (!SyncPointer())
+			return false;
+
+		ssize_t BytesRead;
+		do
+			BytesRead = read(m_Handle.native_handle(), Buffer, NumberOfBytesToRead);
+		while (BytesRead < 0 && errno == EINTR);
+
+		if (BytesRead < 0)
+			return false;
+#endif
 
 		NumberOfBytesRead = BytesRead;
 		m_Pointer += NumberOfBytesRead;
@@ -826,6 +1451,7 @@ namespace os::fs
 	{
 		assert(NumberOfBytesToWrite <= std::numeric_limits<DWORD>::max());
 
+#ifdef _WIN32
 		SyncPointer();
 
 		DWORD BytesWritten = 0;
@@ -833,6 +1459,42 @@ namespace os::fs
 			return false;
 
 		m_Pointer += BytesWritten;
+#else
+		if (!SyncPointer())
+			return false;
+
+		// Unlike WriteFile, write can legitimately write less than requested
+		for (auto Data = static_cast<const char*>(Buffer); NumberOfBytesToWrite;)
+		{
+			const auto BytesWritten = write(m_Handle.native_handle(), Data, NumberOfBytesToWrite);
+			if (BytesWritten < 0)
+			{
+				if (errno == EINTR)
+					continue;
+
+				return false;
+			}
+
+			// No progress and no error, e.g. a broken driver. Do not try forever.
+			if (!BytesWritten)
+			{
+				errno = EIO;
+				return false;
+			}
+
+			Data += BytesWritten;
+			NumberOfBytesToWrite -= BytesWritten;
+			m_Pointer += BytesWritten;
+
+			if (m_AppendOnly)
+			{
+				// The data goes to the end of the file, regardless of the current position.
+				// An error means that the object is not seekable, so there is nothing to correct.
+				if (const auto NewPointer = lseek(m_Handle.native_handle(), 0, SEEK_CUR); NewPointer >= 0)
+					m_Pointer = NewPointer;
+			}
+		}
+#endif
 		return true;
 	}
 
@@ -843,6 +1505,70 @@ namespace os::fs
 
 	bool file::SetPointer(long long DistanceToMove, unsigned long long* NewFilePointer, DWORD MoveMethod) const
 	{
+#ifndef _WIN32
+		const auto fail = [&](int const Error)
+		{
+			m_PointerError = Error;
+			errno = Error;
+			return false;
+		};
+
+		if (!m_Handle)
+			return fail(EBADF);
+
+		unsigned long long Base = 0;
+
+		switch (MoveMethod)
+		{
+		case FILE_BEGIN:
+			break;
+
+		case FILE_CURRENT:
+			// The current position is unknown
+			if (m_PointerError)
+				return fail(m_PointerError);
+
+			Base = m_Pointer;
+			break;
+
+		case FILE_END:
+			if (!GetSize(Base))
+				return fail(errno);
+			break;
+
+		default:
+			return fail(EINVAL);
+		}
+
+		off_t Position;
+		if (__builtin_add_overflow(Base, DistanceToMove, &Position))
+			return fail(DistanceToMove < 0? EINVAL : EOVERFLOW);
+
+		if (Position < 0)
+			return fail(EINVAL);
+
+		// Do it right away: the position can be valid, but not supported by the file system or the object
+		if (m_NeedSyncPointer || static_cast<unsigned long long>(Position) != m_Pointer)
+		{
+			const auto NewPosition = lseek(m_Handle.native_handle(), Position, SEEK_SET);
+			if (NewPosition < 0)
+				return fail(errno);
+
+			m_NeedSyncPointer = false;
+			m_Pointer = NewPosition;
+
+			// Some devices accept everything and do nothing
+			if (NewPosition != Position)
+				return fail(ESPIPE);
+		}
+
+		m_PointerError = 0;
+
+		if (NewFilePointer)
+			*NewFilePointer = m_Pointer;
+
+		return true;
+#else
 		const auto OldPointer = m_Pointer;
 
 		switch (MoveMethod)
@@ -876,10 +1602,12 @@ namespace os::fs
 		}
 
 		return true;
+#endif
 	}
 
 	bool file::SetEnd()
 	{
+#ifdef _WIN32
 		SyncPointer();
 		if (SetEndOfFile(m_Handle.native_handle()))
 			return true;
@@ -897,8 +1625,27 @@ namespace os::fs
 		}
 
 		return false;
+#else
+		if (!SyncPointer())
+			return false;
+
+		// ftruncate allows that, but the right to append is not the right to delete
+		if (m_AppendOnly)
+		{
+			errno = EACCES;
+			return false;
+		}
+
+		int Result;
+		do
+			Result = ftruncate(m_Handle.native_handle(), m_Pointer);
+		while (Result < 0 && errno == EINTR);
+
+		return Result == 0;
+#endif
 	}
 
+#ifdef _WIN32
 	bool file::GetTime(
 		chrono::time_point* const CreationTime,
 		chrono::time_point* const LastAccessTime,
@@ -1160,6 +1907,136 @@ namespace os::fs
 
 		return (imports.GetFinalPathNameByHandleW && GetFinalPathNameByHandleImpl()) || internalNtQueryGetFinalPathNameByHandle(m_Handle.native_handle(), FinalFilePath);
 	}
+#else
+	bool file::GetTime(
+		chrono::time_point* const CreationTime,
+		chrono::time_point* const LastAccessTime,
+		chrono::time_point* const LastWriteTime,
+		chrono::time_point* const ChangeTime
+	) const
+	{
+		struct statx Status;
+		if (!get_status(m_Handle.native_handle(), "", AT_EMPTY_PATH, Status))
+			return false;
+
+		if (CreationTime)
+			*CreationTime = Status.stx_mask & STATX_BTIME? to_time_point(Status.stx_btime) : chrono::time_point{};
+
+		if (LastAccessTime)
+			*LastAccessTime = to_time_point(Status.stx_atime);
+
+		if (LastWriteTime)
+			*LastWriteTime = to_time_point(Status.stx_mtime);
+
+		if (ChangeTime)
+			*ChangeTime = to_time_point(Status.stx_ctime);
+
+		return true;
+	}
+
+	bool file::SetTime(
+		chrono::time_point const CreationTime,
+		chrono::time_point const LastAccessTime,
+		chrono::time_point const LastWriteTime,
+		chrono::time_point const ChangeTime
+	) const
+	{
+		// These are maintained by the system and cannot be set
+		if (CreationTime != chrono::time_point{} || ChangeTime != chrono::time_point{})
+		{
+			errno = ENOTSUP;
+			return false;
+		}
+
+		const timespec Times[]{ to_timespec(LastAccessTime), to_timespec(LastWriteTime) };
+		// Not futimens: it does not work with O_PATH
+		return utimensat(m_Handle.native_handle(), "", Times, AT_EMPTY_PATH) == 0;
+	}
+
+	bool file::GetSize(unsigned long long& Size) const
+	{
+		struct statx Status;
+		if (!get_status(m_Handle.native_handle(), "", AT_EMPTY_PATH, Status))
+			return false;
+
+		if (S_ISREG(Status.stx_mode))
+		{
+			Size = Status.stx_size;
+			return true;
+		}
+
+		if (S_ISBLK(Status.stx_mode))
+		{
+			uint64_t DeviceSize;
+			if (ioctl(m_Handle.native_handle(), BLKGETSIZE64, &DeviceSize) != 0)
+				return false;
+
+			Size = DeviceSize;
+			return true;
+		}
+
+		errno = S_ISDIR(Status.stx_mode)? EISDIR : ESPIPE;
+		return false;
+	}
+
+	bool file::FlushBuffers() const
+	{
+		return fsync(m_Handle.native_handle()) == 0;
+	}
+
+	bool file::IsSparse() const
+	{
+		struct statx Status;
+		return
+			get_status(m_Handle.native_handle(), "", AT_EMPTY_PATH, Status) &&
+			S_ISREG(Status.stx_mode) &&
+			Status.stx_blocks * 512 < Status.stx_size;
+	}
+
+	bool file::GetAllocatedRange(unsigned long long const Offset, unsigned long long& Begin, unsigned long long& End) const
+	{
+		// lseek moves the real pointer
+		m_NeedSyncPointer = true;
+
+		const auto Data = lseek(m_Handle.native_handle(), Offset, SEEK_DATA);
+		if (Data < 0)
+			return false;
+
+		// There is always an implicit hole at the end
+		const auto Hole = lseek(m_Handle.native_handle(), Data, SEEK_HOLE);
+		if (Hole < 0)
+			return false;
+
+		Begin = Data;
+		End = Hole;
+		return true;
+	}
+
+	bool file::GetFinalPathName(string& FinalFilePath) const
+	{
+		string Path;
+		if (!read_link(("/proc/self/fd/" + std::to_string(m_Handle.native_handle())).c_str(), Path))
+			return false;
+
+		// The path could be already deleted, replaced, or never exist (e.g. a pipe)
+		struct statx HandleStatus, PathStatus;
+		if (!get_status(m_Handle.native_handle(), "", AT_EMPTY_PATH, HandleStatus) || !get_link_status(to_native(Path), PathStatus))
+			return false;
+
+		if (
+			HandleStatus.stx_ino != PathStatus.stx_ino ||
+			HandleStatus.stx_dev_major != PathStatus.stx_dev_major ||
+			HandleStatus.stx_dev_minor != PathStatus.stx_dev_minor
+		)
+		{
+			errno = ENOENT;
+			return false;
+		}
+
+		FinalFilePath = std::move(Path);
+		return true;
+	}
+#endif
 
 	void file::Close()
 	{
@@ -1180,11 +2057,14 @@ namespace os::fs
 		return m_Name;
 	}
 
+#ifdef _WIN32
 	const handle& file::get() const
 	{
 		return m_Handle;
 	}
+#endif
 
+#ifdef _WIN32
 	void file::SyncPointer() const
 	{
 		if (!m_NeedSyncPointer)
@@ -1198,6 +2078,28 @@ namespace os::fs
 		m_Pointer = NewPointer.QuadPart;
 		m_NeedSyncPointer = false;
 	}
+#else
+	bool file::SyncPointer() const
+	{
+		if (!m_Handle)
+		{
+			errno = EBADF;
+			return false;
+		}
+
+		if (m_PointerError)
+		{
+			errno = m_PointerError;
+			return false;
+		}
+
+		// SetPointer moves the real pointer itself, so it is only needed after GetAllocatedRange
+		if (!m_NeedSyncPointer)
+			return true;
+
+		return SetPointer(m_Pointer, nullptr, FILE_BEGIN);
+	}
+#endif
 
 	//-------------------------------------------------------------------------
 
@@ -1224,8 +2126,12 @@ namespace os::fs
 
 		m_ChunkSize = static_cast<DWORD>(BlockSize);
 
+#ifdef _WIN32
 		BY_HANDLE_FILE_INFORMATION bhfi;
 		m_IsSparse = GetInformation(bhfi) && bhfi.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE;
+#else
+		m_IsSparse = IsSparse();
+#endif
 
 		if (!m_IsSparse)
 		{
@@ -1235,6 +2141,7 @@ namespace os::fs
 			return true;
 		}
 
+#ifdef _WIN32
 		FILE_ALLOCATED_RANGE_BUFFER QueryRange{};
 		QueryRange.Length.QuadPart = m_FileSize;
 
@@ -1258,6 +2165,16 @@ namespace os::fs
 			QueryRange.FileOffset.QuadPart = m_ChunkList.back().Offset + m_ChunkList.back().Size;
 			QueryRange.Length.QuadPart = m_FileSize - QueryRange.FileOffset.QuadPart;
 		}
+#else
+		for (unsigned long long Begin, End = 0; End < m_FileSize && GetAllocatedRange(End, Begin, End);)
+		{
+			m_AllocSize += End - Begin;
+			for (auto i = Begin; i < End; i += m_ChunkSize)
+			{
+				m_ChunkList.emplace_back(i, static_cast<DWORD>(std::min(End - i, static_cast<unsigned long long>(m_ChunkSize))));
+			}
+		}
+#endif
 
 		m_CurrentChunk = m_ChunkList.begin();
 		return !m_ChunkList.empty();
@@ -1529,12 +2446,17 @@ WARNING_POP()
 
 	bool is_not_empty_directory(string_view const Object)
 	{
+#ifdef _WIN32
 		const auto Find = enum_files(path::join(Object, L'*'));
+#else
+		const auto Find = enum_files(Object + L"/*"sv);
+#endif
 		return !Find.empty();
 	}
 
 	//-------------------------------------------------------------------------
 
+#ifdef _WIN32
 	bool is_file_name_too_long(string_view const LongName)
 	{
 		return LongName.size() >= MAX_PATH - 1;
@@ -1609,6 +2531,7 @@ WARNING_POP()
 		TargetDevicePath = os::detail::make_string_view(LinkTarget);
 		return true;
 	}
+#endif
 
 	current_directory_guard::current_directory_guard(const string_view Directory):
 		m_Directory(get_current_directory()),
@@ -1628,11 +2551,13 @@ WARNING_POP()
 		if (SetProcessRealCurrentDirectory(Directory))
 			return true;
 
+#ifdef _WIN32
 		if (last_error().Win32Error == ERROR_FILENAME_EXCED_RANGE)
 		{
 			if (string ShortDirectory; shorten(Directory, ShortDirectory, is_directory_name_too_long))
 				return SetProcessRealCurrentDirectory(ShortDirectory);
 		}
+#endif
 
 		return false;
 	}
@@ -1650,6 +2575,7 @@ WARNING_POP()
 
 	//-------------------------------------------------------------------------
 
+#ifdef _WIN32
 	namespace low
 	{
 		HANDLE create_file(const wchar_t* FileName, DWORD DesiredAccess, DWORD ShareMode, SECURITY_ATTRIBUTES* SecurityAttributes, DWORD CreationDistribution, DWORD FlagsAndAttributes, HANDLE TemplateFile)
@@ -1819,6 +2745,34 @@ WARNING_POP()
 
 		return ::SetCurrentDirectory(AddEndSlash(Directory).c_str()) != FALSE;
 	}
+#else
+	bool GetProcessRealCurrentDirectory(string& Directory)
+	{
+		struct deleter
+		{
+			void operator()(char* const Ptr) const noexcept { free(Ptr); }
+		};
+
+		const std::unique_ptr<char, deleter> Result(getcwd(nullptr, 0));
+		if (!Result)
+			return false;
+
+		// "(unreachable)/..."
+		if (*Result != '/')
+		{
+			errno = ENOENT;
+			return false;
+		}
+
+		Directory = from_native(Result.get());
+		return true;
+	}
+
+	bool SetProcessRealCurrentDirectory(string_view const Directory)
+	{
+		return chdir(native_path(Directory).c_str()) == 0;
+	}
+#endif
 
 	void InitCurrentDirectory()
 	{
@@ -1842,6 +2796,7 @@ WARNING_POP()
 
 	bool set_current_directory(const string_view PathName, const bool Validate)
 	{
+#ifdef _WIN32
 		// correct path to our standard
 		auto strDir = path::normalize_separators(PathName);
 		bool Root = false;
@@ -1854,12 +2809,22 @@ WARNING_POP()
 		{
 			DeleteEndSlash(strDir);
 		}
+#else
+		const auto strDir = full_path(PathName);
+
+		if (to_native(strDir).empty())
+		{
+			errno = ENOENT;
+			return false;
+		}
+#endif
 
 		if (strDir == CurrentDirectory())
 			return true;
 
 		if (Validate)
 		{
+#ifdef _WIN32
 			find_data fd;
 			if (!get_find_data(path::join(PathName, L'*'), fd))
 			{
@@ -1867,6 +2832,10 @@ WARNING_POP()
 				if (!(LastError == ERROR_FILE_NOT_FOUND || LastError == ERROR_NO_MORE_FILES))
 					return false;
 			}
+#else
+			if (!std::unique_ptr<DIR, detail::directory_closer>(opendir(to_native(strDir).c_str())))
+				return false;
+#endif
 		}
 
 		CurrentDirectory() = strDir;
@@ -1876,7 +2845,9 @@ WARNING_POP()
 			// https://docs.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setcurrentdirectory
 			// Starting with Windows 10, version 1607, for the unicode version of this function (SetCurrentDirectoryW), you can opt-in to remove the MAX_PATH limitation
 			// I'm not yet sure we should though
+#ifdef _WIN32
 			(features::win10_curdir && version::is_win10_1607_or_later()) ||
+#endif
 #ifndef NO_WRAPPER
 
 			// Legacy plugins expect that the current directory is set
@@ -1896,6 +2867,7 @@ WARNING_POP()
 		return create_directory(L""sv, PathName, SecurityAttributes);
 	}
 
+#ifdef _WIN32
 	bool create_directory(const string_view TemplateDirectory, const string_view NewDirectory, SECURITY_ATTRIBUTES* SecurityAttributes)
 	{
 		const auto NtNewDirectory = nt_path(NewDirectory);
@@ -2368,12 +3340,173 @@ WARNING_POP()
 		return false;
 	}
 
+#else
+	bool create_directory(string_view const TemplateDirectory, string_view const NewDirectory, SECURITY_ATTRIBUTES* const SecurityAttributes)
+	{
+		if (!check_security_attributes(SecurityAttributes))
+			return false;
+
+		mode_t Mode = 0777;
+
+		if (struct statx Status; !TemplateDirectory.empty() && get_status(AT_FDCWD, native_path(TemplateDirectory).c_str(), 0, Status) && S_ISDIR(Status.stx_mode))
+			Mode = Status.stx_mode & 0777;
+
+		return mkdir(native_path(NewDirectory).c_str(), Mode) == 0;
+	}
+
+	bool remove_directory(string_view const DirName)
+	{
+		const auto Path = native_path(DirName);
+		if (Path.empty())
+		{
+			errno = EINVAL;
+			return false;
+		}
+
+		if (rmdir(Path.c_str()) == 0)
+			return true;
+
+		// Someone deleted it already,
+		// but the job is done, no need to report the error.
+		if (errno == ENOENT)
+			return true;
+
+		// A link to a directory has FILE_ATTRIBUTE_DIRECTORY, so it must be possible to delete it as such
+		if (errno == ENOTDIR)
+		{
+			if (is_directory_reparse_point(get_file_attributes(DirName)))
+				return unlink(Path.c_str()) == 0;
+
+			errno = ENOTDIR;
+		}
+
+		return false;
+	}
+
+	bool delete_file(string_view const FileName)
+	{
+		const auto Path = native_path(FileName);
+		if (Path.empty())
+		{
+			errno = EINVAL;
+			return false;
+		}
+
+		// See remove_directory
+		return unlink(Path.c_str()) == 0 || errno == ENOENT;
+	}
+
+	bool move_file(string_view const ExistingFileName, string_view const NewFileName, DWORD const Flags)
+	{
+		// If it is not possible to rename, it fails with EXDEV regardless of MOVEFILE_COPY_ALLOWED
+		if (Flags & ~(MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED))
+		{
+			errno = ENOTSUP;
+			return false;
+		}
+
+		const auto From = full_path(ExistingFileName);
+		auto To = full_path(NewFileName);
+
+		if (NewFileName.ends_with(L'/'))
+		{
+			if (To.back() != L'/')
+				To += L'/';
+
+			To += name_part(From);
+		}
+
+		// No fallback for the file systems without RENAME_NOREPLACE: "check, then rename" can destroy someone's data
+		return renameat2(AT_FDCWD, to_native(From).c_str(), AT_FDCWD, to_native(To).c_str(), Flags & MOVEFILE_REPLACE_EXISTING? 0 : RENAME_NOREPLACE) == 0;
+	}
+
+	attributes get_file_attributes(string_view const FileName)
+	{
+		const auto Path = full_path(FileName);
+		const auto NativePath = to_native(Path);
+
+		struct statx Status;
+		if (!get_link_status(NativePath, Status))
+			return INVALID_FILE_ATTRIBUTES;
+
+		return get_attributes(AT_FDCWD, NativePath.c_str(), name_part(Path), Status);
+	}
+
+	bool set_file_attributes(string_view const FileName, attributes const Attributes)
+	{
+		const auto Path = full_path(FileName);
+		const auto NativePath = to_native(Path);
+
+		struct statx Status;
+		if (!get_link_status(NativePath, Status))
+			return false;
+
+		const auto Current = get_attributes(AT_FDCWD, NativePath.c_str(), name_part(Path), Status);
+
+		// Only FILE_ATTRIBUTE_READONLY can be changed.
+		// The others are either a part of the name or type and stay as is, or do not exist and cannot be set.
+		if (Attributes & ~(Current | FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_NORMAL))
+		{
+			errno = ENOTSUP;
+			return false;
+		}
+
+		if (!((Attributes ^ Current) & FILE_ATTRIBUTE_READONLY))
+			return true;
+
+		const mode_t Mode = Status.stx_mode & 07777;
+		const mode_t NewMode = Attributes & FILE_ATTRIBUTE_READONLY? Mode & ~(S_IWUSR | S_IWGRP | S_IWOTH) : Mode | S_IWUSR;
+		return fchmodat(AT_FDCWD, NativePath.c_str(), NewMode, AT_SYMLINK_NOFOLLOW) == 0;
+	}
+
+	bool GetTempPath(string& strBuffer)
+	{
+		const auto Variable = getenv("TMPDIR");
+		strBuffer = Variable && *Variable == '/'? from_native(Variable) : L"/tmp"s;
+
+		if (strBuffer.back() != L'/')
+			strBuffer += L'/';
+
+		return true;
+	}
+
+	string get_current_process_file_name()
+	{
+		string FileName;
+		if (!read_link("/proc/self/exe", FileName))
+			throw far_fatal_exception(L"get_current_process_file_name"sv);
+
+		return FileName;
+	}
+
+	bool get_disk_size(string_view const Path, unsigned long long* const UserTotal, unsigned long long* const TotalFree, unsigned long long* const UserFree)
+	{
+		struct statvfs Status;
+		if (statvfs(native_path(Path).c_str(), &Status) != 0)
+			return false;
+
+		const auto SetOpt = [&](unsigned long long const Blocks, unsigned long long* const To)
+		{
+			if (To)
+				*To = Blocks * Status.f_frsize;
+		};
+
+		// The reserved blocks are not available to the user
+		SetOpt(Status.f_blocks - (Status.f_bfree - Status.f_bavail), UserTotal);
+		SetOpt(Status.f_bfree, TotalFree);
+		SetOpt(Status.f_bavail, UserFree);
+
+		return true;
+	}
+#endif
+
 	bool GetFileTimeSimple(const string_view FileName, chrono::time_point* const CreationTime, chrono::time_point* const LastAccessTime, chrono::time_point* const LastWriteTime, chrono::time_point* const ChangeTime)
 	{
 		file File;
 		return File.Open(FileName, FILE_READ_ATTRIBUTES, file_share_all, nullptr, OPEN_EXISTING) && File.GetTime(CreationTime, LastAccessTime, LastWriteTime, ChangeTime);
 	}
 
+#ifdef _WIN32
 	bool get_find_data(string_view const FileName, find_data& FindData, bool ScanSymLink)
 	{
 		auto Find = enum_files(FileName, ScanSymLink);
@@ -2487,6 +3620,44 @@ WARNING_POP()
 		return false;
 	}
 
+#else
+	bool get_find_data(string_view const FileName, find_data& FindData, bool /*ScanSymLink*/)
+	{
+		const auto Path = full_path(FileName);
+		const auto Name = name_part(Path);
+
+		// '*' and '?' are valid in names, so try it as is first
+		if (fill_find_data(AT_FDCWD, to_native(Path).c_str(), Name, FindData))
+			return true;
+
+		if (has_wildcards(Name))
+		{
+			auto Find = enum_files(Path);
+			if (const auto ItemIterator = Find.begin(); ItemIterator != Find.end())
+			{
+				FindData = std::move(*ItemIterator);
+				return true;
+			}
+		}
+
+		FindData = {};
+		return false;
+	}
+
+	bool create_hard_link(string_view const FileName, string_view const ExistingFileName, SECURITY_ATTRIBUTES* const SecurityAttributes)
+	{
+		return
+			check_security_attributes(SecurityAttributes) &&
+			link(native_path(ExistingFileName).c_str(), native_path(FileName).c_str()) == 0;
+	}
+
+	bool CreateSymbolicLink(string_view const SymlinkFileName, string_view const TargetFileName, DWORD /*Flags*/)
+	{
+		// The target is stored as is. There is no difference between links to files and directories.
+		return symlink(to_native(TargetFileName).c_str(), native_path(SymlinkFileName).c_str()) == 0;
+	}
+#endif
+
 	bool is_directory_reparse_point(attributes const Attributes)
 	{
 		return Attributes != INVALID_FILE_ATTRIBUTES && flags::check_all(Attributes, FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT);
@@ -2499,13 +3670,30 @@ WARNING_POP()
 
 	bool can_create_file_in(string_view const DirectoryName)
 	{
+#ifdef _WIN32
 		return
 			// without a temporary file, see https://devblogs.microsoft.com/oldnewthing/20251203-00/?p=111836
 			create_file(DirectoryName, FILE_ADD_FILE, file_share_all, nullptr, OPEN_EXISTING) ||
 			// just in case, with a temporary file, for non-trivial setups like gh-1070
 			create_file(path::join(DirectoryName, ::uuid::str(uuid::generate())), GENERIC_WRITE, file_share_all, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE);
+#else
+		const auto Path = native_path(DirectoryName);
+
+		struct statx Status;
+		if (!get_status(AT_FDCWD, Path.c_str(), 0, Status))
+			return false;
+
+		if (!S_ISDIR(Status.stx_mode))
+		{
+			errno = ENOTDIR;
+			return false;
+		}
+
+		return faccessat(AT_FDCWD, Path.c_str(), W_OK | X_OK, AT_EACCESS) == 0;
+#endif
 	}
 
+#ifdef _WIN32
 	bool CreateSymbolicLinkInternal(string_view const Object, string_view const Target, DWORD Flags)
 	{
 		if (!imports.CreateSymbolicLinkW)
@@ -2532,9 +3720,11 @@ WARNING_POP()
 
 		return AllowedDrivesMask;
 	}
+#endif
 
 	bool is_valid_path_char(wchar_t const Char)
 	{
+#ifdef _WIN32
 		switch (Char)
 		{
 		case L'"':
@@ -2551,6 +3741,9 @@ WARNING_POP()
 		default:
 			return Char >= L' ';
 		}
+#else
+		return Char && Char != L'/';
+#endif
 	}
 }
 
@@ -2558,6 +3751,8 @@ WARNING_POP()
 
 #include "testing.hpp"
 
+// TODO: it only needs upper() from string_utils.cpp, which is not ported yet
+#ifdef _WIN32
 TEST_CASE("drives")
 {
 	static const struct
@@ -2593,4 +3788,778 @@ TEST_CASE("drives")
 		}
 	}
 }
+#else
+
+#include <filesystem>
+
+namespace
+{
+	// Everything is created in TMPDIR and deleted at the end
+	class temp_directory
+	{
+	public:
+		NONCOPYABLE(temp_directory);
+
+		temp_directory()
+		{
+			string Temp;
+			REQUIRE(os::fs::GetTempPath(Temp));
+			REQUIRE(Temp.ends_with(L'/'));
+
+			m_Native = os::fs::to_native(Temp + L"far_fs_test_XXXXXX"sv);
+			REQUIRE(mkdtemp(m_Native.data()));
+			m_Path = os::fs::from_native(m_Native);
+		}
+
+		~temp_directory()
+		{
+			std::error_code Error;
+			std::filesystem::remove_all(m_Native, Error);
+		}
+
+		string operator/(string_view const Name) const { return m_Path + L'/' + Name; }
+		std::string native(std::string_view const Name) const { return m_Native + '/' + std::string(Name); }
+		const string& path() const { return m_Path; }
+
+	private:
+		std::string m_Native;
+		string m_Path;
+	};
+
+	bool create(string_view const Name, std::string_view const Data = {})
+	{
+		const os::fs::file File(Name, GENERIC_WRITE, os::fs::file_share_all, nullptr, CREATE_NEW);
+		return File && File.Write(Data.data(), Data.size());
+	}
+
+	std::set<string> names(string_view const Mask)
+	{
+		std::set<string> Result;
+		for (const auto& i: os::fs::enum_files(Mask))
+			REQUIRE(Result.emplace(i.FileName).second);
+
+		return Result;
+	}
+}
+
+TEST_CASE("fs.posix.names")
+{
+	static const struct
+	{
+		std::string_view Native;
+		string_view Name;
+	}
+	Tests[]
+	{
+		{ "a"sv,                 L"a"sv },
+		{ "\\:"sv,               L"\\:"sv },
+		{ "\xCE\xBB"sv,          L"\x3BB"sv },
+		{ "\xE2\x82\xAC"sv,      L"\x20AC"sv },
+		{ "\xF0\x9F\x98\x80"sv,  L"\x1F600"sv },
+		{ "\xFF"sv,              L"\xDCFF"sv },                   // Invalid
+		{ "\xCE"sv,              L"\xDCCE"sv },                   // Truncated
+		{ "\xC0\xAF"sv,          L"\xDCC0\xDCAF"sv },             // Overlong
+		{ "\xED\xA0\x80"sv,      L"\xDCED\xDCA0\xDC80"sv },       // Surrogate
+		{ "\xF4\x90\x80\x80"sv,  L"\xDCF4\xDC90\xDC80\xDC80"sv }, // Out of range
+	};
+
+	for (const auto& i: Tests)
+	{
+		REQUIRE((os::fs::from_native(i.Native) == i.Name));
+		REQUIRE((os::fs::to_native(i.Name) == i.Native));
+	}
+
+	REQUIRE(os::fs::to_native(L"a\0b"sv).empty());
+	REQUIRE(os::fs::to_native(L"\xD800"sv).empty());
+
+	// All of them must be usable as real names
+	temp_directory const Dir;
+	for (const auto& i: Tests)
+	{
+		const auto Path = Dir / i.Name;
+		if (!create(Path))
+		{
+			const auto Error = errno;
+			CAPTURE(&i - Tests);
+
+			// Some file systems can be configured to reject invalid UTF-8, e.g. ZFS with utf8only=on
+			REQUIRE(Error == EILSEQ);
+			REQUIRE(std::ranges::any_of(i.Name, [](wchar_t const Char){ return in_closed_range(L'\xDC80', Char, L'\xDCFF'); }));
+			WARN("The file system does not support invalid UTF-8 in names, skipping test " << &i - Tests);
+			continue;
+		}
+
+		REQUIRE(access(Dir.native(i.Native).c_str(), F_OK) == 0);
+		REQUIRE(names(Dir / L"*"sv) == std::set{ string(i.Name) });
+		REQUIRE(os::fs::delete_file(Path));
+		REQUIRE(access(Dir.native(i.Native).c_str(), F_OK) != 0);
+	}
+
+	// A truncated name is someone else's name
+	REQUIRE(create(Dir / L"a"sv));
+	REQUIRE(!os::fs::delete_file(Dir / L"a\0b"sv));
+	REQUIRE(!os::fs::delete_file({}));
+	REQUIRE(os::fs::is_file(Dir / L"a"sv));
+}
+
+TEST_CASE("fs.posix.attributes")
+{
+	temp_directory const Dir;
+
+	const auto File = Dir / L"file"sv, Hidden = Dir / L".hidden"sv, SubDir = Dir / L"dir"sv, Missing = Dir / L"missing"sv, Fifo = Dir / L"fifo"sv;
+
+	REQUIRE(create(File, "12345"sv));
+	REQUIRE(create(Hidden));
+	REQUIRE(os::fs::create_directory(SubDir));
+	REQUIRE(mkfifo(Dir.native("fifo").c_str(), 0600) == 0);
+
+	REQUIRE(os::fs::get_file_attributes(File) == FILE_ATTRIBUTE_NORMAL);
+	REQUIRE(os::fs::get_file_attributes(Hidden) == FILE_ATTRIBUTE_HIDDEN);
+	REQUIRE(os::fs::get_file_attributes(SubDir) == FILE_ATTRIBUTE_DIRECTORY);
+	REQUIRE(os::fs::get_file_attributes(Fifo) == FILE_ATTRIBUTE_DEVICE);
+	REQUIRE(os::fs::get_file_attributes(Missing) == INVALID_FILE_ATTRIBUTES);
+	REQUIRE(os::fs::get_file_attributes(L"/"sv) != INVALID_FILE_ATTRIBUTES);
+
+	REQUIRE(os::fs::exists(File));
+	REQUIRE(os::fs::is_file(File));
+	REQUIRE(!os::fs::is_directory(File));
+	REQUIRE(os::fs::is_directory(SubDir));
+	REQUIRE(!os::fs::is_file(SubDir));
+	REQUIRE(!os::fs::exists(Missing));
+
+	REQUIRE(os::fs::set_file_attributes(File, FILE_ATTRIBUTE_READONLY));
+	REQUIRE(os::fs::get_file_attributes(File) == FILE_ATTRIBUTE_READONLY);
+
+	struct stat Status;
+	REQUIRE(stat(Dir.native("file").c_str(), &Status) == 0);
+	REQUIRE(!(Status.st_mode & 0222));
+
+	// Unsupported attributes are not silently ignored
+	REQUIRE(!os::fs::set_file_attributes(File, FILE_ATTRIBUTE_SYSTEM));
+	REQUIRE(errno == ENOTSUP);
+	REQUIRE(!os::fs::set_file_attributes(File, FILE_ATTRIBUTE_HIDDEN));
+	REQUIRE(os::fs::get_file_attributes(File) == FILE_ATTRIBUTE_READONLY);
+
+	REQUIRE(os::fs::set_file_attributes(File, FILE_ATTRIBUTE_NORMAL));
+	REQUIRE(os::fs::get_file_attributes(File) == FILE_ATTRIBUTE_NORMAL);
+	REQUIRE(os::fs::set_file_attributes(Hidden, FILE_ATTRIBUTE_NORMAL));
+	REQUIRE(!os::fs::set_file_attributes(Missing, FILE_ATTRIBUTE_NORMAL));
+
+	os::fs::find_data Data;
+	REQUIRE(os::fs::get_find_data(File, Data));
+	REQUIRE((Data.FileName == L"file"sv));
+	REQUIRE(Data.FileSize == 5);
+	REQUIRE(Data.FileId == Status.st_ino);
+	REQUIRE(Data.Attributes == FILE_ATTRIBUTE_NORMAL);
+	REQUIRE(!Data.ReparseTag);
+	REQUIRE(!Data.HasAlternateFileName());
+
+	REQUIRE(!os::fs::get_find_data(Missing, Data));
+	REQUIRE(Data.Attributes == INVALID_FILE_ATTRIBUTES);
+}
+
+TEST_CASE("fs.posix.links")
+{
+	temp_directory const Dir;
+
+	const auto File = Dir / L"file"sv, SubDir = Dir / L"dir"sv, FileLink = Dir / L"file_link"sv, DirLink = Dir / L"dir_link"sv, Dangling = Dir / L"dangling"sv, Hard = Dir / L"hard"sv;
+
+	REQUIRE(create(File, "12345"sv));
+	REQUIRE(os::fs::create_directory(SubDir));
+	REQUIRE(create(SubDir + L"/inner"sv));
+
+	REQUIRE(os::fs::CreateSymbolicLink(FileLink, L"file"sv, 0));
+	REQUIRE(os::fs::CreateSymbolicLink(DirLink, SubDir, SYMBOLIC_LINK_FLAG_DIRECTORY));
+	REQUIRE(os::fs::CreateSymbolicLink(Dangling, L"nowhere"sv, 0));
+	REQUIRE(!os::fs::CreateSymbolicLink(Dangling, L"nowhere"sv, 0));
+	REQUIRE(errno == EEXIST);
+
+	string Target;
+	REQUIRE(os::fs::read_link(Dir.native("file_link").c_str(), Target));
+	REQUIRE((Target == L"file"sv));
+
+	REQUIRE(os::fs::get_file_attributes(FileLink) == FILE_ATTRIBUTE_REPARSE_POINT);
+	REQUIRE(os::fs::get_file_attributes(DirLink) == (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY));
+	REQUIRE(os::fs::get_file_attributes(Dangling) == FILE_ATTRIBUTE_REPARSE_POINT);
+
+	os::fs::find_data Data;
+	REQUIRE(os::fs::get_find_data(DirLink, Data));
+	REQUIRE(Data.ReparseTag == IO_REPARSE_TAG_SYMLINK);
+	REQUIRE(os::fs::is_directory_symbolic_link(Data));
+	REQUIRE(os::fs::get_find_data(FileLink, Data));
+	REQUIRE(Data.ReparseTag == IO_REPARSE_TAG_SYMLINK);
+	REQUIRE(!os::fs::is_directory_symbolic_link(Data));
+
+	// Through the link
+	unsigned long long Size;
+	REQUIRE(os::fs::file(FileLink, GENERIC_READ, os::fs::file_share_all, nullptr, OPEN_EXISTING).GetSize(Size));
+	REQUIRE(Size == 5);
+	REQUIRE(names(DirLink + L"/*"sv) == std::set{ L"inner"s });
+
+	REQUIRE(os::fs::create_hard_link(Hard, File, nullptr));
+	os::fs::find_data HardData;
+	REQUIRE(os::fs::get_find_data(File, Data));
+	REQUIRE(os::fs::get_find_data(Hard, HardData));
+	REQUIRE(Data.FileId == HardData.FileId);
+
+	// The link, not the target
+	REQUIRE(os::fs::remove_directory(DirLink));
+	REQUIRE(!os::fs::exists(DirLink));
+	REQUIRE(os::fs::is_file(SubDir + L"/inner"sv));
+	REQUIRE(os::fs::delete_file(FileLink));
+	REQUIRE(os::fs::is_file(File));
+	REQUIRE(!os::fs::remove_directory(File));
+	REQUIRE(os::fs::is_file(File));
+}
+
+TEST_CASE("fs.posix.enum")
+{
+	temp_directory const Dir;
+
+	REQUIRE(!os::fs::is_not_empty_directory(Dir.path()));
+	REQUIRE(names(Dir / L"*"sv).empty());
+
+	for (const auto& i: { L"a.txt"sv, L"b.txt"sv, L"c"sv, L".d"sv, L"[e]"sv })
+		REQUIRE(create(Dir / i));
+
+	REQUIRE(os::fs::create_directory(Dir / L"sub"sv));
+
+	REQUIRE(os::fs::is_not_empty_directory(Dir.path()));
+	REQUIRE(names(Dir / L"*"sv) == std::set{ L"a.txt"s, L"b.txt"s, L"c"s, L".d"s, L"[e]"s, L"sub"s });
+	REQUIRE(names(Dir / L"*.txt"sv) == std::set{ L"a.txt"s, L"b.txt"s });
+	REQUIRE(names(Dir / L"?"sv) == std::set{ L"c"s });
+	REQUIRE(names(Dir / L"[*"sv) == std::set{ L"[e]"s });
+	REQUIRE(names(Dir / L"c"sv) == std::set{ L"c"s });
+	REQUIRE(names(Dir / L"C"sv).empty());
+	REQUIRE(names(Dir / L"missing/*"sv).empty());
+
+	// Wildcards in names are valid
+	REQUIRE(create(Dir / L"?"sv));
+	os::fs::find_data Data;
+	REQUIRE(os::fs::get_find_data(Dir / L"?"sv, Data));
+	REQUIRE((Data.FileName == L"?"sv));
+	REQUIRE(os::fs::get_find_data(Dir / L"a*"sv, Data));
+	REQUIRE((Data.FileName == L"a.txt"sv));
+
+	// Can be restarted
+	const auto Files = os::fs::enum_files(Dir / L"*.txt"sv);
+	REQUIRE(std::distance(Files.begin(), Files.end()) == 2);
+	REQUIRE(std::distance(Files.begin(), Files.end()) == 2);
+}
+
+TEST_CASE("fs.posix.file")
+{
+	temp_directory const Dir;
+	const auto Name = Dir / L"file"sv;
+
+	{
+		os::fs::file File;
+		REQUIRE(!File);
+		REQUIRE(!File.Open(Name, GENERIC_READ, os::fs::file_share_all, nullptr, OPEN_EXISTING));
+		REQUIRE(errno == ENOENT);
+		REQUIRE(File.Open(Name, GENERIC_READ | GENERIC_WRITE, os::fs::file_share_all, nullptr, CREATE_NEW));
+		REQUIRE((File.GetName() == Name));
+		REQUIRE(File.Write("0123456789", 10));
+		REQUIRE(File.GetPointer() == 10);
+		REQUIRE(File.Eof());
+
+		REQUIRE(File.SetPointer(-6, nullptr, FILE_END));
+		char Buffer[16];
+		size_t Read;
+		REQUIRE(File.Read(Buffer, 3, Read));
+		REQUIRE(std::string_view(Buffer, Read) == "456"sv);
+		REQUIRE(File.GetPointer() == 7);
+		REQUIRE(!File.Eof());
+
+		REQUIRE(File.SetPointer(2, nullptr, FILE_BEGIN));
+		REQUIRE(File.Write("XY", 2));
+		REQUIRE(File.SetPointer(1, nullptr, FILE_CURRENT));
+		REQUIRE(File.SetEnd());
+
+		unsigned long long Size;
+		REQUIRE(File.GetSize(Size));
+		REQUIRE(Size == 5);
+
+		REQUIRE(File.SetPointer(0, nullptr, FILE_BEGIN));
+		REQUIRE(File.Read(Buffer, sizeof(Buffer), Read));
+		REQUIRE(std::string_view(Buffer, Read) == "01XY4"sv);
+		REQUIRE(File.Read(Buffer, sizeof(Buffer), Read));
+		REQUIRE(!Read);
+		REQUIRE(File.FlushBuffers());
+
+		string FinalPath;
+		REQUIRE(File.GetFinalPathName(FinalPath));
+		REQUIRE(FinalPath.ends_with(L"/file"sv));
+		REQUIRE(os::fs::delete_file(Name));
+		REQUIRE(!File.GetFinalPathName(FinalPath));
+
+		auto Moved = std::move(File);
+		REQUIRE(!File);
+		REQUIRE(Moved);
+		Moved.Close();
+		REQUIRE(!Moved);
+	}
+
+	const auto open = [&](DWORD const Access, DWORD const Mode, DWORD const Flags = 0)
+	{
+		return os::fs::file(Name, Access, os::fs::file_share_all, nullptr, Mode, Flags);
+	};
+
+	const auto size = [&]
+	{
+		os::fs::find_data Data;
+		REQUIRE(os::fs::get_find_data(Name, Data));
+		return Data.FileSize;
+	};
+
+	REQUIRE(!open(GENERIC_WRITE, TRUNCATE_EXISTING));
+	REQUIRE(open(GENERIC_WRITE, OPEN_ALWAYS).Write("123", 3));
+	REQUIRE(size() == 3);
+	REQUIRE(!open(GENERIC_WRITE, CREATE_NEW));
+	REQUIRE(errno == EEXIST);
+	REQUIRE(open(FILE_APPEND_DATA, OPEN_EXISTING).Write("45", 2));
+	REQUIRE(size() == 5);
+	REQUIRE(!open(GENERIC_READ, OPEN_EXISTING).Write("1", 1));
+	REQUIRE(open(GENERIC_WRITE, CREATE_ALWAYS));
+	REQUIRE(size() == 0);
+
+	// Unsupported parameters are not silently ignored
+	REQUIRE(!open(GENERIC_READ, 42));
+	REQUIRE(errno == EINVAL);
+	REQUIRE(!open(GENERIC_READ, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE));
+	REQUIRE(errno == ENOTSUP);
+	REQUIRE(!open(GENERIC_READ | GENERIC_EXECUTE, OPEN_EXISTING));
+	REQUIRE(errno == ENOTSUP);
+
+	// 0 is a valid descriptor and must not be confused with an invalid handle
+	const auto Stdin = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+	::close(STDIN_FILENO);
+	const auto Zero = open(GENERIC_READ, OPEN_EXISTING);
+	const auto IsZeroUsed = fcntl(STDIN_FILENO, F_GETFD) != -1;
+	const auto IsZeroValid = Zero.operator bool();
+	if (Stdin >= 0)
+	{
+		dup2(Stdin, STDIN_FILENO);
+		::close(Stdin);
+	}
+	REQUIRE(IsZeroUsed);
+	REQUIRE(IsZeroValid);
+}
+
+TEST_CASE("fs.posix.file.data_safety")
+{
+	temp_directory const Dir;
+	const auto Name = Dir / L"file"sv;
+	REQUIRE(create(Name, "abcdef"sv));
+
+	// Not os::fs, so that a broken implementation cannot hide the damage
+	const auto content = [&]
+	{
+		const auto Descriptor = ::open(Dir.native("file").c_str(), O_RDONLY | O_CLOEXEC);
+		REQUIRE(Descriptor >= 0);
+		char Buffer[64];
+		const auto Size = ::read(Descriptor, Buffer, sizeof(Buffer));
+		::close(Descriptor);
+		REQUIRE(Size >= 0);
+		return std::string(Buffer, Size);
+	};
+
+	const auto open = [&](DWORD const Access, DWORD const Mode)
+	{
+		return os::fs::file(Name, Access, os::fs::file_share_all, nullptr, Mode);
+	};
+
+	constexpr auto Max = std::numeric_limits<long long>::max();
+	constexpr auto Min = std::numeric_limits<long long>::min();
+
+	SECTION("invalid seeks")
+	{
+		static const struct
+		{
+			long long Distance;
+			DWORD Method;
+			int Error;
+		}
+		Tests[]
+		{
+			{ -1,  FILE_BEGIN,   EINVAL },
+			{ Min, FILE_BEGIN,   EINVAL },
+			{ -4,  FILE_CURRENT, EINVAL },
+			{ Min, FILE_CURRENT, EINVAL },
+			{ Max, FILE_CURRENT, EOVERFLOW },
+			{ -7,  FILE_END,     EINVAL },
+			{ Min, FILE_END,     EINVAL },
+			{ Max, FILE_END,     EOVERFLOW },
+			{ 0,   3,            EINVAL },
+			{ 0,   0xFFFFFFFF,   EINVAL },
+		};
+
+		for (const auto& i: Tests)
+		{
+			CAPTURE(i.Distance, i.Method);
+
+			auto File = open(GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING);
+			REQUIRE(File);
+			REQUIRE(File.SetPointer(3, nullptr, FILE_BEGIN));
+
+			unsigned long long NewPointer = 42;
+			errno = 0;
+			REQUIRE(!File.SetPointer(i.Distance, &NewPointer, i.Method));
+			REQUIRE(errno == i.Error);
+			REQUIRE(NewPointer == 42);
+			REQUIRE(File.GetPointer() == 3);
+
+			// The result of SetPointer could be ignored
+			errno = 0;
+			REQUIRE(!File.Write("Z", 1));
+			REQUIRE(errno == i.Error);
+
+			char Char;
+			size_t Read = 42;
+			REQUIRE(!File.Read(&Char, 1, Read));
+			REQUIRE(!Read);
+			REQUIRE(!File.SetEnd());
+			REQUIRE(!File.SetPointer(0, nullptr, FILE_CURRENT));
+			REQUIRE(!File.Write("Z", 1));
+			REQUIRE(content() == "abcdef"sv);
+
+			// The state survives a move
+			auto Moved = std::move(File);
+			REQUIRE(!Moved.Write("Z", 1));
+			REQUIRE(content() == "abcdef"sv);
+
+			// An absolute position fixes it
+			REQUIRE(Moved.SetPointer(1, &NewPointer, FILE_BEGIN));
+			REQUIRE(NewPointer == 1);
+			REQUIRE(Moved.Read(&Char, 1, Read));
+			REQUIRE(Read == 1);
+			REQUIRE(Char == 'b');
+			REQUIRE(Moved.GetPointer() == 2);
+		}
+	}
+
+	SECTION("unseekable objects")
+	{
+		// The size is not available
+		const os::fs::file Directory(Dir.path(), GENERIC_READ, os::fs::file_share_all, nullptr, OPEN_EXISTING);
+		REQUIRE(Directory);
+		REQUIRE(!Directory.SetPointer(0, nullptr, FILE_END));
+		REQUIRE(errno == EISDIR);
+
+		REQUIRE(mkfifo(Dir.native("fifo").c_str(), 0600) == 0);
+		const os::fs::file Fifo(Dir / L"fifo"sv, GENERIC_READ | GENERIC_WRITE, os::fs::file_share_all, nullptr, OPEN_EXISTING);
+		REQUIRE(Fifo);
+		REQUIRE(Fifo.Write("12", 2));
+		char Char;
+		size_t Read;
+		REQUIRE(Fifo.Read(&Char, 1, Read));
+		REQUIRE(Char == '1');
+		REQUIRE(!Fifo.SetPointer(0, nullptr, FILE_BEGIN));
+		REQUIRE(errno == ESPIPE);
+		REQUIRE(!Fifo.Read(&Char, 1, Read));
+		REQUIRE(!Fifo.SetPointer(0, nullptr, FILE_END));
+	}
+
+	SECTION("closed")
+	{
+		auto File = open(GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING);
+		File.Close();
+		char Char;
+		size_t Read;
+		REQUIRE(!File.SetPointer(0, nullptr, FILE_BEGIN));
+		REQUIRE(errno == EBADF);
+		REQUIRE(!File.Read(&Char, 1, Read));
+		REQUIRE(!File.Write("Z", 1));
+		REQUIRE(!File.Write("", 0));
+		REQUIRE(!File.SetEnd());
+
+		// The error belongs to the previous file
+		REQUIRE(File.Open(Name, GENERIC_READ, os::fs::file_share_all, nullptr, OPEN_EXISTING));
+		REQUIRE(File.Read(&Char, 1, Read));
+		REQUIRE(Char == 'a');
+	}
+
+	SECTION("truncation requires write access")
+	{
+		for (const auto Mode: { TRUNCATE_EXISTING, CREATE_ALWAYS })
+		{
+			for (const DWORD Access: { DWORD{}, DWORD{ GENERIC_READ }, DWORD{ FILE_READ_DATA }, DWORD{ FILE_READ_ATTRIBUTES }, DWORD{ FILE_WRITE_ATTRIBUTES }, DWORD{ FILE_APPEND_DATA }, DWORD{ GENERIC_READ | FILE_APPEND_DATA } })
+			{
+				CAPTURE(Mode, Access);
+				REQUIRE(!open(Access, Mode));
+				REQUIRE(errno == EACCES);
+				REQUIRE(content() == "abcdef"sv);
+			}
+		}
+
+		REQUIRE(!os::fs::file(Dir / L"new"sv, GENERIC_READ, os::fs::file_share_all, nullptr, CREATE_ALWAYS));
+		REQUIRE(!os::fs::exists(Dir / L"new"sv));
+
+		REQUIRE(open(GENERIC_WRITE, TRUNCATE_EXISTING));
+		REQUIRE(content().empty());
+		REQUIRE(open(FILE_WRITE_DATA, CREATE_ALWAYS).Write("1", 1));
+		REQUIRE(content() == "1"sv);
+	}
+
+	SECTION("access is not extended")
+	{
+		char Char;
+		size_t Read;
+
+		const auto verify_attributes_only = [&](const os::fs::file& File)
+		{
+			REQUIRE(File);
+			REQUIRE(!File.Read(&Char, 1, Read));
+			REQUIRE(!File.Write("Z", 1));
+			os::chrono::time_point Time;
+			REQUIRE(File.GetTime(nullptr, nullptr, &Time, nullptr));
+		};
+
+		verify_attributes_only(open(0, OPEN_EXISTING));
+		verify_attributes_only(open(FILE_READ_ATTRIBUTES, OPEN_ALWAYS));
+		verify_attributes_only(os::fs::file(Dir / L"new1"sv, 0, os::fs::file_share_all, nullptr, CREATE_NEW));
+		verify_attributes_only(os::fs::file(Dir / L"new2"sv, 0, os::fs::file_share_all, nullptr, OPEN_ALWAYS));
+		REQUIRE(os::fs::is_file(Dir / L"new1"sv));
+		REQUIRE(os::fs::is_file(Dir / L"new2"sv));
+		REQUIRE(!open(0, CREATE_NEW));
+		REQUIRE(errno == EEXIST);
+
+		auto ReadOnly = open(GENERIC_READ, OPEN_EXISTING);
+		REQUIRE(!ReadOnly.Write("Z", 1));
+		REQUIRE(!ReadOnly.SetEnd());
+		REQUIRE(!open(GENERIC_WRITE, OPEN_EXISTING).Read(&Char, 1, Read));
+		REQUIRE(content() == "abcdef"sv);
+	}
+
+	SECTION("append only")
+	{
+		auto File = open(FILE_APPEND_DATA | GENERIC_READ, OPEN_EXISTING);
+		REQUIRE(File);
+
+		// The position is 0 here
+		REQUIRE(!File.SetEnd());
+		REQUIRE(errno == EACCES);
+		REQUIRE(content() == "abcdef"sv);
+
+		REQUIRE(File.Write("gh", 2));
+		REQUIRE(content() == "abcdefgh"sv);
+		REQUIRE(File.GetPointer() == 8);
+
+		REQUIRE(File.SetPointer(1, nullptr, FILE_BEGIN));
+		char Char;
+		size_t Read;
+		REQUIRE(File.Read(&Char, 1, Read));
+		REQUIRE(Char == 'b');
+		REQUIRE(File.Write("i", 1));
+		REQUIRE(content() == "abcdefghi"sv);
+		REQUIRE(File.GetPointer() == 9);
+
+		REQUIRE(!File.SetPointer(-1, nullptr, FILE_BEGIN));
+		REQUIRE(!File.Write("Z", 1));
+		REQUIRE(content() == "abcdefghi"sv);
+
+		// With both rights it is an ordinary file
+		auto Both = open(FILE_APPEND_DATA | FILE_WRITE_DATA, OPEN_EXISTING);
+		REQUIRE(Both.Write("A", 1));
+		REQUIRE(content() == "Abcdefghi"sv);
+		REQUIRE(Both.GetPointer() == 1);
+		REQUIRE(Both.SetEnd());
+		REQUIRE(content() == "A"sv);
+	}
+
+	SECTION("zero length")
+	{
+		const auto File = open(GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING);
+		REQUIRE(File.Write("", 0));
+		REQUIRE(!File.GetPointer());
+		REQUIRE(content() == "abcdef"sv);
+	}
+}
+
+TEST_CASE("fs.posix.time")
+{
+	using namespace os::chrono;
+
+	temp_directory const Dir;
+	const auto Name = Dir / L"file"sv;
+
+	const auto Before = nt_clock::now();
+	REQUIRE(create(Name));
+
+	time_point Creation, Access, Write, Change;
+	REQUIRE(os::fs::GetFileTimeSimple(Name, &Creation, &Access, &Write, &Change));
+	// The resolution of the file system can be low, but not that low
+	REQUIRE(Write + 5s > Before);
+	REQUIRE(Write < Before + 1min);
+
+	const auto
+		NewAccess = nt_clock::from_time_t(1'000'000'000) + hectonanoseconds(1234567),
+		NewWrite = nt_clock::from_time_t(-1) + hectonanoseconds(5'000'000); // Before 1970
+
+	{
+		// It should work without any access to the content
+		const os::fs::file File(Name, FILE_WRITE_ATTRIBUTES, os::fs::file_share_all, nullptr, OPEN_EXISTING);
+		REQUIRE(File);
+		REQUIRE(File.SetTime({}, NewAccess, {}, {}));
+		time_point SameWrite;
+		REQUIRE(File.GetTime(nullptr, &Access, &SameWrite, nullptr));
+		REQUIRE((Access == NewAccess));
+		REQUIRE((SameWrite == Write));
+
+		REQUIRE(File.SetTime({}, {}, NewWrite, {}));
+		REQUIRE(!File.SetTime(NewAccess, {}, NewAccess, {}));
+		REQUIRE(errno == ENOTSUP);
+	}
+
+	struct stat Status;
+	REQUIRE(stat(Dir.native("file").c_str(), &Status) == 0);
+	REQUIRE(Status.st_atim.tv_sec == 1'000'000'000);
+	REQUIRE(Status.st_atim.tv_nsec == 123'456'700);
+	REQUIRE(Status.st_mtim.tv_sec == -1);
+	REQUIRE(Status.st_mtim.tv_nsec == 500'000'000);
+
+	os::fs::find_data Data;
+	REQUIRE(os::fs::get_find_data(Name, Data));
+	REQUIRE((Data.LastWriteTime == NewWrite));
+
+	// The link itself
+	const auto Link = Dir / L"link"sv;
+	REQUIRE(os::fs::CreateSymbolicLink(Link, L"file"sv, 0));
+	REQUIRE(os::fs::file(Link, FILE_WRITE_ATTRIBUTES, os::fs::file_share_all, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT).SetTime({}, {}, NewAccess, {}));
+	REQUIRE(os::fs::get_find_data(Link, Data));
+	REQUIRE((Data.LastWriteTime == NewAccess));
+	REQUIRE(os::fs::get_find_data(Name, Data));
+	REQUIRE((Data.LastWriteTime == NewWrite));
+}
+
+TEST_CASE("fs.posix.move")
+{
+	temp_directory const Dir;
+	const auto A = Dir / L"a"sv, B = Dir / L"b"sv, Sub = Dir / L"sub"sv;
+
+	REQUIRE(create(A, "a"sv));
+	REQUIRE(create(B, "bb"sv));
+	REQUIRE(os::fs::create_directory(Sub));
+	REQUIRE(!os::fs::create_directory(Sub));
+	REQUIRE(errno == EEXIST);
+
+	// Must not overwrite without an explicit request
+	REQUIRE(!os::fs::move_file(A, B));
+	REQUIRE(errno == EEXIST);
+	REQUIRE(os::fs::is_file(A));
+
+	REQUIRE(os::fs::move_file(A, B, MOVEFILE_REPLACE_EXISTING));
+	REQUIRE(!os::fs::exists(A));
+	os::fs::find_data Data;
+	REQUIRE(os::fs::get_find_data(B, Data));
+	REQUIRE(Data.FileSize == 1);
+
+	REQUIRE(os::fs::move_file(B, Sub + L'/'));
+	REQUIRE(os::fs::is_file(Sub + L"/b"sv));
+
+	REQUIRE(!os::fs::remove_directory(Sub));
+	REQUIRE(errno == ENOTEMPTY);
+	REQUIRE(os::fs::delete_file(Sub + L"/b"sv));
+	REQUIRE(os::fs::remove_directory(Sub));
+	REQUIRE(!os::fs::exists(Sub));
+}
+
+TEST_CASE("fs.posix.current_directory")
+{
+	temp_directory const Dir;
+	REQUIRE(os::fs::create_directory(Dir / L"sub"sv));
+	REQUIRE(create(Dir / L"sub/file"sv));
+
+	string Real;
+	REQUIRE(os::fs::GetProcessRealCurrentDirectory(Real));
+
+	{
+		os::fs::current_directory_guard const Guard(Dir.path() + L'/');
+		REQUIRE((os::fs::get_current_directory() == Dir.path()));
+		REQUIRE(os::fs::is_directory(L"sub"sv));
+		REQUIRE(names(L"*"sv) == std::set{ L"sub"s });
+
+		REQUIRE(os::fs::set_current_directory(L"sub"sv));
+		REQUIRE((os::fs::get_current_directory() == Dir / L"sub"sv));
+		REQUIRE(os::fs::is_file(L"file"sv));
+
+		REQUIRE(!os::fs::set_current_directory(L"missing"sv));
+		REQUIRE(!os::fs::set_current_directory(L"file"sv));
+		REQUIRE((os::fs::get_current_directory() == Dir / L"sub"sv));
+
+		// It is logical, the process directory must stay the same
+		string Current;
+		REQUIRE(os::fs::GetProcessRealCurrentDirectory(Current));
+		REQUIRE((Current == Real));
+	}
+
+	{
+		os::fs::process_current_directory_guard const Guard(Dir / L"sub"sv);
+		REQUIRE(access("file", F_OK) == 0);
+	}
+
+	string Current;
+	REQUIRE(os::fs::GetProcessRealCurrentDirectory(Current));
+	REQUIRE((Current == Real));
+}
+
+TEST_CASE("fs.posix.sparse")
+{
+	temp_directory const Dir;
+	const auto Name = Dir / L"sparse"sv;
+	constexpr auto BlockSize = 65536u, Blocks = 64u;
+	constexpr auto DataOffset = 16ull * BlockSize;
+
+	{
+		os::fs::file File(Name, GENERIC_WRITE, os::fs::file_share_all, nullptr, CREATE_NEW);
+		const std::vector<char> Data(BlockSize, 'x');
+		REQUIRE(File.SetPointer(DataOffset, nullptr, FILE_BEGIN));
+		REQUIRE(File.Write(Data.data(), Data.size()));
+		REQUIRE(File.SetPointer(BlockSize * Blocks, nullptr, FILE_BEGIN));
+		REQUIRE(File.SetEnd());
+		REQUIRE(File.FlushBuffers());
+	}
+
+	os::fs::file_walker Walker;
+	REQUIRE(Walker.Open(Name, GENERIC_READ, os::fs::file_share_all, nullptr, OPEN_EXISTING));
+	REQUIRE(Walker.InitWalk(BlockSize));
+	REQUIRE(Walker.GetPointer() == 0);
+
+	// Not all file systems support holes, but the data must be found anyway
+	auto Found = false;
+	do
+	{
+		if (Walker.GetChunkOffset() <= DataOffset && DataOffset < Walker.GetChunkOffset() + Walker.GetChunkSize())
+			Found = true;
+	}
+	while (Walker.Step());
+
+	REQUIRE(Found);
+
+	// The walker queries the system and moves the real pointer, it must not affect reading
+	REQUIRE(Walker.SetPointer(DataOffset, nullptr, FILE_BEGIN));
+	char Char;
+	size_t Read;
+	REQUIRE(Walker.Read(&Char, 1, Read));
+	REQUIRE(Read == 1);
+	REQUIRE(Char == 'x');
+}
+
+TEST_CASE("fs.posix.disk")
+{
+	temp_directory const Dir;
+
+	unsigned long long Total{}, TotalFree{}, UserFree{};
+	REQUIRE(os::fs::get_disk_size(Dir.path(), &Total, &TotalFree, &UserFree));
+	REQUIRE(Total >= UserFree);
+	REQUIRE(TotalFree >= UserFree);
+	REQUIRE(!os::fs::get_disk_size(Dir / L"missing"sv, &Total, &TotalFree, &UserFree));
+
+	REQUIRE(os::fs::can_create_file_in(Dir.path()));
+	REQUIRE(!os::fs::can_create_file_in(Dir / L"missing"sv));
+
+	REQUIRE(os::fs::is_valid_path_char(L'\\'));
+	REQUIRE(!os::fs::is_valid_path_char(L'/'));
+}
+#endif
 #endif

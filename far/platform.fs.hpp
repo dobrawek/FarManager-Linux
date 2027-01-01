@@ -51,8 +51,17 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 namespace os::fs
 {
+	// Everything that is declared here for a platform is implemented for that platform.
+	// What is not ported yet is under _WIN32, so that an attempt to use it remains a compilation error.
+	//
+	// Notes on the POSIX implementation:
+	// - The error code is in errno.
+	// - Paths use '/'. Relative ones are resolved against get_current_directory(), same as in Windows.
+	// - Names are not necessarily valid UTF-8. An invalid byte XX is represented as U+DCXX, which is lossless.
+
 	namespace detail
 	{
+#ifdef _WIN32
 		struct find_handle_closer
 		{
 			void operator()(HANDLE Handle) const noexcept;
@@ -67,6 +76,36 @@ namespace os::fs
 		{
 			void operator()(HANDLE Handle) const noexcept;
 		};
+#else
+		struct directory_closer
+		{
+			void operator()(DIR* Directory) const noexcept;
+		};
+
+		// Not os::handle: 0 is a valid descriptor
+		class file_descriptor
+		{
+		public:
+			NONCOPYABLE(file_descriptor);
+
+			file_descriptor() = default;
+			explicit file_descriptor(int Descriptor);
+			file_descriptor(file_descriptor&& rhs) noexcept;
+			file_descriptor& operator=(file_descriptor&& rhs) noexcept;
+			~file_descriptor();
+
+			[[nodiscard]]
+			explicit operator bool() const noexcept;
+
+			[[nodiscard]]
+			int native_handle() const;
+
+			void close();
+
+		private:
+			int m_Descriptor{ -1 };
+		};
+#endif
 	}
 
 	namespace state
@@ -74,13 +113,17 @@ namespace os::fs
 		void set_current_directory_syncronisation(bool Value);
 	}
 
+#ifdef _WIN32
 	using find_handle = os::detail::handle_t<detail::find_handle_closer>;
 	using find_file_handle = os::detail::handle_t<detail::find_file_handle_closer>;
 	using find_volume_handle = os::detail::handle_t<detail::find_volume_handle_closer>;
+#endif
 
 	using drives_set = std::bitset<'Z' - 'A' + 1>;
 
+#ifdef _WIN32
 	using security_descriptor = block_ptr<SECURITY_DESCRIPTOR, default_buffer_size>;
+#endif
 
 	using attributes = DWORD;
 
@@ -131,7 +174,9 @@ namespace os::fs
 		[[nodiscard]]
 		string get_win32nt_root_directory(wchar_t Letter);
 
+#ifdef _WIN32
 		unsigned get_type(string_view Path);
+#endif
 	}
 
 	class [[nodiscard]] enum_drives: public enumerator<enum_drives, wchar_t>
@@ -161,10 +206,15 @@ namespace os::fs
 		bool get(bool Reset, find_data& Value) const;
 
 		string m_Object;
+#ifdef _WIN32
 		bool m_ScanSymlink;
 		mutable find_file_handle m_Handle;
+#else
+		mutable std::unique_ptr<DIR, detail::directory_closer> m_Directory;
+#endif
 	};
 
+#ifdef _WIN32
 	class [[nodiscard]] enum_names: public enumerator<enum_names, string>
 	{
 		IMPLEMENTS_ENUMERATOR(enum_names);
@@ -227,6 +277,7 @@ namespace os::fs
 		mutable std::optional<size_t> m_Index{};
 		mutable ULONG m_Context{};
 	};
+#endif
 
 	class file
 	{
@@ -236,7 +287,9 @@ namespace os::fs
 
 		file();
 
+#ifdef _WIN32
 		explicit file(handle&& Handle);
+#endif
 
 		explicit file(auto&&... Args)
 		{
@@ -283,6 +336,7 @@ namespace os::fs
 
 		bool FlushBuffers() const;
 
+#ifdef _WIN32
 		[[nodiscard]]
 		bool GetInformation(BY_HANDLE_FILE_INFORMATION& info) const;
 
@@ -297,6 +351,14 @@ namespace os::fs
 
 		[[nodiscard]]
 		bool NtQueryInformationFile(void* FileInformation, size_t Length, FILE_INFORMATION_CLASS FileInformationClass, NTSTATUS* Status = nullptr) const;
+#else
+		[[nodiscard]]
+		bool IsSparse() const;
+
+		// The first range with data at or after Offset. Returns false and sets ENXIO if there are no more.
+		[[nodiscard]]
+		bool GetAllocatedRange(unsigned long long Offset, unsigned long long& Begin, unsigned long long& End) const;
+#endif
 
 		[[nodiscard]]
 		bool GetFinalPathName(string& FinalFilePath) const;
@@ -309,13 +371,27 @@ namespace os::fs
 		[[nodiscard]]
 		const string& GetName() const;
 
+#ifdef _WIN32
 		[[nodiscard]]
 		const handle& get() const;
+#endif
 
 	private:
+#ifdef _WIN32
 		void SyncPointer() const;
 
 		handle m_Handle;
+#else
+		// Nothing can be read, written or truncated if it fails
+		[[nodiscard]]
+		bool SyncPointer() const;
+
+		detail::file_descriptor m_Handle;
+		// The result of SetPointer is often ignored. If it fails, the position is not what the caller thinks it is,
+		// so all the operations that depend on it fail with this error until the next successful absolute SetPointer.
+		mutable int m_PointerError{};
+		bool m_AppendOnly{};
+#endif
 		mutable unsigned long long m_Pointer;
 		mutable bool m_NeedSyncPointer;
 		string m_Name;
@@ -426,6 +502,7 @@ namespace os::fs
 	[[nodiscard]]
 	bool is_not_empty_directory(string_view Object);
 
+#ifdef _WIN32
 	bool is_file_name_too_long(string_view LongName);
 	bool is_directory_name_too_long(string_view LongName);
 
@@ -433,6 +510,7 @@ namespace os::fs
 
 	[[nodiscard]]
 	bool resolve_kernel_link(string_view DevicePath, string& TargetDevicePath);
+#endif
 
 	class current_directory_guard
 	{
@@ -466,6 +544,7 @@ namespace os::fs
 		file_share_read = FILE_SHARE_READ | FILE_SHARE_DELETE,
 		file_share_all = file_share_read | FILE_SHARE_WRITE;
 
+#ifdef _WIN32
 	namespace low
 	{
 		[[nodiscard]]
@@ -513,6 +592,7 @@ namespace os::fs
 		[[nodiscard]]
 		bool set_volume_label(const wchar_t* Object, const wchar_t* Label);
 	}
+#endif
 
 	[[nodiscard]]
 	bool GetProcessRealCurrentDirectory(string& Directory);
@@ -535,8 +615,10 @@ namespace os::fs
 	[[nodiscard]]
 	bool remove_directory(string_view DirName);
 
+#ifdef _WIN32
 	[[nodiscard]]
 	handle create_file(string_view Object, DWORD DesiredAccess, DWORD ShareMode, SECURITY_ATTRIBUTES* SecurityAttributes, DWORD CreationDistribution, DWORD FlagsAndAttributes = 0, HANDLE TemplateFile = nullptr, bool ForceElevation = false);
+#endif
 
 	[[nodiscard]]
 	bool delete_file(string_view FileName);
@@ -550,14 +632,18 @@ namespace os::fs
 		DWORD CallbackReason
 	)>;
 
+#ifdef _WIN32
 	[[nodiscard]]
 	bool copy_file(string_view ExistingFileName, string_view NewFileName, progress_routine ProgressRoutine, DWORD CopyFlags);
+#endif
 
 	[[nodiscard]]
 	bool move_file(string_view ExistingFileName, string_view NewFileName, DWORD Flags = 0);
 
+#ifdef _WIN32
 	[[nodiscard]]
 	bool replace_file(string_view ReplacedFileName, string_view ReplacementFileName, string_view BackupFileName, DWORD Flags = 0);
+#endif
 
 	[[nodiscard]]
 	attributes get_file_attributes(string_view FileName);
@@ -565,6 +651,7 @@ namespace os::fs
 	[[nodiscard]]
 	bool set_file_attributes(string_view FileName, attributes Attributes);
 
+#ifdef _WIN32
 	[[nodiscard]]
 	bool GetLongPathName(string_view ShortPath, string& LongPath);
 
@@ -586,15 +673,20 @@ namespace os::fs
 	[[nodiscard]]
 	bool SearchPath(const wchar_t* Path, string_view FileName, const wchar_t* Extension, string& strDest);
 
+#endif
+
 	[[nodiscard]]
 	bool GetTempPath(string& strBuffer);
 
+#ifdef _WIN32
 	[[nodiscard]]
 	bool get_module_file_name(HANDLE hProcess, HMODULE hModule, string& strFileName);
+#endif
 
 	[[nodiscard]]
 	string get_current_process_file_name();
 
+#ifdef _WIN32
 	[[nodiscard]]
 	security::descriptor get_file_security(string_view Object, SECURITY_INFORMATION RequestedInformation);
 
@@ -615,6 +707,7 @@ namespace os::fs
 
 	[[nodiscard]]
 	bool set_volume_label(string_view Object, string const& Label);
+#endif
 
 	[[nodiscard]]
 	bool get_disk_size(string_view Path, unsigned long long* UserTotal, unsigned long long* TotalFree, unsigned long long* UserFree);
@@ -625,8 +718,10 @@ namespace os::fs
 	[[nodiscard]]
 	bool get_find_data(string_view FileName, find_data& FindData, bool ScanSymLink = true);
 
+#ifdef _WIN32
 	[[nodiscard]]
 	bool IsDiskInDrive(string_view Root);
+#endif
 
 	[[nodiscard]]
 	bool create_hard_link(string_view FileName, string_view ExistingFileName, SECURITY_ATTRIBUTES* SecurityAttributes);
@@ -634,11 +729,13 @@ namespace os::fs
 	[[nodiscard]]
 	bool CreateSymbolicLink(string_view SymlinkFileName, string_view TargetFileName, DWORD Flags);
 
+#ifdef _WIN32
 	[[nodiscard]]
 	bool set_file_encryption(string_view FileName, bool Encrypt);
 
 	[[nodiscard]]
 	bool detach_virtual_disk(string_view Object, VIRTUAL_STORAGE_TYPE& VirtualStorageType);
+#endif
 
 	[[nodiscard]]
 	bool is_directory_reparse_point(attributes Attributes);
@@ -649,12 +746,14 @@ namespace os::fs
 	[[nodiscard]]
 	bool can_create_file_in(string_view DirectoryName);
 
+#ifdef _WIN32
 
 	[[nodiscard]]
 	bool CreateSymbolicLinkInternal(string_view Object, string_view Target, DWORD Flags);
 
 	[[nodiscard]]
 	drives_set allowed_drives_mask();
+#endif
 
 	bool is_allocation_size_read(find_data const& FindData);
 	bool get_allocation_size(string_view FileName, unsigned long long& AllocationSize);

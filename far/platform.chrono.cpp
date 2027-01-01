@@ -36,7 +36,11 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "platform.chrono.hpp"
 
 // Internal:
+#ifdef _WIN32
 #include "log.hpp"
+#else
+#include "format.hpp"
+#endif
 
 // Platform:
 #include "platform.hpp"

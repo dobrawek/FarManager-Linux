@@ -71,8 +71,10 @@ bool GetReparsePointInfo(string_view Object, string& DestBuffer, DWORD* ReparseT
 
 bool GetSubstName(int DriveType, string_view Path, string& strTargetPath);
 bool GetSubstName(string_view Path, string& TargetPath);
+#ifdef _WIN32
 bool GetVHDInfo(string_view RootDirectory, string &strVolumePath, VIRTUAL_STORAGE_TYPE* StorageType = nullptr);
 bool detach_vhd(string_view RootDirectory, bool& IsVhd);
+#endif
 
 string GetPathRoot(string_view Path);
 
