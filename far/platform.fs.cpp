@@ -226,8 +226,7 @@ namespace os::fs
 		}
 	}
 
-	// Returns an empty string if Str contains something that cannot be a part of a name.
-	static std::string to_native(string_view const Str)
+	std::string to_native(string_view const Str)
 	{
 		std::string Result;
 		Result.reserve(Str.size());
@@ -282,7 +281,7 @@ namespace os::fs
 
 	// A name is just a sequence of bytes. Whatever is not valid UTF-8 must survive the round trip,
 	// otherwise we will not be able to access the file, so invalid bytes are mapped to U+DC80 - U+DCFF.
-	static string from_native(std::string_view const Str)
+	string from_native(std::string_view const Str)
 	{
 		string Result;
 		Result.reserve(Str.size());
@@ -322,6 +321,17 @@ namespace os::fs
 		return Result;
 	}
 
+	static string_view without_trailing_slashes(string_view Path)
+	{
+		while (Path.size() > 1 && Path.back() == L'/')
+			Path.remove_suffix(1);
+
+		return Path;
+	}
+
+	// Trailing slashes are significant and must reach the system: "name/" can only be a directory or a link to it.
+	// The system verifies that atomically with the operation itself. Without the slash "name/" would be a different object,
+	// e.g. an attempt to delete or overwrite a directory could destroy a file or a link.
 	static string full_path(string_view const Path)
 	{
 		if (Path.empty())
@@ -338,11 +348,6 @@ namespace os::fs
 		}
 
 		Result += Path;
-
-		// "link/" is the target, not the link
-		while (Result.size() > 1 && Result.back() == L'/')
-			Result.pop_back();
-
 		return Result;
 	}
 
@@ -352,8 +357,10 @@ namespace os::fs
 		return to_native(full_path(Path));
 	}
 
-	static string_view name_part(string_view const Path)
+	// The name only, without trailing slashes
+	static string_view name_part(string_view const FullPath)
 	{
+		const auto Path = without_trailing_slashes(FullPath);
 		const auto Pos = Path.rfind(L'/');
 		return Pos == Path.npos? Path : Path.substr(Pos + 1);
 	}
@@ -1285,12 +1292,15 @@ namespace os::fs
 			if (!has_wildcards(Name))
 				return fill_find_data(AT_FDCWD, to_native(m_Object).c_str(), Name, Value);
 
-			const auto Directory = string_view(m_Object).substr(0, m_Object.size() - Name.size());
+			const auto Directory = string_view(m_Object).substr(0, Name.data() - m_Object.data());
 			m_Directory.reset(opendir(Directory.empty()? "." : to_native(Directory).c_str()));
 		}
 
 		if (!m_Directory)
 			return false;
+
+		// "*/"
+		const auto is_suitable = [&]{ return !m_Object.ends_with(L'/') || Value.Attributes & FILE_ATTRIBUTE_DIRECTORY; };
 
 		for (;;)
 		{
@@ -1307,7 +1317,12 @@ namespace os::fs
 				continue;
 
 			if (fill_find_data(dirfd(m_Directory.get()), Entry->d_name, EntryName, Value))
-				return true;
+			{
+				if (is_suitable())
+					return true;
+
+				continue;
+			}
 
 			// Already deleted
 			if (errno == ENOENT)
@@ -1328,6 +1343,9 @@ namespace os::fs
 
 			if (Entry->d_type == DT_LNK)
 				Value.ReparseTag = IO_REPARSE_TAG_SYMLINK;
+
+			if (!is_suitable())
+				continue;
 
 			return true;
 		}
@@ -2810,7 +2828,7 @@ WARNING_POP()
 			DeleteEndSlash(strDir);
 		}
 #else
-		const auto strDir = full_path(PathName);
+		const string strDir(without_trailing_slashes(full_path(PathName)));
 
 		if (to_native(strDir).empty())
 		{
@@ -3408,13 +3426,9 @@ WARNING_POP()
 		const auto From = full_path(ExistingFileName);
 		auto To = full_path(NewFileName);
 
-		if (NewFileName.ends_with(L'/'))
-		{
-			if (To.back() != L'/')
-				To += L'/';
-
+		// Into the directory
+		if (To.ends_with(L'/'))
 			To += name_part(From);
-		}
 
 		// No fallback for the file systems without RENAME_NOREPLACE: "check, then rename" can destroy someone's data
 		return renameat2(AT_FDCWD, to_native(From).c_str(), AT_FDCWD, to_native(To).c_str(), Flags & MOVEFILE_REPLACE_EXISTING? 0 : RENAME_NOREPLACE) == 0;
@@ -4462,6 +4476,244 @@ TEST_CASE("fs.posix.move")
 	REQUIRE(os::fs::delete_file(Sub + L"/b"sv));
 	REQUIRE(os::fs::remove_directory(Sub));
 	REQUIRE(!os::fs::exists(Sub));
+}
+
+TEST_CASE("fs.posix.trailing_slash")
+{
+	temp_directory const Dir;
+
+	REQUIRE(create(Dir / L"plain"sv, "abcdef"sv));
+	REQUIRE(create(Dir / L"other"sv, "other"sv));
+	REQUIRE(::mkdir(Dir.native("dir").c_str(), 0700) == 0);
+	REQUIRE(::mkdir(Dir.native("sub").c_str(), 0700) == 0);
+	REQUIRE(create(Dir / L"dir/inner"sv, "inner"sv));
+	REQUIRE(::symlink("plain", Dir.native("file_link").c_str()) == 0);
+	REQUIRE(::symlink("dir", Dir.native("dir_link").c_str()) == 0);
+	REQUIRE(::symlink("nowhere", Dir.native("dangling").c_str()) == 0);
+
+	// All the checks below use the system directly, so that a broken implementation cannot hide the damage
+	const auto status = [&](std::string_view const Name)
+	{
+		struct stat Status{};
+		if (::lstat(Dir.native(Name).c_str(), &Status) != 0)
+		{
+			REQUIRE(errno == ENOENT);
+			Status.st_mode = 0;
+		}
+		return Status;
+	};
+
+	const auto exists = [&](std::string_view const Name) { return status(Name).st_mode != 0; };
+
+	const auto content = [&](std::string_view const Name)
+	{
+		const auto Descriptor = ::open(Dir.native(Name).c_str(), O_RDONLY | O_CLOEXEC);
+		REQUIRE(Descriptor >= 0);
+		char Buffer[64];
+		const auto Size = ::read(Descriptor, Buffer, sizeof(Buffer));
+		::close(Descriptor);
+		REQUIRE(Size >= 0);
+		return std::string(Buffer, Size);
+	};
+
+	static constexpr std::string_view Names[]{ "plain", "other", "dir", "sub", "file_link", "dir_link", "dangling", "dir/inner" };
+
+	std::vector<struct stat> Before;
+	for (const auto& i: Names)
+		Before.emplace_back(status(i));
+
+	const auto verify_intact = [&]
+	{
+		for (const auto& i: Names)
+		{
+			CAPTURE(i);
+			const auto& Old = Before[&i - Names];
+			const auto New = status(i);
+			REQUIRE(New.st_ino == Old.st_ino);
+			REQUIRE(New.st_mode == Old.st_mode);
+			REQUIRE(New.st_nlink == Old.st_nlink);
+			REQUIRE(New.st_size == Old.st_size);
+		}
+
+		REQUIRE(content("plain") == "abcdef"sv);
+		REQUIRE(content("other") == "other"sv);
+		REQUIRE(content("dir/inner") == "inner"sv);
+		REQUIRE(!exists("new"));
+		REQUIRE(!exists("nowhere"));
+		REQUIRE(!exists("sub/plain"));
+		REQUIRE(!exists("sub/file_link"));
+		REQUIRE(!exists("sub/dir_link"));
+		REQUIRE(!exists("sub/dangling"));
+	};
+
+	const auto try_open = [&](string const& Name)
+	{
+		for (const auto Mode: { CREATE_NEW, CREATE_ALWAYS, OPEN_EXISTING, OPEN_ALWAYS, TRUNCATE_EXISTING })
+		{
+			for (const DWORD Access: { DWORD{ GENERIC_WRITE }, DWORD{ GENERIC_READ | GENERIC_WRITE }, DWORD{ FILE_APPEND_DATA }, DWORD{ GENERIC_READ }, DWORD{ FILE_READ_ATTRIBUTES } })
+			{
+				for (const DWORD Flags: { DWORD{}, DWORD{ FILE_FLAG_OPEN_REPARSE_POINT } })
+				{
+					CAPTURE(Mode, Access, Flags);
+					os::fs::file File;
+					REQUIRE(!File.Open(Name, Access, os::fs::file_share_all, nullptr, Mode, Flags));
+					verify_intact();
+				}
+			}
+		}
+	};
+
+	SECTION("not a directory")
+	{
+		for (const auto& Name: { L"plain/"s, L"plain//"s, L"file_link/"s })
+		{
+			CAPTURE(os::fs::to_native(Name));
+			const auto Path = Dir / Name;
+
+			{
+				os::fs::file File;
+				REQUIRE(!File.Open(Path, GENERIC_WRITE, os::fs::file_share_all, nullptr, TRUNCATE_EXISTING));
+				REQUIRE(errno == ENOTDIR);
+				verify_intact();
+			}
+
+			try_open(Path);
+
+			REQUIRE(!os::fs::delete_file(Path));
+			REQUIRE(errno == ENOTDIR);
+			verify_intact();
+
+			REQUIRE(!os::fs::remove_directory(Path));
+			REQUIRE(errno == ENOTDIR);
+			verify_intact();
+
+			for (const auto& To: { L"new"s, L"other"s, L"sub/"s })
+			{
+				for (const DWORD Flags: { 0, MOVEFILE_REPLACE_EXISTING })
+				{
+					REQUIRE(!os::fs::move_file(Path, Dir / To, Flags));
+					verify_intact();
+				}
+			}
+
+			// Not a directory to move into
+			REQUIRE(!os::fs::move_file(Dir / L"other"sv, Path, MOVEFILE_REPLACE_EXISTING));
+			REQUIRE(errno == ENOTDIR);
+			verify_intact();
+
+			REQUIRE(!os::fs::create_hard_link(Dir / L"new"sv, Path, nullptr));
+			REQUIRE(!os::fs::create_hard_link(Path, Dir / L"other"sv, nullptr));
+			REQUIRE(!os::fs::CreateSymbolicLink(Path, L"other"sv, 0));
+			REQUIRE(!os::fs::create_directory(Path));
+			verify_intact();
+
+			REQUIRE(os::fs::get_file_attributes(Path) == INVALID_FILE_ATTRIBUTES);
+			REQUIRE(errno == ENOTDIR);
+			REQUIRE(!os::fs::set_file_attributes(Path, FILE_ATTRIBUTE_READONLY));
+			verify_intact();
+
+			os::fs::find_data Data;
+			REQUIRE(!os::fs::get_find_data(Path, Data));
+			REQUIRE(names(Path).empty());
+			REQUIRE(!os::fs::exists(Path));
+			REQUIRE(!os::fs::can_create_file_in(Path));
+			REQUIRE(!os::fs::set_current_directory(Path));
+		}
+	}
+
+	SECTION("relative")
+	{
+		os::fs::current_directory_guard const Guard(Dir.path());
+		try_open(L"plain/"s);
+		REQUIRE(!os::fs::delete_file(L"plain/"sv));
+		REQUIRE(!os::fs::move_file(L"plain/"sv, L"new"sv));
+		verify_intact();
+	}
+
+	SECTION("missing")
+	{
+		try_open(Dir / L"new/"sv);
+		try_open(Dir / L"dangling/"sv);
+
+		REQUIRE(!os::fs::CreateSymbolicLink(Dir / L"new/"sv, L"plain"sv, 0));
+		REQUIRE(!os::fs::create_hard_link(Dir / L"new/"sv, Dir / L"plain"sv, nullptr));
+		REQUIRE(!os::fs::move_file(Dir / L"plain"sv, Dir / L"new/"sv));
+		REQUIRE(!os::fs::move_file(Dir / L"dangling/"sv, Dir / L"new"sv));
+		REQUIRE(!os::fs::delete_file(Dir / L"dangling/"sv));
+		verify_intact();
+
+		REQUIRE(os::fs::create_directory(Dir / L"new/"sv));
+		REQUIRE(S_ISDIR(status("new").st_mode));
+	}
+
+	SECTION("directory")
+	{
+		const auto Path = Dir / L"dir/"sv;
+
+		REQUIRE(os::fs::get_file_attributes(Path) == FILE_ATTRIBUTE_DIRECTORY);
+		os::fs::find_data Data;
+		REQUIRE(os::fs::get_find_data(Path, Data));
+		REQUIRE((Data.FileName == L"dir"sv));
+		REQUIRE(os::fs::file(Path, GENERIC_READ, os::fs::file_share_all, nullptr, OPEN_EXISTING));
+		REQUIRE(!os::fs::delete_file(Path));
+		REQUIRE(!os::fs::remove_directory(Path));
+		REQUIRE(errno == ENOTEMPTY);
+		verify_intact();
+
+		REQUIRE(names(Dir / L"*/"sv) == std::set{ L"dir"s, L"sub"s, L"dir_link"s });
+
+		REQUIRE(os::fs::set_file_attributes(Path, FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY));
+		REQUIRE(!(status("dir").st_mode & 0222));
+		REQUIRE(os::fs::set_file_attributes(Path, FILE_ATTRIBUTE_DIRECTORY));
+
+		REQUIRE(os::fs::move_file(Path, Dir / L"new"sv));
+		REQUIRE(!exists("dir"));
+		REQUIRE(content("new/inner") == "inner"sv);
+
+		REQUIRE(os::fs::move_file(Dir / L"new/"sv, Dir / L"sub/"sv));
+		REQUIRE(!exists("new"));
+		REQUIRE(content("sub/new/inner") == "inner"sv);
+
+		REQUIRE(os::fs::delete_file(Dir / L"sub/new/inner"sv));
+		REQUIRE(os::fs::remove_directory(Dir / L"sub/new/"sv));
+		REQUIRE(!exists("sub/new"));
+	}
+
+	SECTION("link to a directory")
+	{
+		const auto Path = Dir / L"dir_link/"sv;
+
+		// The target
+		REQUIRE(os::fs::get_file_attributes(Path) == FILE_ATTRIBUTE_DIRECTORY);
+		REQUIRE(os::fs::file(Path, GENERIC_READ, os::fs::file_share_all, nullptr, OPEN_EXISTING));
+		REQUIRE(names(Path + L'*') == std::set{ L"inner"s });
+
+		// Neither the link nor the target
+		REQUIRE(!os::fs::delete_file(Path));
+		REQUIRE(!os::fs::remove_directory(Path));
+		REQUIRE(errno == ENOTDIR);
+		REQUIRE(!os::fs::move_file(Path, Dir / L"new"sv));
+		REQUIRE(!os::fs::move_file(Path, Dir / L"sub/"sv));
+		verify_intact();
+
+		REQUIRE(os::fs::move_file(Dir / L"plain"sv, Path));
+		REQUIRE(!exists("plain"));
+		REQUIRE(content("dir/plain") == "abcdef"sv);
+
+		// Must not overwrite inside either
+		REQUIRE(create(Dir / L"plain"sv, "new"sv));
+		REQUIRE(!os::fs::move_file(Dir / L"plain"sv, Path));
+		REQUIRE(errno == EEXIST);
+		REQUIRE(content("plain") == "new"sv);
+		REQUIRE(content("dir/plain") == "abcdef"sv);
+
+		// The link itself
+		REQUIRE(os::fs::move_file(Dir / L"dir_link"sv, Dir / L"new"sv));
+		REQUIRE(S_ISLNK(status("new").st_mode));
+		REQUIRE(os::fs::remove_directory(Dir / L"new"sv));
+		REQUIRE(!exists("new"));
+		REQUIRE(content("dir/inner") == "inner"sv);
+	}
 }
 
 TEST_CASE("fs.posix.current_directory")

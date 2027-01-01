@@ -52,6 +52,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 namespace os::env
 {
+#ifdef _WIN32
 	provider::strings::strings():
 		m_Data(GetEnvironmentStrings())
 	{
@@ -123,6 +124,60 @@ namespace os::env
 		ErrorGuard.dismiss();
 		return false;
 	}
+#else
+	// setenv is not synchronised with getenv and environ.
+	// This does not cover the C library itself, but at least our own threads are safe, same as in Windows.
+	static std::mutex s_EnvironmentLock;
+
+	provider::strings::strings()
+	{
+		// A double null-terminated list, same as in Windows
+		string Data;
+
+		{
+			SCOPED_ACTION(std::scoped_lock)(s_EnvironmentLock);
+
+			for (auto i = environ; i && *i; ++i)
+			{
+				Data += fs::from_native(*i);
+				Data += L'\0';
+			}
+		}
+
+		if (Data.empty())
+			Data += L'\0';
+
+		const auto Size = Data.size() + 1;
+		m_Data = new wchar_t[Size];
+		std::copy_n(Data.c_str(), Size, m_Data);
+	}
+
+	provider::strings::~strings()
+	{
+		delete[] m_Data;
+	}
+
+	const wchar_t* provider::strings::data() const
+	{
+		return m_Data;
+	}
+
+	//-------------------------------------------------------------------------
+
+	bool get(const string_view Name, string& Value)
+	{
+		const auto NativeName = fs::to_native(Name);
+
+		SCOPED_ACTION(std::scoped_lock)(s_EnvironmentLock);
+
+		const auto NativeValue = getenv(NativeName.c_str());
+		if (!NativeValue)
+			return false;
+
+		Value = fs::from_native(NativeValue);
+		return true;
+	}
+#endif
 
 	string get(const string_view Name)
 	{
@@ -131,6 +186,7 @@ namespace os::env
 		return Result;
 	}
 
+#ifdef _WIN32
 	bool set(const string_view Name, const string_view Value)
 	{
 		return ::SetEnvironmentVariable(null_terminated(Name).c_str(), null_terminated(Value).c_str()) != FALSE;
@@ -185,6 +241,69 @@ namespace os::env
 		const auto PathExt = get(L"PATHEXT"sv);
 		return !PathExt.empty()? PathExt : L".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC"s;
 	}
+#else
+	bool set(const string_view Name, const string_view Value)
+	{
+		const auto NativeValue = fs::to_native(Value);
+		if (NativeValue.empty() && !Value.empty())
+		{
+			errno = EINVAL;
+			return false;
+		}
+
+		const auto NativeName = fs::to_native(Name);
+
+		SCOPED_ACTION(std::scoped_lock)(s_EnvironmentLock);
+		return setenv(NativeName.c_str(), NativeValue.c_str(), true) == 0;
+	}
+
+	bool del(const string_view Name)
+	{
+		const auto NativeName = fs::to_native(Name);
+
+		SCOPED_ACTION(std::scoped_lock)(s_EnvironmentLock);
+		return unsetenv(NativeName.c_str()) == 0;
+	}
+
+	// The syntax is %NAME%, same as in Windows: Far uses it in its own settings. The names are case-sensitive.
+	string expand(const string_view Str)
+	{
+		string Result;
+
+		for (size_t Pos = 0;;)
+		{
+			const auto Begin = Str.find(L'%', Pos);
+			const auto End = Begin == Str.npos? Str.npos : Str.find(L'%', Begin + 1);
+
+			if (End == Str.npos)
+			{
+				Result += Str.substr(Pos);
+				return Result;
+			}
+
+			Result += Str.substr(Pos, Begin - Pos);
+
+			const auto Name = Str.substr(Begin + 1, End - Begin - 1);
+
+			if (string Value; get(Name, Value))
+			{
+				Result += Value;
+				Pos = End + 1;
+			}
+			else if (Name == L"CD"sv)
+			{
+				Result += fs::get_current_directory();
+				Pos = End + 1;
+			}
+			else
+			{
+				// Unknown names are left as is, and the second % can be the beginning of the next name
+				Result += Str.substr(Begin, End - Begin);
+				Pos = End;
+			}
+		}
+	}
+#endif
 }
 
 #ifdef ENABLE_TESTS
@@ -211,6 +330,67 @@ TEST_CASE("platform.env")
 	REQUIRE(os::env::del(Name));
 	REQUIRE(!os::env::get(Name, Str));
 
+#ifdef _WIN32
 	REQUIRE(!os::env::get_pathext().empty());
+#endif
 }
+
+#ifndef _WIN32
+TEST_CASE("platform.env.posix")
+{
+	const auto Name = L"FAR_TEST_ENV_NAME"sv;
+
+	string Str;
+
+	// Not valid UTF-8
+	REQUIRE(setenv("FAR_TEST_ENV_NAME", "a\xFF\xC4\x85", true) == 0);
+	REQUIRE(os::env::get(Name, Str));
+	REQUIRE((Str == L"a\xDCFF\x105"sv));
+	REQUIRE(os::env::set(Name, Str));
+	REQUIRE(getenv("FAR_TEST_ENV_NAME") == "a\xFF\xC4\x85"sv);
+
+	REQUIRE(!os::env::set(Name, L"a\0b"sv));
+	REQUIRE(!os::env::set(L""sv, L"a"sv));
+	REQUIRE(!os::env::set(L"a=b"sv, L"a"sv));
+
+	REQUIRE(os::env::set(Name, L"%VALUE%"sv));
+
+	static const struct
+	{
+		string_view Src, Expected;
+	}
+	Tests[]
+	{
+		{ {},                                 {} },
+		{ L"%"sv,                             L"%"sv },
+		{ L"%%"sv,                            L"%%"sv },
+		{ L"100%"sv,                          L"100%"sv },
+		{ L"%FAR_TEST_ENV_NAME"sv,            L"%FAR_TEST_ENV_NAME"sv },
+		{ L"%FAR_TEST_ENV_NAME%"sv,           L"%VALUE%"sv },
+		{ L"%far_test_env_name%"sv,           L"%far_test_env_name%"sv },
+		{ L"50%FAR_TEST_ENV_NAME%%"sv,        L"50%VALUE%%"sv },
+		{ L"%FAR_TEST_?%FAR_TEST_ENV_NAME%"sv, L"%FAR_TEST_?%VALUE%"sv },
+	};
+
+	for (const auto& i: Tests)
+	{
+		REQUIRE((os::env::expand(i.Src) == i.Expected));
+	}
+
+	const auto find = [&]
+	{
+		const os::env::provider::strings Strings;
+		for (auto Ptr = Strings.data(); *Ptr; Ptr += string_view(Ptr).size() + 1)
+		{
+			if (string_view(Ptr) == L"FAR_TEST_ENV_NAME=%VALUE%"sv)
+				return true;
+		}
+		return false;
+	};
+
+	REQUIRE(find());
+	REQUIRE(os::env::del(Name));
+	REQUIRE(!find());
+}
+#endif
 #endif

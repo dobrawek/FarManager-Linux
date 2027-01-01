@@ -6,7 +6,9 @@
 z listy `SRCS` w `makefile_gcc` natywnym GCC, plik po pliku, i służy do prowadzenia portu.
 Nie linkuje Fara. Kompilacja dla Windows pozostaje bez zmian.
 
-Wymagania: Linux x86_64, GCC 14+, GNU make 4+, m4, gawk, python3, binutils.
+Wymagania: Linux x86_64, glibc z `statx`, `renameat2` i `fchmodat` bez podążania za dowiązaniami, zamontowany `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils.
+
+Testowano tylko z glibc 2.43 i GCC 15.2.0: kompilację przeniesionych plików i ich testy jednostkowe, nie samego Fara. Minimalna wersja glibc nie jest znana, inne biblioteki C nie były testowane.
 
 Polecenia należy uruchamiać w katalogu `far`:
 
@@ -15,11 +17,11 @@ Polecenia należy uruchamiać w katalogu `far`:
 | `make -f makefile_gcc_linux -j8 check` | Kompiluje już przeniesione pliki i sprawdza, czy powstały niepuste obiekty ELF, a potem uruchamia `test`. Musi się udać. |
 | `make -f makefile_gcc_linux -j8 test` | Linkuje oryginalne pliki z `TEST_SRCS` z programem uruchamiającym Catch2 (`testing_native.cpp`) i wykonuje ich testy jednostkowe. Musi się udać. |
 | `make -f makefile_gcc_linux -j8 status` | Próbuje skompilować wszystkie pliki, wypisuje podsumowanie i pierwszy błąd każdego nieudanego. |
-| `make -f makefile_gcc_linux main` | Kompiluje oryginalny `main.cpp` i pokazuje wszystkie jego błędy. |
+| `make -f makefile_gcc_linux main` | Kompiluje oryginalny `main.cpp`. Musi się udać. |
 | `make -f makefile_gcc_linux -j8 -k` | Kompiluje wszystko. |
 | `make -f makefile_gcc_linux clean` | Czyści. |
 
-Wszystko poza `check`, `test` i `clean` obecnie **kończy się błędem i jest to oczekiwane**: kod wyjścia jest niezerowy,
+Wszystko poza `check`, `test`, `main` i `clean` obecnie **kończy się błędem i jest to oczekiwane**: kod wyjścia jest niezerowy,
 dopóki nie skompilują się wszystkie pliki. Wyniki trafiają do `Release.64.linux.gcc`.
 
 Zasady:
@@ -33,6 +35,17 @@ Zasady:
 - Kod błędu jest w `errno`. Nieobsługiwane parametry kończą się błędem `ENOTSUP`. Bez wpływu pozostają tylko tryb współdzielenia (nie ma obowiązkowych blokad) i zwykłe podpowiedzi.
 - `CREATE_ALWAYS` i `TRUNCATE_EXISTING` wymagają prawa do zapisu (samo dopisywanie nie wystarcza). Po nieudanym `SetPointer` odczyt, zapis i `SetEnd` kończą się błędem aż do następnego udanego ustawienia pozycji bezwzględnej.
 - Ścieżki używają `/`. `path::separator` i reszta `pathmix` nadal są tylko dla Windows.
+- Końcowy ukośnik jest przekazywany do systemu: `nazwa/` to katalog lub cel dowiązania do niego, nigdy plik ani samo dowiązanie. Ani `delete_file`, ani `remove_directory` nie usuwa `dowiązanie/`. `move_file` do `nazwa/` przenosi do tego katalogu.
 - Bajty nazw niebędące poprawnym UTF-8 są zamieniane na U+DC80 - U+DCFF i z powrotem.
 - `FILE_ATTRIBUTE_READONLY` oznacza brak praw do zapisu, `FILE_ATTRIBUTE_HIDDEN` - kropkę na początku nazwy, `FILE_ATTRIBUTE_REPARSE_POINT` - dowiązanie symboliczne.
 - Czas utworzenia można odczytać, ale nie ustawić.
+
+Uruchamianie (`main.cpp`) w Linuksie:
+- Kompiluje się, ale nie da się go jeszcze zlinkować ani uruchomić: większość wywoływanego kodu jest w nieprzeniesionych plikach, np. `console`, `configdb`, `plugins`, `pathmix`, `exception_handler`.
+- Argumenty są czytane z `/proc/self/cmdline`: mogą być potrzebne jeszcze przed `main()`.
+- Tylko `-` rozpoczyna przełącznik: `/` rozpoczyna ścieżkę. Nazwy zaczynające się od `-` należy podawać jako `./-nazwa`.
+- Ścieżka względna z `:`, np. `katalog/a:b`, nadal jest brana za prefiks wtyczki (`GetPluginPrefixPath` w `pathmix`). Nie dotyczy to ścieżek bezwzględnych.
+- Domyślny profil: `$XDG_CONFIG_HOME/Far Manager/Profile` (`~/.config`), profil lokalny: `$XDG_STATE_HOME/Far Manager/Profile` (`~/.local/state`). Będą użyteczne dopiero po przeniesieniu `path::separator`.
+- `%NAZWA%` jest rozwijana tak samo jak w Windows, ale wielkość liter w nazwach ma znaczenie.
+- Nie dotyczy, tylko Windows: SEH i vectored handlers, raporty CRT i obsługa jego nieprawidłowych parametrów, `SetErrorMode`, low-fragmentation heap, `RegisterApplicationRestart`, `SetConsoleKeyShortcuts`.
+- Jeszcze nieprzeniesione: obsługa awarii, czyli krytyczne sygnały (`unhandled_exception_filter`), `abort()` (`signal_handler`), `new_handler`, `restore_system_exception_handler`. `main.cpp` nadal używa ich wszystkich, więc do czasu implementacji będą to błędy linkera.

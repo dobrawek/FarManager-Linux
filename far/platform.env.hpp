@@ -63,6 +63,7 @@ namespace os::env
 			wchar_t* m_Data{};
 		};
 
+#ifdef _WIN32
 		class block
 		{
 		public:
@@ -77,6 +78,7 @@ namespace os::env
 		private:
 			wchar_t* m_Data{};
 		};
+#endif
 	}
 
 	bool get(string_view Name, string& Value);
@@ -91,8 +93,10 @@ namespace os::env
 	[[nodiscard]]
 	string expand(string_view Str);
 
+#ifdef _WIN32
 	[[nodiscard]]
 	string get_pathext();
+#endif
 }
 
 #endif // PLATFORM_ENV_HPP_0266D13F_F208_49D6_B3FF_A87D0131D2D3

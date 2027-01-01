@@ -150,6 +150,7 @@ READY_SRCS = \
 	keybar.cpp \
 	language.cpp \
 	lockscrn.cpp \
+	main.cpp \
 	manager.cpp \
 	menubar.cpp \
 	message.cpp \
@@ -159,6 +160,7 @@ READY_SRCS = \
 	palette.cpp \
 	panel.cpp \
 	platform.chrono.cpp \
+	platform.env.cpp \
 	platform.fs.cpp \
 	platform.security.cpp \
 	plugsettings.cpp \
@@ -169,6 +171,7 @@ READY_SRCS = \
 	refreshwindowmanager.cpp \
 	savescr.cpp \
 	scantree.cpp \
+	scrbuf.cpp \
 	scrobj.cpp \
 	scrsaver.cpp \
 	shortcuts.cpp \
@@ -190,6 +193,7 @@ check: $(patsubst %.cpp,$(OBJDIR)%.o,$(READY_SRCS))
 # If a test does need something like that, it is a linker error.
 TEST_SRCS = \
 	platform.chrono.cpp \
+	platform.env.cpp \
 	platform.fs.cpp \
 
 TEST_RUNNER = $(OBJDIR)testing_native

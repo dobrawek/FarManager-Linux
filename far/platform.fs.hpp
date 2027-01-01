@@ -123,6 +123,16 @@ namespace os::fs
 
 #ifdef _WIN32
 	using security_descriptor = block_ptr<SECURITY_DESCRIPTOR, default_buffer_size>;
+#else
+	// The name conversion described above.
+	// It is also used for everything else that can contain names, e.g. command line arguments and environment variables.
+
+	// Returns an empty string if Str contains something that cannot be a part of a name
+	[[nodiscard]]
+	std::string to_native(string_view Str);
+
+	[[nodiscard]]
+	string from_native(std::string_view Str);
 #endif
 
 	using attributes = DWORD;

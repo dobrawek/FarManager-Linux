@@ -76,7 +76,10 @@ public:
 	~unhandled_exception_filter();
 
 private:
+#ifdef _WIN32
 	PTOP_LEVEL_EXCEPTION_FILTER m_PreviousFilter;
+#endif
+	// The implementation is not ported yet, so there is no state for other platforms here
 };
 
 class signal_handler
@@ -92,6 +95,9 @@ private:
 	signal_handler_t m_PreviousHandler;
 };
 
+#ifdef _WIN32
+// Features of Windows and the Microsoft CRT.
+// On other platforms failed assertions and heap corruption end up in abort(), see signal_handler.
 class invalid_parameter_handler
 {
 public:
@@ -124,9 +130,13 @@ public:
 private:
 	void* m_Handler;
 };
+#endif
 
 void restore_system_exception_handler();
 
+#ifdef _WIN32
+// There are no structured exceptions on other platforms.
+// The code that relies on them has to be ported separately, so its usage must remain a compilation error.
 class seh_exception: public os::event
 {
 public:
@@ -142,6 +152,7 @@ public:
 private:
 	std::unique_ptr<seh_exception_impl> m_Impl;
 };
+#endif
 
 namespace detail
 {
@@ -154,10 +165,12 @@ namespace detail
 	};
 
 	void cpp_try(function_ref<void()> Callable, function_ref<void(source_location const&)> UnknownHandler, function_ref<void(std::exception const&, source_location const&)> StdHandler, source_location const& Location);
+#ifdef _WIN32
 	void seh_try(function_ref<void()> Callable, function_ref<DWORD(EXCEPTION_POINTERS*)> Filter, function_ref<void(DWORD)> Handler);
 	int seh_filter(EXCEPTION_POINTERS const* Info, Plugin const* Module, source_location const& Location = source_location::current());
 	int seh_thread_filter(seh_exception& Exception, EXCEPTION_POINTERS const* Info);
 	void seh_thread_handler(DWORD ExceptionCode);
+#endif
 	void set_fp_exceptions(bool Enable);
 }
 
@@ -272,6 +285,7 @@ public:
 
 void rethrow_if(std::exception_ptr& Ptr);
 
+#ifdef _WIN32
 template<typename function>
 auto seh_try(function const& Callable, auto const& Filter, auto const& Handler)
 {
@@ -318,5 +332,6 @@ auto seh_try_thread(seh_exception& Exception, auto const& Callable)
 		detail::seh_thread_handler
 	);
 }
+#endif
 
 #endif // EXCEPTION_HANDLER_HPP_F7B85E85_71DD_483D_BD7F_B26B8566AC8E

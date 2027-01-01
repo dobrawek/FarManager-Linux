@@ -67,13 +67,17 @@ namespace os::debug
 
 	constexpr NTSTATUS EH_EXCEPTION_NUMBER = 0xE06D7363; // 'msc'
 
+#ifdef _WIN32
 	EXCEPTION_POINTERS exception_information();
 	EXCEPTION_POINTERS fake_exception_information(unsigned Code, bool Continuable = false);
+#endif
 
 	// Symbols should be initialized before calling these.
 	// Use tracer.*, they do exactly that.
 	std::vector<stack_frame> current_stacktrace(size_t FramesToSkip = 0, size_t FramesToCapture = std::numeric_limits<size_t>::max());
+#ifdef _WIN32
 	std::vector<stack_frame> stacktrace(CONTEXT ContextRecord, HANDLE ThreadHandle);
+#endif
 	std::vector<stack_frame> exception_stacktrace();
 
 	bool is_inline_frame(DWORD InlineContext);
@@ -108,8 +112,10 @@ namespace os::debug
 	string demangle(const char* SymbolName);
 	void demangle(string& SymbolName);
 
+#ifdef _WIN32
 	void crt_report_to_ui();
 	void crt_report_to_stderr();
+#endif
 }
 
 #endif // PLATFORM_DEBUG_HPP_8453E69F_3955_416D_BB64_A3A88D3D1D8D

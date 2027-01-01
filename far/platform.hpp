@@ -237,9 +237,11 @@ namespace os
 	using nt_handle = detail::handle_t<detail::nt_handle_closer>;
 	using printer_handle = detail::handle_t<detail::printer_handle_closer>;
 
+#ifdef _WIN32
 	void set_error_mode(unsigned Mask);
 	void unset_error_mode(unsigned Mask);
 	void set_preferred_error_mode();
+#endif
 
 	[[nodiscard]]
 	NTSTATUS get_last_nt_status(void const* Teb);

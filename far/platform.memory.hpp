@@ -65,7 +65,9 @@ namespace os::memory
 	[[nodiscard]]
 	bool is_pointer(uintptr_t Address);
 
+#ifdef _WIN32
 	void enable_low_fragmentation_heap();
+#endif
 }
 
 #endif // PLATFORM_MEMORY_HPP_87E958A6_C4DE_4F53_A9F6_337D97D664E6

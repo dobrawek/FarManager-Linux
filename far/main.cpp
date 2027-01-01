@@ -90,6 +90,10 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // External:
 
+#ifndef _WIN32
+#include <pwd.h>
+#endif
+
 #ifdef ENABLE_TESTS
 #include "testing.hpp"
 #endif
@@ -97,6 +101,67 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 //----------------------------------------------------------------------------
 
 global *Global = nullptr;
+
+#ifndef _WIN32
+// Same as GetCommandLine, this must be available at any time: e.g. the log needs the run mode and can be used before main().
+// /proc is required anyway, see os::fs::get_current_process_file_name.
+static std::string get_native_command_line()
+{
+	const os::fs::file File(L"/proc/self/cmdline"sv, GENERIC_READ, os::fs::file_share_all, nullptr, OPEN_EXISTING);
+
+	std::string Result;
+	char Buffer[4096];
+	size_t Read;
+
+	while (File && File.Read(Buffer, sizeof(Buffer), Read))
+	{
+		if (!Read)
+			return Result;
+
+		Result.append(Buffer, Read);
+	}
+
+	throw far_fatal_exception(L"Cannot read /proc/self/cmdline"sv);
+}
+
+class command_line_args
+{
+public:
+	NONCOPYABLE(command_line_args);
+
+	command_line_args()
+	{
+		const auto CommandLine = get_native_command_line();
+
+		// Each argument is null-terminated and can be empty
+		for (std::string_view Tail = CommandLine; !Tail.empty();)
+		{
+			const auto Arg = Tail.substr(0, Tail.find('\0'));
+			m_Strings.emplace_back(os::fs::from_native(Arg));
+			Tail.remove_prefix(std::min(Arg.size() + 1, Tail.size()));
+		}
+
+		// Old kernels allow not to pass even the program name
+		if (m_Strings.empty())
+			m_Strings.emplace_back();
+
+		m_Pointers.reserve(m_Strings.size());
+
+		for (const auto& i: m_Strings)
+			m_Pointers.emplace_back(i.c_str());
+	}
+
+	[[nodiscard]]
+	std::span<const wchar_t* const> get() const
+	{
+		return m_Pointers;
+	}
+
+private:
+	std::vector<string> m_Strings;
+	std::vector<wchar_t const*> m_Pointers;
+};
+#endif
 
 static void show_help()
 {
@@ -108,8 +173,16 @@ static void show_help()
 		L"          for the active panel\n"
 		L"  ppath - path to a folder (or a file or an archive or command with prefix)\n"
 		L"          for the passive panel\n"
+#ifndef _WIN32
+		L"Use ./ if the name starts with -, e.g. ./-file\n"
+#endif
 		L"The following switches may be used in the command line:\n"
+#ifdef _WIN32
 		L" -?   This help.\n"
+#else
+		// ? is a wildcard in the shell
+		L" -h   This help.\n"
+#endif
 		L" -clearcache [profilepath [localprofilepath]]\n"
 		L"      Clear plugins cache.\n"
 		L" -co  Load plugins from the cache only.\n"
@@ -352,6 +425,31 @@ static void InitTemplateProfile(string &strTemplatePath)
 	}
 }
 
+#ifndef _WIN32
+// https://specifications.freedesktop.org/basedir-spec/latest/
+static string get_xdg_directory(string_view const Variable, string_view const HomeSubdirectory)
+{
+	// Relative paths must be ignored
+	const auto is_valid = [](string_view const Path){ return Path.starts_with(L'/'); };
+
+	if (auto Directory = os::env::get(Variable); is_valid(Directory))
+		return Directory;
+
+	auto Home = os::env::get(L"HOME"sv);
+
+	if (!is_valid(Home))
+	{
+		if (const auto User = getpwuid(geteuid()); User && User->pw_dir)
+			Home = os::fs::from_native(User->pw_dir);
+
+		if (!is_valid(Home))
+			throw far_known_exception(L"Cannot find the home directory"sv);
+	}
+
+	return path::join(Home, HomeSubdirectory);
+}
+#endif
+
 static void InitProfile(string &strProfilePath, string &strLocalProfilePath)
 {
 	if (Global->Opt->ReadOnlyConfig < 0) // do not override 'far /ro', 'far /ro-'
@@ -370,6 +468,7 @@ static void InitProfile(string &strProfilePath, string &strLocalProfilePath)
 	{
 		if (const auto UseSystemProfiles = GetFarIniInt(L"General"sv, L"UseSystemProfiles"sv, 1))
 		{
+#ifdef _WIN32
 			const auto GetShellProfilePath = [](int Idl)
 			{
 				wchar_t Buffer[MAX_PATH];
@@ -384,6 +483,21 @@ static void InitProfile(string &strProfilePath, string &strLocalProfilePath)
 				Global->Opt->ProfilePath :
 				// local data default path: %LOCALAPPDATA%\Far Manager\Profile
 				GetShellProfilePath(CSIDL_LOCAL_APPDATA);
+#else
+			// The directories are created below
+			const auto GetUserProfilePath = [](string_view const Variable, string_view const HomeSubdirectory)
+			{
+				return path::join(get_xdg_directory(Variable, HomeSubdirectory), L"Far Manager"sv, L"Profile"sv);
+			};
+
+			// Settings
+			Global->Opt->ProfilePath = GetUserProfilePath(L"XDG_CONFIG_HOME"sv, L".config"sv);
+
+			Global->Opt->LocalProfilePath = UseSystemProfiles == 2?
+				Global->Opt->ProfilePath :
+				// History, plugins cache and everything else that is specific to this machine
+				GetUserProfilePath(L"XDG_STATE_HOME"sv, L".local/state"sv);
+#endif
 		}
 		else
 		{
@@ -426,7 +540,12 @@ static void InitProfile(string &strProfilePath, string &strLocalProfilePath)
 
 static bool is_arg(string_view const Str)
 {
+#ifdef _WIN32
 	return !Str.empty() && any_of(Str.front(), L'-', L'/');
+#else
+	// '/' is the beginning of an absolute path
+	return !Str.empty() && Str.front() == L'-';
+#endif
 }
 
 static void ShowVersion(bool const Direct)
@@ -488,9 +607,14 @@ run_mode get_run_mode()
 {
 	if (s_RunMode == run_mode::unknown)
 	{
+#ifdef _WIN32
 		int Argc = 0;
 		os::memory::local::ptr<wchar_t const* const> const Argv(CommandLineToArgvW(GetCommandLine(), &Argc));
 		std::span const AllArgs(Argv.get(), Argc), Args(AllArgs.subspan(1));
+#else
+		command_line_args const Argv;
+		std::span const AllArgs(Argv.get()), Args(AllArgs.subspan(1));
+#endif
 
 		s_RunMode = get_run_mode_impl(Args);
 	}
@@ -860,6 +984,8 @@ static void parse_command_line(std::span<const wchar_t* const> const Args, std::
 	}
 }
 
+#ifdef _WIN32
+// Windows Error Reporting and Restart Manager
 static void register_restart(bool const HasArgs)
 {
 	if (!os::imports.RegisterApplicationRestart)
@@ -879,6 +1005,7 @@ static void register_restart(bool const HasArgs)
 	if (const auto Result = os::imports.RegisterApplicationRestart(Args, Flags); FAILED(Result))
 		LOGWARNING(L"RegisterApplicationRestart(): {}"sv, os::format_error(Result));
 }
+#endif
 
 static int mainImpl(std::span<const wchar_t* const> const Args)
 {
@@ -895,17 +1022,21 @@ static int mainImpl(std::span<const wchar_t* const> const Args)
 
 	RegisterTestExceptionsHook();
 
+#ifdef _WIN32
 	os::memory::enable_low_fragmentation_heap();
+#endif
 
 #ifdef _M_IX86
 	log_hook_wow64_status();
 #endif
 
+#ifdef _WIN32
 	if(!console.IsFullscreenSupported() && os::imports.SetConsoleKeyShortcuts)
 	{
 		const BYTE ReserveAltEnter = 0x8;
 		os::imports.SetConsoleKeyShortcuts(TRUE, ReserveAltEnter, nullptr, 0);
 	}
+#endif
 
 	os::fs::InitCurrentDirectory();
 
@@ -927,7 +1058,9 @@ static int mainImpl(std::span<const wchar_t* const> const Args)
 
 	assert(RunMode == run_mode::interactive);
 
+#ifdef _WIN32
 	register_restart(!Args.empty());
+#endif
 
 	SCOPED_ACTION(listener)(update_environment, [] { if (Global->Opt->UpdateEnvironment) ReloadEnvironment(); });
 	SCOPED_ACTION(listener)(update_intl, [] { locale.invalidate(); });
@@ -1043,7 +1176,9 @@ static int mainImpl(std::span<const wchar_t* const> const Args)
 
 static void configure_exception_handling(std::span<wchar_t const* const> const Args)
 {
+#ifdef _WIN32
 	os::debug::crt_report_to_ui();
+#endif
 
 	for (const auto& i: Args)
 	{
@@ -1058,7 +1193,9 @@ static void configure_exception_handling(std::span<wchar_t const* const> const A
 
 		if (equal_icase(i + 1, L"service"sv))
 		{
+#ifdef _WIN32
 			os::debug::crt_report_to_stderr();
+#endif
 			report_to_stderr();
 			suppress_console_confirmations();
 			continue;
@@ -1072,20 +1209,29 @@ static void premain();
 
 static int wmain_seh()
 {
+#ifdef _WIN32
 	os::set_preferred_error_mode();
 
 	// wmain is a non-standard extension and not available in gcc.
 	int Argc = 0;
 	os::memory::local::ptr<wchar_t const* const> const Argv(CommandLineToArgvW(GetCommandLine(), &Argc));
 	std::span const AllArgs(Argv.get(), Argc), Args(AllArgs.subspan(1));
+#else
+	command_line_args const Argv;
+	std::span const AllArgs(Argv.get()), Args(AllArgs.subspan(1));
+#endif
 
 	configure_exception_handling(Args);
 
 	SCOPED_ACTION(unhandled_exception_filter);
+#ifdef _WIN32
 	SCOPED_ACTION(vectored_exception_handler);
+#endif
 	SCOPED_ACTION(signal_handler);
+#ifdef _WIN32
 	SCOPED_ACTION(invalid_parameter_handler);
 	SCOPED_ACTION(crt_report_hook);
+#endif
 	SCOPED_ACTION(new_handler);
 
 #ifdef ENABLE_TESTS
@@ -1131,6 +1277,7 @@ static int wmain_seh()
 
 int main()
 {
+#ifdef _WIN32
 	return seh_try_with_ui(
 	[]
 	{
@@ -1141,6 +1288,11 @@ int main()
 	{
 		std::unreachable();
 	});
+#else
+	// There is no SEH here. Hardware faults are signals, which are process-wide and not bound to a function call.
+	// The thread name is not set on purpose: for the main thread it is also the name of the process in ps, top etc.
+	return wmain_seh();
+#endif
 }
 
 #ifdef ENABLE_TESTS
