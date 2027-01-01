@@ -1,4 +1,6 @@
-﻿#include <shlobj.h>
+﻿#ifdef _WIN32
+#include <shlobj.h>
+#endif
 #include <plugin.hpp>
 #include <DlgBuilder.hpp>
 #include <PluginSettings.hpp>

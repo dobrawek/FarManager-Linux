@@ -40,6 +40,21 @@ Zasady:
 - `FILE_ATTRIBUTE_READONLY` oznacza brak praw do zapisu, `FILE_ATTRIBUTE_HIDDEN` - kropkę na początku nazwy, `FILE_ATTRIBUTE_REPARSE_POINT` - dowiązanie symboliczne.
 - Czas utworzenia można odczytać, ale nie ustawić.
 
+Wtyczki w Linuksie. Polecenia należy uruchamiać w katalogu `plugins`:
+
+| Polecenie | Działanie |
+| --- | --- |
+| `make -f makefile_all_gcc_linux -j8 check` | Buduje już przeniesione wtyczki i sprawdza, czy każdy plik `.so` eksportuje te same funkcje co DLL, ładuje się z kompletem symboli i zwraca właściwe metadane z `GetGlobalInfoW`. Musi się udać. |
+| `make -f makefile_all_gcc_linux status` | Przebudowuje wszystkie wtyczki z `makefile_all_gcc` i wypisuje pierwszy błąd każdej nieudanej. Kończy się błędem, dopóki nie są przeniesione wszystkie. |
+| `make -f makefile_all_gcc_linux clean` | Usuwa pliki utworzone przez tę kompilację. Wszystko inne w katalogach wynikowych pozostaje. |
+
+- Nazwy, źródła, pliki `.def` i dokumentacja pochodzą z oryginalnego `makefile_gcc` każdej wtyczki. Jedna wtyczka: `make -C align -f ../makefile_gcc_linux`. Wyniki trafiają do `<wtyczka>/Release.64.linux.gcc`.
+- Budują się, 6 z 16: `align`, `autowrap`, `brackets`, `drawline`, `editcase`, `samefolder`. Nie ma jeszcze Fara dla Linuksa, w którym można je uruchomić, więc poza ładowaniem i metadanymi nic nie było testowane.
+- Katalog wynikowy jest stały. Dozwolone zmienne w wierszu poleceń: `CC`, `CXX`, `GCC_PREFIX`, `DEBUG`, `USERC`, `USERCPP`. Wszystkie inne są błędem, podobnie jak `-e`, `-i` i `-t`.
+- Nieprzeniesione, 10 z 16: `arclite`, `compare`, `emenu`, `farcmds`, `filecase`, `hlfviewer`, `luamacro`, `network`, `proclist`, `tmppanel`.
+- `plugins/common/posix/windows.h` zawiera tylko typy i funkcje tekstowe używane przez przeniesione wtyczki. Zakaz zaślepek obowiązuje także tam. Porównywanie jest binarne, nie językowe.
+- Linkowanie z `-z defs`: użycie nieprzeniesionego API jest błędem kompilacji lub linkowania.
+
 Uruchamianie (`main.cpp`) w Linuksie:
 - Kompiluje się, ale nie da się go jeszcze zlinkować ani uruchomić: większość wywoływanego kodu jest w nieprzeniesionych plikach, np. `console`, `configdb`, `plugins`, `pathmix`, `exception_handler`.
 - Argumenty są czytane z `/proc/self/cmdline`: mogą być potrzebne jeszcze przed `main()`.

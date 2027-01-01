@@ -1,0 +1,78 @@
+# Opt-in native Linux (ELF) build of the plugins with the host GCC. Work in progress, see ../far/README.linux.md.
+# The list of plugins comes from the original makefile_all_gcc, makefile_gcc_linux builds each of them.
+# It also checks the command line variables: they are inherited.
+
+# Everything, fails until all the plugins are ported
+.PHONY: native
+native:
+
+override ALLDIRS := $(shell MAKEFLAGS= $(MAKE) -s --no-print-directory -f makefile_all_gcc --eval='print_all_dirs: ; @echo $$(ALLDIRS)' print_all_dirs)
+ifeq (,$(ALLDIRS))
+$(error Cannot get the list of plugins from makefile_all_gcc)
+endif
+
+# Regression check: the plugins that are already known to build.
+# Extend the list when more plugins are ported, never remove anything from it.
+override READY := \
+	align \
+	autowrap \
+	brackets \
+	drawline \
+	editcase \
+	samefolder \
+
+ifneq (,$(filter-out $(ALLDIRS),$(READY)))
+$(error Unknown plugins: $(filter-out $(ALLDIRS),$(READY)))
+endif
+
+SHORT_FLAGS := $(filter-out --%,$(firstword -$(MAKEFLAGS)))
+
+# "touch" does not build anything, "ignore errors" makes any check successful
+ifneq (,$(findstring t,$(SHORT_FLAGS))$(findstring i,$(SHORT_FLAGS)))
+$(error "-t" and "-i" are not supported)
+endif
+
+# The result would be meaningless
+ifneq (,$(filter status,$(MAKECMDGOALS)))
+ifneq (,$(findstring n,$(SHORT_FLAGS))$(findstring q,$(SHORT_FLAGS)))
+$(error "status" cannot be used with -n or -q)
+endif
+endif
+
+override PLUGIN_ARGS := --no-print-directory -f ../makefile_gcc_linux
+
+native: $(addprefix native_,$(ALLDIRS))
+
+.PHONY: check
+check: $(addprefix check_,$(READY))
+	@echo "$(words $(READY)) of $(words $(ALLDIRS)) plugins built as native shared libraries"
+
+.PHONY: clean
+clean: $(addprefix clean_,$(ALLDIRS))
+
+.PHONY: $(addprefix native_,$(ALLDIRS))
+$(addprefix native_,$(ALLDIRS)): native_%:
+	@$(MAKE) $(PLUGIN_ARGS) -C $* native
+
+.PHONY: $(addprefix check_,$(ALLDIRS))
+$(addprefix check_,$(ALLDIRS)): check_%:
+	@$(MAKE) $(PLUGIN_ARGS) -C $* check
+
+.PHONY: $(addprefix clean_,$(ALLDIRS))
+$(addprefix clean_,$(ALLDIRS)): clean_%:
+	@$(MAKE) $(PLUGIN_ARGS) -C $* clean_native
+
+# Rebuild everything, then report what is ready and the first error of each plugin that is not.
+# The exit code is non-zero as long as anything fails.
+.PHONY: status
+status:
+	@Ready=0; \
+	for i in $(ALLDIRS); do \
+		if Log=$$($(MAKE) $(PLUGIN_ARGS) -C $$i -B -k check 2>&1); then \
+			Ready=$$((Ready + 1)); echo "OK      $$i"; \
+		else \
+			echo "FAILED  $$i: $$(printf '%s\n' "$$Log" | grep -m1 -E 'error: |undefined reference|\*\*\*|load test failed|unexpected')"; \
+		fi; \
+	done; \
+	echo "$$Ready of $(words $(ALLDIRS)) plugins built"; \
+	[ $$Ready -eq $(words $(ALLDIRS)) ]

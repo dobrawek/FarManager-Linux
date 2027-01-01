@@ -40,6 +40,21 @@ Rules:
 - `FILE_ATTRIBUTE_READONLY` means no write permissions, `FILE_ATTRIBUTE_HIDDEN` - a leading dot, `FILE_ATTRIBUTE_REPARSE_POINT` - a symlink.
 - Creation time can be read, but not set.
 
+Plugins on Linux. Run in the `plugins` directory:
+
+| Command | Action |
+| --- | --- |
+| `make -f makefile_all_gcc_linux -j8 check` | Build the plugins that are already ported and verify that each `.so` exports the same functions as the DLL, loads with all the symbols resolved and returns the right metadata from `GetGlobalInfoW`. Must succeed. |
+| `make -f makefile_all_gcc_linux status` | Rebuild all the plugins from `makefile_all_gcc`, print the first error of each failed one. Fails until all of them are ported. |
+| `make -f makefile_all_gcc_linux clean` | Remove the files made by this build. Anything else in the output directories is kept. |
+
+- The names, sources, `.def` files and docs come from the original `makefile_gcc` of each plugin. One plugin: `make -C align -f ../makefile_gcc_linux`. The output goes to `<plugin>/Release.64.linux.gcc`.
+- Built, 6 of 16: `align`, `autowrap`, `brackets`, `drawline`, `editcase`, `samefolder`. There is no Linux Far to run them in yet, so nothing beyond loading and the metadata has been tested.
+- The output directory is fixed. Accepted command line variables: `CC`, `CXX`, `GCC_PREFIX`, `DEBUG`, `USERC`, `USERCPP`. All others are errors, as well as `-e`, `-i` and `-t`.
+- Not ported, 10 of 16: `arclite`, `compare`, `emenu`, `farcmds`, `filecase`, `hlfviewer`, `luamacro`, `network`, `proclist`, `tmppanel`.
+- `plugins/common/posix/windows.h` has only the types and string functions used by the ported plugins. The no stubs rule applies there too. Comparison is ordinal, not linguistic.
+- Link with `-z defs`: an API that is not ported is a build error.
+
 Startup (`main.cpp`) on Linux:
 - It compiles, but cannot be linked or run yet: most of what it calls is in the units that are not ported, e.g. `console`, `configdb`, `plugins`, `pathmix`, `exception_handler`.
 - The arguments are read from `/proc/self/cmdline`: they can be needed before `main()`.

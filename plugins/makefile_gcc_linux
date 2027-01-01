@@ -1,0 +1,163 @@
+# Opt-in native Linux (ELF) build of a single plugin with the host GCC. Work in progress, see ../far/README.linux.md.
+# Run in the directory of the plugin: make -f ../makefile_gcc_linux
+# See makefile_all_gcc_linux for building all of them.
+#
+# This is a thin wrapper: the name, the source list, the compile rules, the flags, the list of exports and the docs
+# come from the original makefile_gcc of the plugin. Only what is specific to Windows is replaced here.
+
+# Keep this target first: it must win over "all" in makefile_gcc.
+.PHONY: native
+native:
+
+# Command line variables win over the makefiles and are inherited from the parent make.
+# Most of them would silently redirect the output or drop the required flags, so only the known ones are accepted.
+ALLOWED_ARGS := CC CXX GCC_PREFIX DEBUG USERC USERCPP
+UNKNOWN_ARGS := $(filter-out $(ALLOWED_ARGS),$(foreach i,$(.VARIABLES),$(if $(filter command,$(firstword $(origin $(i)))),$(i))))
+ifneq (,$(strip $(UNKNOWN_ARGS)))
+$(error Unsupported command line variables: $(strip $(UNKNOWN_ARGS)). Supported: $(ALLOWED_ARGS))
+endif
+
+# The same for the whole environment
+ifeq (environment override,$(origin PATH))
+$(error "-e" is not supported)
+endif
+
+# "touch" makes empty objects and libraries, "ignore errors" makes any check successful
+SHORT_FLAGS := $(filter-out --%,$(firstword -$(MAKEFLAGS)))
+ifneq (,$(findstring t,$(SHORT_FLAGS))$(findstring i,$(SHORT_FLAGS)))
+$(error "-t" and "-i" are not supported)
+endif
+
+# These would be picked up from the environment by the original makefiles
+undefine ADDOUTDIR
+undefine ANSI
+undefine COMMON
+undefine DEF_NAME
+undefine DOCS
+undefine EXT
+undefine PRECOMPILED_HEADER
+undefine RC_NAME
+
+ifdef CLANG
+$(error makefile_gcc_linux supports only GCC)
+endif
+
+# These goals come from makefile_gcc. They make a Windows DLL or can remove the output of the Windows build.
+WINDOWS_GOALS := $(filter all clean,$(MAKECMDGOALS))
+ifneq (,$(WINDOWS_GOALS))
+$(error "$(WINDOWS_GOALS)" is not available in the Linux build, use "native" or "clean_native")
+endif
+
+# Real machine code in the objects, not GIMPLE
+override NO_LTO = 1
+# GCC makes the dependencies as a side effect of the compilation, see -MMD below
+override DISABLEAUTODEPS = 1
+# The version info is a Windows resource
+override RES =
+# Arclite: include the real rules straight away
+override BUILD = 1
+
+# Everything must stay in a separate directory, not shared with the Windows build.
+# The makefiles included below cannot change these.
+override DIRBIT := 64
+override BITPREFIX :=
+override DIRSUFFIX := linux.gcc
+override DIRNAME := $(if $(DEBUG),Debug,Release)
+override BASEDIR := ./$(DIRNAME).$(DIRBIT).$(DIRSUFFIX)
+override OBJDIR := $(BASEDIR)/obj
+override DLLDIR := $(BASEDIR)
+
+include ./makefile_gcc
+
+# CC and CXX can be set independently or through an inherited GCC_PREFIX, so ask both what they really are.
+NATIVE_MACROS := $(sort __GNUC__ __linux__ __x86_64__)
+compiler_macros = $(sort $(filter $(NATIVE_MACROS) __ILP32__ __clang__ __INTEL_COMPILER,$(shell $(1) -dM -E -x $(2) /dev/null)))
+
+ifneq ($(NATIVE_MACROS),$(call compiler_macros,$(CC),c))
+$(error CC="$(CC)" is not a native x86_64 Linux GCC. Check CC and GCC_PREFIX ("$(GCC_PREFIX)"). Use makefile_gcc for Windows)
+endif
+
+ifneq ($(NATIVE_MACROS),$(call compiler_macros,$(CXX),c++))
+$(error CXX="$(CXX)" is not a native x86_64 Linux GCC. Check CXX and GCC_PREFIX ("$(GCC_PREFIX)"). Use makefile_gcc for Windows)
+endif
+
+# CPPFLAGS include CFLAGS.
+# -Wa,-mbig-obj is a COFF option of the assembler.
+# common/posix provides <windows.h> for the plugin API.
+comma := ,
+CFLAGS := $(filter-out -Wa$(comma)-mbig-obj,$(CFLAGS)) -I $(COMMON)/posix -fPIC -Wno-fatal-errors -MMD -MP
+
+SONAME = $(NAME).so
+SO = $(DLLDIR)/$(SONAME)
+
+# The same functions as in the DLL
+EXPORTS := $(if $(DEF),$(shell $(GAWK) '{ sub(/;.*/, "") } $$1 == "EXPORTS" { found = 1; next } found && NF { sub(/=.*/, "", $$1); print $$1 }' $(DEF)))
+
+VERSION_SCRIPT = $(OBJDIR)/$(NAME).ver
+
+LOAD_TEST = $(OBJDIR)/plugin_load_test
+
+.DELETE_ON_ERROR:
+
+$(OBJDIR):
+	$(MKDIR) $@
+
+# The flags are a part of the makefiles, so the objects built with the old ones are out of date
+$(OBJS) $(LOAD_TEST).o: $(MAKEFILE_DIR)makefile_gcc_linux $(MAKEFILE_DIR)makefile_gcc_def_inc $(MAKEFILE_DIR)makefile_gcc_target_inc makefile_gcc | $(OBJDIR)
+
+ifdef PRECOMPILED_HEADER
+PCH = $(OBJDIR)/$(PRECOMPILED_HEADER).gch
+$(PCH): | $(OBJDIR)
+endif
+
+$(VERSION_SCRIPT): $(DEF) $(MAKEFILE_DIR)makefile_gcc_linux | $(OBJDIR)
+	$(if $(EXPORTS),,$(error $(NAME): the list of exports is unknown))
+	echo '{ global: $(addsuffix ;,$(EXPORTS)) local: *; };' > $@
+
+# No Windows libraries here: whatever is not ported must be a linker error.
+# ld silently ignores missing functions in the version script, hence --require-defined.
+$(SO): $(OBJS) $(VERSION_SCRIPT)
+	@echo Linking $@
+	$(CXX) -m$(DIRBIT) -shared -o $@ $(OBJS) \
+		-Wl,-soname,$(SONAME) \
+		-Wl,-z,defs \
+		-Wl,--version-script=$(VERSION_SCRIPT) \
+		$(addprefix -Wl$(comma)--require-defined=,$(EXPORTS))
+
+$(DSTDOCS): | $(SO)
+
+native: $(SO) $(DSTDOCS)
+
+# The expected metadata comes from version.hpp and guid.hpp in the current directory.
+# Only after the plugin itself is linked: errors in the test must not obscure the errors in the plugin.
+$(LOAD_TEST).o: $(COMMON)/posix/plugin_load_test.cpp | $(SO)
+	$(CXX) -c $(CPPFLAGS) -I . -o $@ $<
+
+$(LOAD_TEST): $(LOAD_TEST).o
+	$(CXX) -m$(DIRBIT) -o $@ $< -ldl
+
+# The library must be a shared ELF object, export exactly what the DLL does, load and describe itself correctly
+.PHONY: check
+check: native $(LOAD_TEST)
+	@LC_ALL=C readelf -h $(SO) | grep -q 'Type: *DYN' || { echo "$(SO): not a shared ELF object"; exit 1; }
+	@Expected=$$(printf '%s\n' $(EXPORTS) | LC_ALL=C sort); \
+	Actual=$$(nm -D --defined-only $(SO) | $(GAWK) '{ print $$NF }' | LC_ALL=C sort); \
+	[ "$$Expected" = "$$Actual" ] || { echo "$(SO): unexpected exports:" $$Actual; exit 1; }
+	@$(LOAD_TEST) $(SO) $(EXPORTS) || { echo "$(SO): load test failed"; exit 1; }
+	@echo "$(SONAME): $(words $(EXPORTS)) functions exported, load test passed"
+
+# Only the files made by this makefile are removed. The directories are removed only if nothing else is left there.
+NATIVE_FILES = $(OBJS) $(OBJS:.o=.d) $(PCH) $(PCH:.gch=.d) $(VERSION_SCRIPT) $(LOAD_TEST) $(LOAD_TEST).o $(LOAD_TEST).d $(SO) $(DSTDOCS)
+NATIVE_DIRS = $(filter-out $(OBJDIR),$(patsubst %/,%,$(sort $(dir $(OBJS))))) $(OBJDIR) $(BASEDIR)
+
+.PHONY: clean_native
+clean_native:
+	@for i in $(NATIVE_DIRS); do \
+		[ ! -L "$$i" ] || { echo "$$i is a symbolic link, refusing to clean"; exit 1; }; \
+	done
+	$(RM) $(NATIVE_FILES)
+	@for i in $(NATIVE_DIRS); do \
+		[ ! -d "$$i" ] || rmdir --ignore-fail-on-non-empty "$$i" || exit 1; \
+	done
+
+-include $(OBJS:.o=.d) $(LOAD_TEST).d

@@ -1,4 +1,7 @@
 ﻿#include <algorithm>
+#ifndef _WIN32
+#include <cstdio>
+#endif
 #include <plugin.hpp>
 #include <PluginSettings.hpp>
 #include <DlgBuilder.hpp>
@@ -548,7 +551,18 @@ HANDLE WINAPI OpenW(const OpenInfo *Info)
 			PsInfo.EditorControl(-1,ECTL_SETPOSITION,0,&esp);
 
 		if(Opt.Beep)
+		{
+#ifdef _WIN32
 			MessageBeep(0);
+#else
+			// The terminal bell
+			if(const auto Terminal = std::fopen("/dev/tty", "we"))
+			{
+				std::fputc('\a', Terminal);
+				std::fclose(Terminal);
+			}
+#endif
+		}
 
 		if(find_sel == FindSel_SELECT)
 		{

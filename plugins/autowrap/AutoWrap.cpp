@@ -1,4 +1,5 @@
 ﻿#include <cwchar>
+#include <cwctype>
 #include <plugin.hpp>
 #include <PluginSettings.hpp>
 #include <DlgBuilder.hpp>
