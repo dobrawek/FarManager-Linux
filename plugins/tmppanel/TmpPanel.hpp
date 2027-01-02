@@ -47,12 +47,19 @@ inline PluginStartupInfo PsInfo;
 const wchar_t* GetMsg(int MsgId);
 std::pair<string_view, string_view> ParseParam(string_view Str);
 void GoToFile(const string& Target, bool AnotherPanel);
+#ifdef _WIN32
+inline constexpr wchar_t PathSeparator = L'\\';
+bool IsTextUTF8(const char* Buffer, size_t Length);
 void WFD2FFD(const WIN32_FIND_DATA &wfd, PluginPanelItem &ffd, string* NameData);
 string FormNtPath(string_view Path);
+#else
+inline constexpr wchar_t PathSeparator = L'/';
+std::string EncodeListLine(string_view Name, bool Utf8);
+#endif
 string ExpandEnvStrs(string_view Input);
 string FindListFile(const string& Filename);
 string GetFullPath(string_view Input);
-bool IsTextUTF8(const char* Buffer,size_t Length);
+
 bool GetFileInfoAndValidate(string_view FilePath, PluginPanelItem& FindData, string& NameData, bool Any);
 
 #endif // TMPPANEL_HPP_DEEE2CB2_2167_4B14_B8D6_08676A9F3CEB

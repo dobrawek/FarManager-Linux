@@ -65,7 +65,7 @@ public:
 		mac,      // <CR>          \r
 		bad_win,  // <CR><CR><LF>  \r\r\n
 		std,      // unix
-		system;   // win
+		system;   // win in Windows, unix in POSIX
 
 	explicit(false) eol(eol_type Type = eol_type::none):
 		m_Type(Type)

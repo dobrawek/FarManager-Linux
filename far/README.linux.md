@@ -6,7 +6,7 @@
 from `SRCS` in `makefile_gcc` with the native GCC, file by file, to drive the port.
 It does not link Far. The Windows build is not affected.
 
-Requirements: x86_64 Linux, glibc with `statx`, `renameat2` and `fchmodat` without following links, mounted `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config, libsystemd and libelf (elfutils) with their development files (e.g. `libsystemd-dev`, `libelf-dev`).
+Requirements: x86_64 Linux, glibc with `statx`, `renameat2` and `fchmodat` without following links, mounted `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config, libsystemd, libelf (elfutils), GTK 3 with X11 support and libX11 1.7+ with their development files (e.g. `libsystemd-dev`, `libelf-dev`, `libgtk-3-dev`, `libx11-dev`). The tests also need `xvfb-run` (e.g. `xvfb`, `xauth`), but not a graphical session.
 
 Tested only with glibc 2.43 and GCC 15.2.0: compilation of the ported units and their unit tests, not Far itself. The minimum glibc version is not known, other C libraries have not been tested.
 
@@ -16,6 +16,7 @@ Run in the `far` directory:
 | --- | --- |
 | `make -f makefile_gcc_linux -j8 check` | Compile the units that are already ported and verify that they are non-empty ELF objects, then run `test`. Must succeed. |
 | `make -f makefile_gcc_linux -j8 test` | Link the original units from `TEST_SRCS` with the original `testing.cpp` (Catch2) and run their unit tests. `testing_native.cpp` has only `main()`, because `main.cpp` cannot be linked yet. So `/service:test` of Far is compiled, but not run. Also builds the ported plugins, because the tests load them. Must succeed. |
+| `make -f makefile_gcc_linux test_clipboard` | Only the tests of the system clipboard, in a temporary Xvfb. Also a part of `test`. Must succeed. |
 | `make -f makefile_gcc_linux -j8 status` | Try all the units, print a summary and the first error of each failed one. |
 | `make -f makefile_gcc_linux main` | Compile the original `main.cpp`. Must succeed. |
 | `make -f makefile_gcc_linux -j8 -k` | Compile everything. |
@@ -133,6 +134,21 @@ Terminal (`console`, `platform.terminal`) on Linux:
 - The tests use real pseudoterminals, but not real terminal emulators: the output is checked by a minimal one in `platform.terminal.cpp`. The original `console.vt_*` tests run too. `ScreenBuf` is tested without `Flush`, which needs the macros and the window manager and cannot be linked yet.
 - Not ported, linker errors: the palette, window size changes, scrolling, `unstash_output`, aliases, code pages, keyboard layouts, `SetControlHandler`, grapheme cluster detection. `wAttributes` in `get_console_screen_buffer_info` is always 0, because it needs the palette: use `GetTextAttributes`.
 
+Clipboard (`clipboard`, `platform.clipboard`) on Linux:
+- The system clipboard is the `CLIPBOARD` selection of the X server, accessed through GTK 3 in a separate thread. The thread starts with the first use of the clipboard. The middle button selection (`PRIMARY`) is not used.
+- In Wayland it works through Xwayland: the native protocol gives the clipboard only to a focused window, and that is the window of the terminal. The exchange with Wayland applications depends on the compositor: some allow it only while an X11 window is focused. Only Xvfb has been tested.
+- Without `DISPLAY` nothing is started, and all the operations fail. The internal clipboard is never used instead. `GDK_BACKEND`, if set, must allow `x11`.
+- Text is UTF-8, NULs inside it are preserved. What UTF-8 cannot represent, e.g. invalid bytes in file names, is exact only between Linux Fars, others get U+FFFD. One NUL at the end of somebody else's text is considered a terminator.
+- Vertical blocks have the same format names as in Windows: `FAR_VerticalBlock_Unicode`, `MSDEVColumnSelect`, `Borland IDE Block Type`. The OEM format of old versions is not supported.
+- Files are `text/uri-list`, `x-special/gnome-copied-files` and `application/x-kde-cutselection` (copy or cut). They are pasted as text, one path per line. Far itself does not paste files, same as in Windows.
+- `eol::system` is LF, so copied lists of names and screen fragments have Linux line endings.
+- The data belongs to the process: when Far exits, it is gone, unless there is a clipboard manager to take it. Other applications cannot paste while Far is suspended.
+- The limit is 5 seconds per operation, e.g. if the owner of the data hangs, then it is `ETIMEDOUT`. Whatever has timed out does not change the clipboard later. The only exception is a server that stops responding when the change is already being made: Far waits for 5 more seconds, and after that the result is not known.
+- If the connection to the X server is lost during GTK initialisation, before Far takes over error handling, the process may terminate. GTK may also write warnings to stderr.
+- If the X server is closed, Far continues to work, but without the system clipboard (`ENOTCONN`) until it is restarted. Connections of plugins to X servers are not affected. An exit takes up to 4 seconds if the server does not respond.
+- `ClipboardUnicodeWorkaround` has no effect: there are no implicit ANSI conversions.
+- The tests never use the clipboard of the user: they are skipped unless `FAR_TEST_CLIPBOARD_DISPLAY` is the same as `DISPLAY`, and `test_clipboard` sets it only for its own Xvfb.
+
 Keyboard (`keyboard`) on Linux:
 - Key calculations and conversions are the original ones: `InputRecordToKey`, `KeyToInputRecord`, `TranslateKeyToVK`, `FarKeyToInputRecord`, `KeyNameToKey`, `KeyToText`, `KeyToKeyLayout`.
 - `GetInputRecord` waits for the console and the event of `main_loop_process_messages` at the same time, without polling. The event can be set from any thread, before or during the wait, including in the middle of a sequence. Several signals before the wait are one. If there is also input, it is first, and the event remains. Only one thread should read the input.
@@ -190,21 +206,25 @@ Plugins on Linux. Run in the `plugins` directory:
 | `make -f makefile_all_gcc_linux clean` | Remove the files made by this build. Anything else in the output directories is kept. |
 
 - The names, sources, `.def` files and docs come from the original `makefile_gcc` of each plugin. One plugin: `make -C align -f ../makefile_gcc_linux`. The output goes to `<plugin>/Release.64.linux.gcc`.
-- Built, 8 of 16: `align`, `autowrap`, `brackets`, `drawline`, `editcase`, `filecase`, `hlfviewer`, `samefolder`. There is no Linux Far to run them in yet. `filecase` and `hlfviewer` are tested on real files through their exported functions, but with a test host (`common/posix/plugin_test_host.hpp`). For the rest nothing beyond loading and the metadata has been tested.
+- Built, 10 of 16: `align`, `autowrap`, `brackets`, `compare`, `drawline`, `editcase`, `filecase`, `hlfviewer`, `samefolder`, `tmppanel`. There is no Linux Far to run them in yet. `compare`, `filecase`, `hlfviewer` and `tmppanel` are tested on real files through their exported functions, but with a test host (`common/posix/plugin_test_host.hpp`). For the rest nothing beyond loading and the metadata has been tested.
+- `compare` treats names as case-sensitive. Content comparison reads symbolic link targets literally and skips recursion through links. Devices and pipes produce an open error. If panel names change order, the plugin skips selection. It leaves the terminal title unchanged.
+- On Linux, `AdvControl(ACTL_CHECKESCAPE)` calls Far’s `CheckForEscSilent()`. It checks one input event and reports Esc, Break or shutdown. The plugin test simulates the host response. End-to-end testing requires a running Far.
+- `plugapi.cpp` compiles on Linux. `os::fs::create_file` ignores Windows sharing flags. Linux currently omits logging of regular expression errors in `RegExpControl`.
 - `filecase`: nothing is ever overwritten. If the new name already exists, or the file system does not support `RENAME_NOREPLACE`, the item silently keeps its name. This most likely includes any change of case on case-insensitive file systems, e.g. FAT (not tested). Links are renamed, but not followed. `\` and the dot at the end are parts of the name.
 - `hlfviewer`: `%NAME%` in the command line is case-sensitive. The temporary file for unsaved text is UTF-8 and readable only by the user.
+- `tmppanel`: lists use UTF-8 or UTF-16 with a byte order mark. Without a mark the bytes are interpreted as native file names, including invalid UTF-8. Saving uses UTF-8 or UTF-16LE with a mark. A list cannot represent a name containing CR or LF. The `<` command runs through `/bin/sh` and captures standard output and errors. Opening a file from a menu requires `xdg-open`.
 - The output directory is fixed. Accepted command line variables: `CC`, `CXX`, `GCC_PREFIX`, `DEBUG`, `USERC`, `USERCPP`. All others are errors, as well as `-e`, `-i` and `-t`.
-- Not ported, 8 of 16: `arclite`, `compare`, `emenu`, `farcmds`, `luamacro`, `network`, `proclist`, `tmppanel`. `compare` reads Esc directly from the console. In Linux this would steal the input from Far, and the plugin API has no replacement.
+- Not ported, 6 of 16: `arclite`, `emenu`, `farcmds`, `luamacro`, `network`, `proclist`.
 - `plugins/common/posix/windows.h` has only the types and string functions used by the ported plugins. The no stubs rule applies there too. Comparison is ordinal, not linguistic.
 - File names must be converted with `plugins/common/posix/native_name.hpp`: the rules are the same as in `os::fs`, including the names that are not UTF-8.
 - Link with `-z defs`: an API that is not ported is a build error.
 
 Plugin loader (`plclass`, `os::rtdl`) on Linux:
-- This is the original `native_plugin_factory`. It compiles, but cannot be linked or run until `log`, `exception_handler` and the user interface are ported. The tests cover what it calls: on the 8 plugins above they find the exports, load the original `native_plugin_module`, look up the functions, call `GetGlobalInfoW` and unload it. `SetStartupInfoW` and everything after it has not been tested in Far.
+- This is the original `native_plugin_factory`. It compiles, but cannot be linked or run until `log`, `exception_handler` and the user interface are ported. The tests cover what it calls: on the 10 plugins above they find the exports, load the original `native_plugin_module`, look up the functions, call `GetGlobalInfoW` and unload it. `SetStartupInfoW` and everything after it has not been tested in Far.
 - A plugin is a `*.so` file (the case matters) that exports `GetGlobalInfoW`. As in Windows, the search only reads the file (`os::rtdl::find_export`, libelf): nothing is loaded or executed. Executables, libraries for other architectures, libraries without section headers, pipes and devices are not plugins. The reason is in the log.
 - Modules are loaded with `RTLD_NOW | RTLD_LOCAL`: a missing dependency or symbol is an error with the text from `dlerror`. The directory of the plugin is not searched for its dependencies, use `RUNPATH` with `$ORIGIN`.
 - Only the functions of the module itself are its exports, not those of its dependencies.
-- `dlclose` does not guarantee that the library is unloaded, e.g. if it has `STB_GNU_UNIQUE` symbols. The 8 plugins are unloaded.
+- `dlclose` does not guarantee that the library is unloaded, e.g. if it has `STB_GNU_UNIQUE` symbols. The 10 plugins are unloaded.
 - C++ exceptions from plugins are handled as in Windows. There is no SEH: a crash in a plugin is a crash of Far.
 
 Startup (`main.cpp`) on Linux:

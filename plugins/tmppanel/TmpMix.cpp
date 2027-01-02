@@ -15,6 +15,13 @@ Temporary panel miscellaneous utility functions
 #include <smart_ptr.hpp>
 #include <string_utils.hpp>
 
+#ifndef _WIN32
+#include <posix/native_name.hpp>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#endif
+
 const wchar_t* GetMsg(int MsgId)
 {
 	return(PsInfo.GetMsg(&MainGuid, MsgId));
@@ -64,7 +71,11 @@ void GoToFile(const string& Target, bool AnotherPanel)
 		FarGetPluginPanelItem gpi{ sizeof(gpi), Size, ppi.data() };
 		PsInfo.PanelControl(PanelHandle, FCTL_GETPANELITEM, J, &gpi);
 
+#ifdef _WIN32
 		if (!FSF.LStricmp(Name.c_str(), FSF.PointToName(ppi->FileName)))
+#else
+		if (Name == FSF.PointToName(ppi->FileName))
+#endif
 		{
 			PRI.CurrentItem = J;
 			PRI.TopPanelItem = J;
@@ -75,6 +86,7 @@ void GoToFile(const string& Target, bool AnotherPanel)
 	PsInfo.PanelControl(PanelHandle, FCTL_REDRAWPANEL, 0, &PRI);
 }
 
+#ifdef _WIN32
 void WFD2FFD(const WIN32_FIND_DATA& wfd, PluginPanelItem& ffd, string* NameData)
 {
 	ffd.FileAttributes = wfd.dwFileAttributes;
@@ -149,6 +161,77 @@ static string search_path(const string& Path, const string& Filename)
 	}
 }
 
+#else
+
+string ExpandEnvStrs(const string_view Input)
+{
+	string Result;
+	for (size_t Pos = 0; Pos < Input.size();)
+	{
+		if (Input[Pos] == L'%')
+		{
+			const auto End = Input.find(L'%', Pos + 1);
+			if (End != Input.npos)
+			{
+				const auto Name = posix::to_native(Input.substr(Pos + 1, End - Pos - 1));
+				if (const auto Value = std::getenv(Name.c_str()))
+				{
+					Result += posix::from_native(Value);
+					Pos = End + 1;
+					continue;
+				}
+			}
+		}
+		Result += Input[Pos++];
+	}
+	return Result;
+}
+
+static string search_path(string_view Directory, const string& Filename)
+{
+	string Path(Directory);
+	if (!Path.empty() && Path.back() != PathSeparator)
+		Path += PathSeparator;
+
+	Path += Filename;
+	const auto FullPath = GetFullPath(Path);
+	struct stat Status;
+	if (stat(posix::to_native(FullPath).c_str(), &Status) == 0 && S_ISREG(Status.st_mode))
+		return FullPath;
+
+	return {};
+}
+
+string FindListFile(const string& Filename)
+{
+	if (auto Result = search_path({}, Filename); !Result.empty())
+		return Result;
+
+	if (Filename.empty() || Filename.front() == PathSeparator)
+		return {};
+
+	const auto NamePtr = FSF.PointToName(PsInfo.ModuleName);
+	if (auto Result = search_path({ PsInfo.ModuleName, NamePtr }, Filename); !Result.empty())
+		return Result;
+
+	for (const auto Variable: { "FARHOME", "PATH" })
+	{
+		if (const auto Value = std::getenv(Variable))
+		{
+			const auto Paths = posix::from_native(Value);
+			for (const auto& Path: enum_tokens(Paths, L":"))
+			{
+				if (!Path.empty())
+					if (auto Result = search_path(Path, Filename); !Result.empty())
+						return Result;
+			}
+		}
+	}
+	return {};
+}
+#endif
+
+#ifdef _WIN32
 string FindListFile(const string& Filename)
 {
 	const auto FullPath = GetFullPath(Filename);
@@ -177,6 +260,8 @@ string FindListFile(const string& Filename)
 	return {};
 }
 
+#endif
+
 string GetFullPath(string_view Input)
 {
 	string Result(MAX_PATH, 0);
@@ -188,12 +273,13 @@ string GetFullPath(string_view Input)
 			return {};
 
 		const auto CurrentSize = Result.size();
-		Result.resize(Size);
-		if (Size <= CurrentSize)
+		Result.resize(Size - 1);
+		if (Size - 1 <= CurrentSize)
 			return Result;
 	}
 }
 
+#ifdef _WIN32
 bool IsTextUTF8(const char* Buffer, size_t Length)
 {
 	bool Ascii = true;
@@ -250,9 +336,70 @@ static bool isDevice(const string_view Filename, const string_view DevicePrefix)
 	return std::ranges::all_of(Tail, std::iswdigit);
 }
 
+#else
+
+static FILETIME file_time(const statx_timestamp& Time)
+{
+	constexpr int64_t Epoch = 11644473600;
+	if (Time.tv_sec < -Epoch)
+		return {};
+
+	const auto Ticks = (static_cast<uint64_t>(Time.tv_sec) + Epoch) * 10000000 + Time.tv_nsec / 100;
+	return { static_cast<DWORD>(Ticks), static_cast<DWORD>(Ticks >> 32) };
+}
+
+static bool get_file_info(const string& FullPath, PluginPanelItem& Item)
+{
+	const auto Path = posix::to_native(FullPath);
+	struct statx Status;
+	if (statx(AT_FDCWD, Path.c_str(), AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS | STATX_BTIME, &Status) != 0)
+		return false;
+
+	const auto Mode = Status.stx_mode;
+	uintptr_t Attributes{};
+	if (S_ISLNK(Mode))
+	{
+		Attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
+		struct stat Target;
+		if (stat(Path.c_str(), &Target) == 0 && S_ISDIR(Target.st_mode))
+			Attributes |= FILE_ATTRIBUTE_DIRECTORY;
+	}
+	else
+	{
+		if (S_ISDIR(Mode))
+			Attributes |= FILE_ATTRIBUTE_DIRECTORY;
+		else if (!S_ISREG(Mode))
+			Attributes |= FILE_ATTRIBUTE_DEVICE;
+
+		if (!(Mode & (S_IWUSR | S_IWGRP | S_IWOTH)))
+			Attributes |= FILE_ATTRIBUTE_READONLY;
+	}
+
+	const string_view Name = FSF.PointToName(FullPath.c_str());
+	if (Name.starts_with(L'.') && Name != L"."sv && Name != L".."sv)
+		Attributes |= FILE_ATTRIBUTE_HIDDEN;
+
+	Item.FileAttributes = Attributes? Attributes : FILE_ATTRIBUTE_NORMAL;
+	Item.CreationTime = Status.stx_mask & STATX_BTIME? file_time(Status.stx_btime) : FILETIME{};
+	Item.LastAccessTime = file_time(Status.stx_atime);
+	Item.LastWriteTime = file_time(Status.stx_mtime);
+	Item.ChangeTime = file_time(Status.stx_ctime);
+	Item.FileSize = S_ISREG(Mode)? Status.stx_size : 0;
+	Item.AllocationSize = S_ISREG(Mode)? Status.stx_blocks * 512 : 0;
+	Item.AlternateFileName = {};
+	return true;
+}
+#endif
+
 bool GetFileInfoAndValidate(const string_view FilePath, PluginPanelItem& FindData, string& NameData, const bool Any)
 {
+#ifdef _WIN32
 	const auto ExpFilePath = ExpandEnvStrs(FilePath);
+#else
+	// An existing panel item already holds a full native name. Do not expand
+	// a literal %NAME% in it again when refreshing the panel.
+	const auto ExpFilePath = FilePath.starts_with(PathSeparator)? string(FilePath) : ExpandEnvStrs(FilePath);
+#endif
 	const auto [ParamPart, FileNamePart] = ParseParam(ExpFilePath);
 	const auto FileName = FileNamePart.empty()? ExpFilePath : FileNamePart;
 
@@ -260,6 +407,7 @@ bool GetFileInfoAndValidate(const string_view FilePath, PluginPanelItem& FindDat
 		return false;
 
 	const auto FullPath = GetFullPath(FileName);
+#ifdef _WIN32
 	const auto NtPath = FormNtPath(FullPath);
 
 	if (FileName.starts_with(L"\\\\.\\") && FSF.LIsAlpha(FileName[4]) && FileName[5] == L':' && FileName[6] == 0)
@@ -282,6 +430,10 @@ bool GetFileInfoAndValidate(const string_view FilePath, PluginPanelItem& FindDat
 
 	if (Attr == INVALID_FILE_ATTRIBUTES)
 	{
+#else
+	if (!get_file_info(FullPath, FindData))
+	{
+#endif
 		if (!Any)
 			return false;
 
@@ -291,6 +443,7 @@ bool GetFileInfoAndValidate(const string_view FilePath, PluginPanelItem& FindDat
 		return true;
 	}
 
+#ifdef _WIN32
 	WIN32_FIND_DATA wfd{};
 	const auto Find = FindFirstFile(NtPath.c_str(), &wfd);
 
@@ -315,6 +468,7 @@ bool GetFileInfoAndValidate(const string_view FilePath, PluginPanelItem& FindDat
 	}
 
 	WFD2FFD(wfd, FindData, {});
+#endif
 	NameData = FullPath;
 	FindData.FileName = NameData.c_str();
 	return true;

@@ -83,7 +83,7 @@ namespace os::fs
 			void operator()(DIR* Directory) const noexcept;
 		};
 
-		// Not os::handle: 0 is a valid descriptor
+		// Owns a raw POSIX descriptor, including 0.
 		class file_descriptor
 		{
 		public:
@@ -100,6 +100,9 @@ namespace os::fs
 
 			[[nodiscard]]
 			int native_handle() const;
+
+			[[nodiscard]]
+			int release() noexcept;
 
 			void close();
 
@@ -667,10 +670,10 @@ namespace os::fs
 	[[nodiscard]]
 	bool remove_directory(string_view DirName);
 
-#ifdef _WIN32
+	// On POSIX, ShareMode has no effect. Templates, elevation and unsupported
+	// access or attribute flags fail with ENOTSUP, as in file::Open.
 	[[nodiscard]]
 	handle create_file(string_view Object, DWORD DesiredAccess, DWORD ShareMode, SECURITY_ATTRIBUTES* SecurityAttributes, DWORD CreationDistribution, DWORD FlagsAndAttributes = 0, HANDLE TemplateFile = nullptr, bool ForceElevation = false);
-#endif
 
 	[[nodiscard]]
 	bool delete_file(string_view FileName);

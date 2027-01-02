@@ -59,7 +59,11 @@ eol const
 	EOL(mac),
 	EOL(bad_win),
 	eol::std = unix,
+#ifdef _WIN32
 	eol::system = win;
+#else
+	eol::system = unix;
+#endif
 
 #undef EOL
 
@@ -119,7 +123,11 @@ TEST_CASE("eol")
 		EOL_STR(bad_win),
 #undef EOL_STR
 		{eol::std,    unix_s },
+#ifdef _WIN32
 		{eol::system, win_s },
+#else
+		{eol::system, unix_s },
+#endif
 	};
 
 	for (const auto& i: Tests)

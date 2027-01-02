@@ -72,6 +72,15 @@ endif
 # dlopen is in a separate library in old versions of glibc
 NATIVE_LIBS += $(ELF_LIBS) -ldl
 
+# The system clipboard, see platform.clipboard.cpp
+GTK_LIBS := $(shell pkg-config --libs gtk+-3.0 gdk-x11-3.0 x11)
+ifeq (,$(GTK_LIBS))
+$(error GTK 3 with X11 support is not found. Install its development files, e.g. libgtk-3-dev and libx11-dev, and pkg-config)
+endif
+NATIVE_LIBS += $(GTK_LIBS)
+# As system headers: they are not expected to compile without warnings with our flags
+$(OBJDIR)platform.clipboard.o: CPPFLAGS += $(patsubst -I%,-isystem %,$(shell pkg-config --cflags gtk+-3.0 gdk-x11-3.0 x11))
+
 # The tests are linked only with the code they use, see TEST_SRCS
 CPPFLAGS += -ffunction-sections -fdata-sections
 
@@ -222,6 +231,7 @@ READY_SRCS = \
 	panelmix.cpp \
 	pathmix.cpp \
 	platform.chrono.cpp \
+	platform.clipboard.cpp \
 	platform.concurrency.cpp \
 	platform.cpp \
 	platform.env.cpp \
@@ -229,6 +239,7 @@ READY_SRCS = \
 	platform.security.cpp \
 	platform.terminal.cpp \
 	plclass.cpp \
+	plugapi.cpp \
 	plugins.cpp \
 	plugsettings.cpp \
 	poscache.cpp \
@@ -275,6 +286,7 @@ check: $(patsubst %.cpp,$(OBJDIR)%.o,$(READY_SRCS))
 # --gc-sections drops the functions that are not used by the tests and depend on the units that are not ported yet.
 # If a test does need something like that, it is a linker error.
 TEST_SRCS = \
+	clipboard.cpp \
 	codepage.cpp \
 	components.cpp \
 	console.cpp \
@@ -294,11 +306,13 @@ TEST_SRCS = \
 	notification.cpp \
 	pathmix.cpp \
 	platform.chrono.cpp \
+	platform.clipboard.cpp \
 	platform.concurrency.cpp \
 	platform.cpp \
 	platform.env.cpp \
 	platform.fs.cpp \
 	platform.terminal.cpp \
+	plugapi.cpp \
 	RegExp.cpp \
 	string_sort.cpp \
 	string_utils.cpp \
@@ -350,15 +364,28 @@ test_plugins:
 ifeq ($(ENABLE_TESTS),1)
 # The message manager keeps a listener thread until process exit.
 # Keep it separate from tests that fork a single-threaded process.
-RUN_TESTS = TMPDIR="$(abspath $(OBJDIR))" $(TEST_RUNNER) --warn NoAssertions
-test: $(TEST_RUNNER) test_plugins
-	$(RUN_TESTS) '~notification.posix.*' '~filesystemwatcher.posix.*'
+# The tests never see the display of the user
+TEST_ENV = env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u XAUTHORITY -u FAR_TEST_CLIPBOARD_DISPLAY
+TEST_TMPDIR = TMPDIR="$(abspath $(OBJDIR))"
+RUN_TESTS = $(TEST_ENV) $(TEST_TMPDIR) $(TEST_RUNNER) --warn NoAssertions
+CLIPBOARD_TESTS = clipboard.stream clipboard.accessors platform.clipboard.x11.*
+test: $(TEST_RUNNER) test_plugins test_clipboard
+	$(RUN_TESTS) '~notification.posix.*' '~filesystemwatcher.posix.*' $(patsubst %,'~%',$(CLIPBOARD_TESTS))
 	$(RUN_TESTS) 'notification.posix.*,filesystemwatcher.posix.*'
+
+# The clipboard of a temporary X server without a screen, never the real one.
+# The tests refuse to run if FAR_TEST_CLIPBOARD_DISPLAY is not the current display.
+.PHONY: test_clipboard
+test_clipboard: $(TEST_RUNNER)
+	@command -v xvfb-run > /dev/null || { echo "xvfb-run is not found. Install it, e.g. xvfb and xauth"; exit 1; }
+	$(TEST_ENV) -u XDG_RUNTIME_DIR -u GTK_MODULES $(TEST_TMPDIR) DBUS_SESSION_BUS_ADDRESS=disabled: NO_AT_BRIDGE=1 GDK_BACKEND=x11 \
+		xvfb-run -a sh -c 'FAR_TEST_CLIPBOARD_DISPLAY="$$DISPLAY" exec "$$@"' sh \
+		$(TEST_RUNNER) --warn NoAssertions '$(subst $() ,$(comma),$(CLIPBOARD_TESTS))'
 
 check: | test
 else
-test:
-	$(error "test" requires ENABLE_TESTS=1)
+test test_clipboard:
+	$(error "$@" requires ENABLE_TESTS=1)
 endif
 
 # The flags are a part of the makefiles, so the objects built with the old ones are out of date

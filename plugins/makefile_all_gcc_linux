@@ -17,11 +17,13 @@ override READY := \
 	align \
 	autowrap \
 	brackets \
+	compare \
 	drawline \
 	editcase \
 	filecase \
 	hlfviewer \
 	samefolder \
+	tmppanel \
 
 ifneq (,$(filter-out $(ALLDIRS),$(READY)))
 $(error Unknown plugins: $(filter-out $(ALLDIRS),$(READY)))

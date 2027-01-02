@@ -1856,10 +1856,13 @@ Options::Options():
 		wakeup_for_screensaver_time(Value * 1min);
 	}));
 
+#ifdef _WIN32
+	// There are no implicit ANSI conversions in the POSIX clipboard
 	ClipboardUnicodeWorkaround.SetCallback(option::notifier([](bool const Value)
 	{
 		os::clipboard::enable_ansi_to_unicode_conversion_workaround(Value);
 	}));
+#endif
 
 	SetPalette.SetCallback(option::notifier([](bool const Value)
 	{

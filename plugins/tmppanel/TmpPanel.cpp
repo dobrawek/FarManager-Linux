@@ -7,7 +7,17 @@ Temporary panel main plugin code
 
 #include "TmpPanel.hpp"
 #include "plugin.hpp"
+#ifdef _WIN32
 #include <shellapi.h>
+#else
+#include <posix/native_name.hpp>
+
+#include <fcntl.h>
+#include <fstream>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include "TmpLng.hpp"
 #include "TmpCfg.hpp"
@@ -22,6 +32,7 @@ Temporary panel main plugin code
 #include <initguid.h>
 #include "guid.hpp"
 
+#ifdef _WIN32
 static bool get_console_title(string& Title)
 {
 	const auto ConsoleWindow = GetConsoleWindow();
@@ -36,9 +47,12 @@ static bool get_console_title(string& Title)
 	return true;
 }
 
+#endif
+
 [[nodiscard]]
 constexpr bool IsEol(wchar_t x) noexcept { return x == L'\r' || x == L'\n'; }
 
+#ifdef _WIN32
 static std::vector<string> ReadFileLines(const HANDLE FileMapping, const DWORD FileSizeLow)
 {
 	const auto FileData = static_cast<char*>(MapViewOfFile(FileMapping, FILE_MAP_READ, 0, 0, FileSizeLow));
@@ -161,9 +175,127 @@ static std::vector<string> ReadFileList(const string_view Filename)
 	return ReadFileLines(FileMapping, FileSizeLow);
 }
 
-static void ShowMenuFromList(const string& Name)
+#else
+
+std::string EncodeListLine(const string_view Name, const bool Utf8)
 {
-	const auto Args = ReadFileList(Name);
+	if (Utf8)
+		return posix::to_native(Name) + "\r\n";
+
+	std::string Bytes;
+	const auto append_unit = [&](const uint32_t Unit)
+	{
+		Bytes.push_back(static_cast<char>(Unit));
+		Bytes.push_back(static_cast<char>(Unit >> 8));
+	};
+
+	for (const auto Char: Name)
+	{
+		const auto Code = static_cast<uint32_t>(Char);
+		if (Code > 0xffff)
+		{
+			append_unit(0xd800 + ((Code - 0x10000) >> 10));
+			append_unit(0xdc00 + (Code & 0x3ff));
+		}
+		else
+			append_unit(Code);
+	}
+	append_unit('\r');
+	append_unit('\n');
+	return Bytes;
+}
+
+static string decode_list(std::string_view Bytes)
+{
+	if (Bytes.starts_with("\xef\xbb\xbf"))
+		Bytes.remove_prefix(3);
+
+	const bool BigEndian = Bytes.starts_with("\xfe\xff");
+	if (!BigEndian && !Bytes.starts_with("\xff\xfe"))
+		return posix::from_native(Bytes);
+
+	Bytes.remove_prefix(2);
+	string Result;
+	const auto read_unit = [&](size_t Pos)
+	{
+		const auto Low = static_cast<unsigned char>(Bytes[Pos + BigEndian]);
+		const auto High = static_cast<unsigned char>(Bytes[Pos + !BigEndian]);
+		return static_cast<uint32_t>(Low | (High << 8));
+	};
+
+	for (size_t Pos = 0; Pos + 1 < Bytes.size(); Pos += 2)
+	{
+		auto Code = read_unit(Pos);
+		if (Code >= 0xd800 && Code <= 0xdbff && Pos + 3 < Bytes.size())
+		{
+			const auto Low = read_unit(Pos + 2);
+			if (Low >= 0xdc00 && Low <= 0xdfff)
+			{
+				Code = 0x10000 + ((Code - 0xd800) << 10) + Low - 0xdc00;
+				Pos += 2;
+			}
+		}
+
+		// The native-name conversion reserves unpaired DC80..DCFF for raw bytes.
+		if (!posix::is_code_point(Code) && (Code < 0xdc80 || Code > 0xdcff))
+			Code = 0xfffd;
+
+		Result += static_cast<wchar_t>(Code);
+	}
+	return Result;
+}
+
+static std::vector<string> ReadFileLines(const std::string_view Bytes)
+{
+	const auto Text = decode_list(Bytes);
+	std::vector<string> Lines;
+	for (size_t Start = 0; Start < Text.size();)
+	{
+		const auto End = Text.find_first_of(L"\r\n", Start);
+		const auto Line = string_view(Text).substr(Start, End - Start);
+		if (!Line.empty() && !Line.contains(L'\0'))
+			Lines.emplace_back(Line);
+
+		if (End == Text.npos)
+			break;
+
+		Start = End + 1;
+	}
+	return Lines;
+}
+
+static std::vector<string> ReadFileList(const string_view Filename)
+{
+	std::ifstream File(posix::to_native(GetFullPath(Filename)), std::ios::binary);
+	if (!File)
+		return {};
+
+	const std::string Bytes{ std::istreambuf_iterator<char>(File), {} };
+	return ReadFileLines(Bytes);
+}
+
+static void wait_for_process(const pid_t Child)
+{
+	while (waitpid(Child, nullptr, 0) < 0 && errno == EINTR)
+		;
+}
+
+static void open_file(const string& Name)
+{
+	auto Path = posix::to_native(GetFullPath(Name));
+	if (Path.empty())
+		return;
+
+	char Program[] = "xdg-open";
+	char* Args[]{ Program, Path.data(), nullptr };
+	pid_t Child;
+	if (!posix_spawnp(&Child, Program, nullptr, nullptr, Args, environ))
+		wait_for_process(Child);
+}
+#endif
+
+static void ShowMenuFromList(const string& Name, const std::vector<string>& Args)
+{
 	std::vector<FarMenuItem> fmi(Args.size());
 	std::vector<string> MenuStrings, Commands;
 	MenuStrings.reserve(Args.size());
@@ -186,10 +318,10 @@ static void ShowMenuFromList(const string& Name)
 	}
 
 	FarKey BreakKeys[]{ { VK_RETURN, SHIFT_PRESSED }, {} };
-	intptr_t BreakCode;
+	intptr_t BreakCode = -1;
 
 	const auto ExitCode = PsInfo.Menu(&MainGuid, {}, -1, -1, 0, FMENU_WRAPMODE, Title.c_str(), {}, L"Contents", &BreakKeys[0], &BreakCode, fmi.data(), fmi.size());
-	if (ExitCode < 0)
+	if (ExitCode < 0 || static_cast<size_t>(ExitCode) >= Commands.size())
 		return;
 
 	PluginPanelItem FindData;
@@ -217,15 +349,20 @@ static void ShowMenuFromList(const string& Name)
 	}
 
 	if (UseShellExecute)
+	{
+#ifdef _WIN32
 		ShellExecute({}, L"open", Commands[ExitCode].c_str(), {}, {}, SW_SHOW);
+#else
+		open_file(Commands[ExitCode]);
+#endif
+	}
 }
 
-static void ProcessList(TmpPanel& Panel, const string_view Name, const bool Replace)
+static void ProcessList(TmpPanel& Panel, const std::vector<string>& Args, const bool Replace)
 {
 	if (Replace)
 		Panel.clear();
 
-	const auto Args = ReadFileList(Name);
 	const auto Screen = Panel.BeginPutFiles();
 
 	for (const auto& i: Args)
@@ -234,6 +371,7 @@ static void ProcessList(TmpPanel& Panel, const string_view Name, const bool Repl
 	Panel.CommitPutFiles(Screen, true);
 }
 
+#ifdef _WIN32
 static string run_command(const string& Command)
 {
 	string TempFilename(MAX_PATH, 0);
@@ -301,22 +439,101 @@ static string run_command(const string& Command)
 	return TempFilename;
 }
 
+#else
+static std::optional<std::vector<string>> run_command(const string& Command)
+{
+	const auto [Directory, Tail] = ParseParam(Command);
+	const auto WorkDir = posix::to_native(GetFullPath(ExpandEnvStrs(Directory.empty()? L"."sv : Directory)));
+	auto Script = posix::to_native(Tail.empty()? string_view(Command) : Tail);
+	if (WorkDir.empty() || Script.empty())
+		return {};
+
+	int Pipe[2];
+	if (pipe2(Pipe, O_CLOEXEC) != 0)
+		return {};
+
+	pid_t Child;
+	bool Started = false;
+	SCOPE_EXIT
+	{
+		close(Pipe[0]);
+		if (Started)
+			wait_for_process(Child);
+	};
+	const auto Output = fcntl(Pipe[1], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+	close(Pipe[1]);
+	if (Output == -1)
+		return {};
+
+	{
+		SCOPE_EXIT{ close(Output); };
+		posix_spawn_file_actions_t Actions;
+		if (posix_spawn_file_actions_init(&Actions))
+			return {};
+
+		SCOPE_EXIT{ posix_spawn_file_actions_destroy(&Actions); };
+		if (posix_spawn_file_actions_addchdir_np(&Actions, WorkDir.c_str()) ||
+			posix_spawn_file_actions_adddup2(&Actions, Output, STDOUT_FILENO) ||
+			posix_spawn_file_actions_adddup2(&Actions, Output, STDERR_FILENO))
+			return {};
+
+		char Shell[] = "/bin/sh";
+		char Option[] = "-c";
+		char* Args[]{ Shell, Option, Script.data(), nullptr };
+		if (posix_spawn(&Child, Shell, &Actions, nullptr, Args, environ))
+			return {};
+	}
+
+	Started = true;
+	std::string Bytes;
+	char Buffer[8192];
+	for (;;)
+	{
+		const auto Size = read(Pipe[0], Buffer, sizeof(Buffer));
+		if (Size == -1 && errno == EINTR)
+			continue;
+
+		if (Size < 0)
+			return {};
+
+		if (!Size)
+			break;
+
+		Bytes.append(Buffer, static_cast<size_t>(Size));
+	}
+	return ReadFileLines(Bytes);
+}
+#endif
+
 static std::unique_ptr<TmpPanel> OpenPanelFromOutput(const string& Command)
 {
+#ifdef _WIN32
 	const auto TempFilename = run_command(Command);
 	if (TempFilename.empty())
 		return {};
 
 	SCOPE_EXIT{ DeleteFile(TempFilename.c_str()); };
+	const auto Lines = ReadFileList(TempFilename);
+#else
+	const auto Output = run_command(Command);
+	if (!Output)
+		return {};
+
+	const auto& Lines = *Output;
+#endif
 
 	if (Opt.MenuForFilelist)
 	{
-		ShowMenuFromList(TempFilename);
+#ifdef _WIN32
+		ShowMenuFromList(TempFilename, Lines);
+#else
+		ShowMenuFromList(Command, Lines);
+#endif
 		return {};
 	}
 
 	auto Plugin = std::make_unique<TmpPanel>();
-	ProcessList(*Plugin, TempFilename, Opt.Replace);
+	ProcessList(*Plugin, Lines, Opt.Replace);
 	return Plugin;
 }
 
@@ -396,18 +613,25 @@ HANDLE WINAPI OpenW(const OpenInfo* Info)
 				return Opt.MenuForFilelist? nullptr : Plugin.release();
 			}
 
+#ifdef _WIN32
 			const auto TmpOut = FindListFile(unquote(ExpandEnvStrs(CommandLine)));
+#else
+			if (CommandLine.size() >= 2 && CommandLine.front() == L'"' && CommandLine.back() == L'"')
+				CommandLine = CommandLine.substr(1, CommandLine.size() - 2);
+
+			const auto TmpOut = FindListFile(ExpandEnvStrs(CommandLine));
+#endif
 			if (TmpOut.empty())
 				return {};
 
 			if (Opt.MenuForFilelist)
 			{
-				ShowMenuFromList(TmpOut);
+				ShowMenuFromList(TmpOut, ReadFileList(TmpOut));
 				return {};
 			}
 
 			auto Plugin = std::make_unique<TmpPanel>(TmpOut);
-			ProcessList(*Plugin, TmpOut, Opt.Replace);
+			ProcessList(*Plugin, ReadFileList(TmpOut), Opt.Replace);
 			return Plugin.release();
 		}
 	}
@@ -425,11 +649,11 @@ HANDLE WINAPI OpenW(const OpenInfo* Info)
 			if (!Opt.MenuForFilelist)
 			{
 				auto Plugin = std::make_unique<TmpPanel>(Name);
-				ProcessList(*Plugin, Name, Opt.Replace);
+				ProcessList(*Plugin, ReadFileList(Name), Opt.Replace);
 				return Plugin.release();
 			}
 
-			ShowMenuFromList(Name);
+			ShowMenuFromList(Name, ReadFileList(Name));
 			return PANEL_STOP;
 		}
 

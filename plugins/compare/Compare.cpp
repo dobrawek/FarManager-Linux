@@ -2,7 +2,21 @@
 #include <cwchar>
 #include <plugin.hpp>
 #include <PluginSettings.hpp>
+#include <cctype>
+#include <deque>
+#include <memory>
+#include <string>
+#include <vector>
+#ifdef _WIN32
 #include <SimpleString.hpp>
+#else
+#include <posix/native_name.hpp>
+#include <chrono>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include "CompareLng.hpp"
 #include "version.hpp"
 
@@ -41,6 +55,7 @@ static struct Options
 static PluginStartupInfo PsInfo;
 static FarStandardFunctions FSF;
 
+#ifdef _WIN32
 static void WFD2FFD(WIN32_FIND_DATA &wfd, PluginPanelItem &ffd)
 {
 	memset(&ffd, 0, sizeof(ffd));
@@ -53,6 +68,7 @@ static void WFD2FFD(WIN32_FIND_DATA &wfd, PluginPanelItem &ffd)
 	ffd.FileName           = wcsdup(wfd.cFileName);
 	ffd.AlternateFileName  = wcsdup(wfd.cAlternateFileName);
 }
+#endif
 
 struct OwnPanelInfo
 {
@@ -100,10 +116,12 @@ static int SplitCopy(
 	wchar_t* items[], int mitems, wchar_t *name1, const wchar_t *cpName)
 {
 	int iLen = lstrlen(cpName);
+#ifdef _WIN32
 	if (iLen >= MAX_PATH)
 	{
 		iLen -= 4; cpName += 4; // skip '\\?\'
 	}
+#endif
 
 	int i = 0, nitems = (iLen+iTruncLen-1) / iTruncLen;
 	if (nitems > mitems)
@@ -136,6 +154,16 @@ static int SplitCopy(
 	}
 
 	return nitems;
+}
+
+static DWORD ticks()
+{
+#ifdef _WIN32
+	return GetTickCount();
+#else
+	using namespace std::chrono;
+	return static_cast<DWORD>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+#endif
 }
 
 static int nAdds = -1;
@@ -186,7 +214,7 @@ static void ShowMessageRaw(const wchar_t *Name1, const wchar_t *Name2, DWORD dwN
  ****************************************************************************/
 static void ShowMessage(const wchar_t *Name1, const wchar_t *Name2)
 {
-	DWORD dwNewTicks = GetTickCount();
+	DWORD dwNewTicks = ticks();
 
 	if (dwNewTicks - dwShowMessageTicks < MessageOutputDelayMsecs) {
 		bMessageSuppressed = true;
@@ -204,9 +232,9 @@ static void ShowMessageWhenComparingContents(const wchar_t *Name1, const wchar_t
 {
 	DWORD dwNewTicks;
 	if (CancelMessageShown)
-		dwNewTicks = GetTickCount();
+		dwNewTicks = ticks();
 	else if (bMessageSuppressed) {
-		dwNewTicks = GetTickCount();
+		dwNewTicks = ticks();
 
 		if (dwNewTicks - dwShowMessageTicks < MessageOutputDelayMsecs)
 			return;
@@ -491,7 +519,9 @@ static bool ShowDialog(bool bPluginPanels, bool bSelectionPresent)
 }
 
 static bool bBrokenByEsc;
+#ifdef _WIN32
 static HANDLE hConInp = INVALID_HANDLE_VALUE;
+#endif
 
 /****************************************************************************
  * Проверка на Esc. Возвращает true, если пользователь нажал Esc
@@ -500,16 +530,19 @@ static HANDLE hConInp = INVALID_HANDLE_VALUE;
  ****************************************************************************/
 static bool CheckForEsc(bool& MessageWasShown)
 {
+#ifdef _WIN32
 	if (hConInp == INVALID_HANDLE_VALUE)
 		return false;
+#endif
 
-	static DWORD dwTicks;
-	DWORD dwNewTicks = GetTickCount();
+	DWORD dwNewTicks = ticks();
+	static DWORD dwTicks = dwNewTicks - 500;
 
 	if (dwNewTicks - dwTicks < 500)
 		return false;
 
 	dwTicks = dwNewTicks;
+#ifdef _WIN32
 	INPUT_RECORD rec;
 	DWORD ReadCount;
 
@@ -519,6 +552,10 @@ static bool CheckForEsc(bool& MessageWasShown)
 
 		if (rec.EventType == KEY_EVENT && rec.Event.KeyEvent.wVirtualKeyCode == VK_ESCAPE &&
 		        rec.Event.KeyEvent.bKeyDown)
+#else
+	{
+		if (PsInfo.AdvControl(&MainGuid, ACTL_CHECKESCAPE, 0, {}))
+#endif
 			// Опциональное подтверждение прерывания по Esc
 		{
 			if (GetSetting(FSSF_CONFIRMATIONS,L"Esc"))
@@ -572,9 +609,11 @@ public:
 			pBuff = new wchar_t[bSize = mlen+128];
 		}
 
+#ifdef _WIN32
 		if (mlen >= MAX_PATH && dir[0] != L'\\')
 			lstrcpy(pBuff, L"\\\\?\\");
 		else
+#endif
 			*pBuff = L'\0';
 
 		FSF.AddEndSlash(lstrcat(pBuff, dir));
@@ -609,7 +648,13 @@ static int WINAPI PICompare(const void *el1, const void *el2, void*)
 			return 1;
 	}
 
+#ifdef _WIN32
 	return -FSF.LStricmp(ppi1->FileName, ppi2->FileName);
+#else
+	// Linux names are case-sensitive. CompareDirs needs exactly -1, 0 or 1.
+	const auto Result = std::wcscmp(ppi1->FileName, ppi2->FileName);
+	return (Result < 0) - (Result > 0);
+#endif
 }
 
 /****************************************************************************
@@ -674,6 +719,7 @@ static void FreePanelIndex(FileIndex *pIndex)
  * Замена сервисной функции Info.GetDirList(). В отличие от оной возвращает
  * список файлов только в каталоге Dir, без подкаталогов.
  ****************************************************************************/
+#ifdef _WIN32
 static int GetDirList(OwnPanelInfo *PInfo, const wchar_t *Dir)
 {
 	WIN32_FIND_DATA wfdFindData;
@@ -728,10 +774,13 @@ static void FreeDirList(OwnPanelInfo *AInfo)
 			free(const_cast<wchar_t*>(AInfo->PanelItems[i].FileName));
 		}
 
-		free(AInfo->CurDir);
 		free(AInfo->PanelItems);
 	}
+	free(AInfo->CurDir);
 }
+#else
+#include "compare_posix.hpp"
+#endif
 
 static bool CompareDirs(const OwnPanelInfo *AInfo, const OwnPanelInfo *PInfo, bool bCompareAll, int ScanDepth);
 static DWORD bufSize;
@@ -740,6 +789,80 @@ static HANDLE AFilter, PFilter;
 //TODO: эта часть (до конца CompareFiles) НЕ адоптировано к unicode/locale
 //      и, тем паче, к автоопознованию файлов
 static char *ABuf, *PBuf;
+
+class input_file
+{
+public:
+	explicit input_file(const wchar_t* const Name)
+	{
+#ifdef _WIN32
+		m_Handle = CreateFile(Name, GENERIC_READ, FILE_SHARE_READ, {}, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, {});
+#else
+		// O_NONBLOCK also protects against a race replacing a file with a FIFO.
+		m_Handle = open(posix::to_native(Name).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
+		struct stat Status;
+		if (m_Handle >= 0 && (fstat(m_Handle, &Status) || !S_ISREG(Status.st_mode)))
+		{
+			close(m_Handle);
+			m_Handle = -1;
+		}
+#endif
+	}
+
+	input_file(const input_file&) = delete;
+	input_file& operator=(const input_file&) = delete;
+
+	~input_file()
+	{
+		if (*this)
+#ifdef _WIN32
+			CloseHandle(m_Handle);
+#else
+			close(m_Handle);
+#endif
+	}
+
+	explicit operator bool() const
+	{
+#ifdef _WIN32
+		return m_Handle != INVALID_HANDLE_VALUE;
+#else
+		return m_Handle >= 0;
+#endif
+	}
+
+	bool read_block(char* const Buffer, DWORD const Size, DWORD& ReadSize) const
+	{
+#ifdef _WIN32
+		return ReadFile(m_Handle, Buffer, Size, &ReadSize, {});
+#else
+		// CompareFiles treats a short block as EOF.
+		ReadSize = 0;
+		while (ReadSize < Size)
+		{
+			const auto Count = read(m_Handle, Buffer + ReadSize, Size - ReadSize);
+			if (Count < 0 && errno == EINTR)
+				continue;
+			if (Count < 0)
+			{
+				bOpenFail = true;
+				return false;
+			}
+			if (!Count)
+				break;
+			ReadSize += static_cast<DWORD>(Count);
+		}
+		return true;
+#endif
+	}
+
+private:
+#ifdef _WIN32
+	HANDLE m_Handle;
+#else
+	int m_Handle;
+#endif
+};
 
 static bool isnewline(int c)
 {
@@ -756,7 +879,15 @@ static bool CompareFiles(const PluginPanelItem *AData, const PluginPanelItem *PD
 {
 	FileName FileA, FileP;
 
+#ifndef _WIN32
+	// Never descend through links, including links back to a parent.
+	if ((AData->FileAttributes ^ PData->FileAttributes) & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE))
+		return false;
+	const auto Link = AData->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT;
+	if (!Link && (AData->FileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+#else
 	if (AData->FileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+#endif
 	{
 		// Здесь сравниваем два подкаталога
 		if (Opt.ProcessSubfolders)
@@ -765,6 +896,7 @@ static bool CompareFiles(const PluginPanelItem *AData, const PluginPanelItem *PD
 				return true;
 
 			// Составим списки файлов в подкаталогах
+#ifdef _WIN32
 			OwnPanelInfo AInfo, PInfo;
 			memset(&AInfo, 0, sizeof(AInfo));
 			memset(&PInfo, 0, sizeof(PInfo));
@@ -782,6 +914,16 @@ static bool CompareFiles(const PluginPanelItem *AData, const PluginPanelItem *PD
 			FreeDirList(&AInfo);
 			FreeDirList(&PInfo);
 			return bEqual;
+#else
+			directory_list AInfo, PInfo;
+			if (!AInfo.read_directory(FileA.BuildName(ACurDir, AData->FileName)) ||
+				!PInfo.read_directory(FileP.BuildName(PCurDir, PData->FileName)))
+			{
+				bOpenFail = !bBrokenByEsc;
+				return false;
+			}
+			return CompareDirs(&AInfo, &PInfo, false, ScanDepth+1);
+#endif
 		}
 	}
 	else
@@ -870,23 +1012,24 @@ static bool CompareFiles(const PluginPanelItem *AData, const PluginPanelItem *PD
 
 		if (Opt.CompareContents)
 		{
-			HANDLE hFileA, hFileP;
-
 			const wchar_t *const cpFileA = FileA.BuildName(ACurDir, AData->FileName);
 			const wchar_t *const cpFileP = FileP.BuildName(PCurDir, PData->FileName);
 
 			ShowMessage(cpFileA, cpFileP);
 
-			if ((hFileA = CreateFile(cpFileA, GENERIC_READ, FILE_SHARE_READ , {}, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, {})) == INVALID_HANDLE_VALUE)
+#ifndef _WIN32
+			if (Link)
+				return compare_link_targets(cpFileA, cpFileP);
+
+			if (AData->FileAttributes & FILE_ATTRIBUTE_DEVICE)
 			{
 				bOpenFail = true;
 				return false;
 			}
-
-			if ((hFileP = CreateFile(cpFileP, GENERIC_READ, FILE_SHARE_READ , {},
-			                         OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, {})) == INVALID_HANDLE_VALUE)
+#endif
+			input_file hFileA(cpFileA), hFileP(cpFileP);
+			if (!hFileA || !hFileP)
 			{
-				CloseHandle(hFileA);
 				bOpenFail = true;
 				return false;
 			}
@@ -900,8 +1043,8 @@ static bool CompareFiles(const PluginPanelItem *AData, const PluginPanelItem *PD
 				{
 					bool CancelMessageShown = false;
 					if (CheckForEsc(CancelMessageShown)
-					        || !ReadFile(hFileA, ABuf, bufSize, &ReadSizeA, {})
-					        || !ReadFile(hFileP, PBuf, bufSize, &ReadSizeP, {})
+					        || !hFileA.read_block(ABuf, bufSize, ReadSizeA)
+					        || !hFileP.read_block(PBuf, bufSize, ReadSizeP)
 					        || ReadSizeA != ReadSizeP
 					        || memcmp(ABuf, PBuf, ReadSizeA))
 					{
@@ -926,7 +1069,7 @@ static bool CompareFiles(const PluginPanelItem *AData, const PluginPanelItem *PD
 					while (PtrA >= ABuf+ReadSizeA && ReadSizeA)
 					{
 						bool CancelMessageShown = false;
-						if (CheckForEsc(CancelMessageShown) || !ReadFile(hFileA, ABuf, bufSize, &ReadSizeA, {}))
+						if (CheckForEsc(CancelMessageShown) || !hFileA.read_block(ABuf, bufSize, ReadSizeA))
 						{
 							bEqual = false;
 							break;
@@ -943,7 +1086,7 @@ static bool CompareFiles(const PluginPanelItem *AData, const PluginPanelItem *PD
 					while (PtrP >= PBuf+ReadSizeP && ReadSizeP)
 					{
 						bool CancelMessageShown = false;
-						if (CheckForEsc(CancelMessageShown) || !ReadFile(hFileP, PBuf, bufSize, &ReadSizeP, {}))
+						if (CheckForEsc(CancelMessageShown) || !hFileP.read_block(PBuf, bufSize, ReadSizeP))
 						{
 							bEqual = false;
 							break;
@@ -959,7 +1102,7 @@ static bool CompareFiles(const PluginPanelItem *AData, const PluginPanelItem *PD
 
 					if (Opt.IgnoreWhitespace)
 					{
-						while (PtrA < ABuf+ReadSizeA && PtrP < PBuf+ReadSizeP && !isspace(*PtrA) && !isspace(*PtrP))
+						while (PtrA < ABuf+ReadSizeA && PtrP < PBuf+ReadSizeP && !std::isspace(static_cast<unsigned char>(*PtrA)) && !std::isspace(static_cast<unsigned char>(*PtrP)))
 						{
 							if (*PtrA != *PtrP)
 							{
@@ -974,10 +1117,10 @@ static bool CompareFiles(const PluginPanelItem *AData, const PluginPanelItem *PD
 						if (!bEqual)
 							break;
 
-						while (PtrA < ABuf+ReadSizeA && isspace(*PtrA))
+						while (PtrA < ABuf+ReadSizeA && std::isspace(static_cast<unsigned char>(*PtrA)))
 							++PtrA;
 
-						while (PtrP < PBuf+ReadSizeP && isspace(*PtrP))
+						while (PtrP < PBuf+ReadSizeP && std::isspace(static_cast<unsigned char>(*PtrP)))
 							++PtrP;
 					}
 					else
@@ -1046,8 +1189,6 @@ static bool CompareFiles(const PluginPanelItem *AData, const PluginPanelItem *PD
 				}
 			}
 
-			CloseHandle(hFileA);
-			CloseHandle(hFileP);
 			return bEqual;
 		}
 	}
@@ -1065,7 +1206,7 @@ static bool CompareFiles(const PluginPanelItem *AData, const PluginPanelItem *PD
 static bool CompareDirs(const OwnPanelInfo *AInfo, const OwnPanelInfo *PInfo, bool bCompareAll, int ScanDepth)
 {
 	// Строим индексы файлов для быстрого сравнения
-	FileIndex sfiA, sfiP;
+	FileIndex sfiA{}, sfiP{};
 	FileName DirA, DirP;
 	ShowMessage(DirA.BuildName(AInfo->CurDir, L"*"), DirP.BuildName(PInfo->CurDir, L"*"));
 
@@ -1195,146 +1336,113 @@ void WINAPI GetPluginInfoW(PluginInfo *Info)
 	Info->PluginMenu.Count=ARRAYSIZE(PluginMenuStrings);
 }
 
-static void GetPanelItem(HANDLE hPlugin,FILE_CONTROL_COMMANDS Command,intptr_t Param1,PluginPanelItem* Param2)
+// Own the panel names. Far's variable-length buffers can change size
+// between the query and the read, e.g. if the directory was refreshed.
+struct panel_snapshot: OwnPanelInfo
 {
-	size_t Size = PsInfo.PanelControl(hPlugin,Command,Param1,{});
-	PluginPanelItem* item=(PluginPanelItem*)malloc(Size);
+	panel_snapshot(): OwnPanelInfo{} {}
 
-	if (item)
+	bool load(HANDLE const Panel)
 	{
-		FarGetPluginPanelItem gpi = {sizeof(FarGetPluginPanelItem), Size, item};
-		PsInfo.PanelControl(hPlugin,Command,Param1,&gpi);
-		*Param2=*item;
-		Param2->FileName=wcsdup(item->FileName);
-		Param2->AlternateFileName=wcsdup(item->AlternateFileName);
-		Param2->Description={};
-		Param2->Owner={};
-		Param2->CustomColumnData={};
-		Param2->CustomColumnNumber=0;
-		Param2->UserData.Data={};
-		Param2->UserData.FreeData={};
-		free(item);
-	}
-}
+		PanelInfo Info{ sizeof(Info) };
+		if (!PsInfo.PanelControl(Panel, FCTL_GETPANELINFO, 0, &Info))
+			return false;
 
-static void FreePanelItems(OwnPanelInfo &AInfo,OwnPanelInfo &PInfo)
-{
-	for (size_t i=0; i<AInfo.ItemsNumber; i++)
-	{
-		free(const_cast<wchar_t*>(AInfo.PanelItems[i].FileName));
-		free(const_cast<wchar_t*>(AInfo.PanelItems[i].AlternateFileName));
-	}
+		PanelType = Info.PanelType;
+		Plugin = (Info.Flags & PFLAGS_PLUGIN) != 0;
+		const auto Size = PsInfo.PanelControl(Panel, FCTL_GETPANELDIRECTORY, 0, {});
+		if (Size < static_cast<intptr_t>(sizeof(FarPanelDirectory)))
+			return false;
 
-	for (size_t i=0; i<AInfo.SelectedItemsNumber; i++)
-	{
-		free(const_cast<wchar_t*>(AInfo.SelectedItems[i].FileName));
-		free(const_cast<wchar_t*>(AInfo.SelectedItems[i].AlternateFileName));
-	}
+		const auto Directory = static_cast<FarPanelDirectory*>(allocate(Size));
+		Directory->StructSize = sizeof(*Directory);
+		const auto Actual = PsInfo.PanelControl(Panel, FCTL_GETPANELDIRECTORY, Size, Directory);
+		if (Actual <= 0 || Actual > Size || !Directory->Name)
+			return false;
 
-	delete[] AInfo.PanelItems;
-	delete[] AInfo.SelectedItems;
+		Path = Directory->Name;
+		CurDir = Path.data();
+		if (!load_items(Panel, FCTL_GETPANELITEM, Info.ItemsNumber, Items) ||
+			!load_items(Panel, FCTL_GETSELECTEDPANELITEM, Info.SelectedItemsNumber, Selected))
+			return false;
 
-	for (size_t i=0; i<PInfo.ItemsNumber; i++)
-	{
-		free(const_cast<wchar_t*>(PInfo.PanelItems[i].FileName));
-		free(const_cast<wchar_t*>(PInfo.PanelItems[i].AlternateFileName));
+		PanelItems = Items.data();
+		ItemsNumber = Items.size();
+		SelectedItems = Selected.data();
+		SelectedItemsNumber = Selected.size();
+		return true;
 	}
 
-	for (size_t i=0; i<PInfo.SelectedItemsNumber; i++)
+#ifndef _WIN32
+	// A refresh from inotify during a modal dialog can change panel indices.
+	bool still_current(HANDLE const Panel) const
 	{
-		free(const_cast<wchar_t*>(PInfo.SelectedItems[i].FileName));
-		free(const_cast<wchar_t*>(PInfo.SelectedItems[i].AlternateFileName));
+		panel_snapshot Current;
+		if (!Current.load(Panel) || ItemsNumber != Current.ItemsNumber || std::wcscmp(CurDir, Current.CurDir))
+			return false;
+
+		for (size_t i = 0; i != ItemsNumber; ++i)
+		{
+			if (std::wcscmp(PanelItems[i].FileName, Current.PanelItems[i].FileName))
+				return false;
+		}
+		return true;
+	}
+#endif
+
+private:
+	void* allocate(size_t const Size)
+	{
+		if (Size > Capacity)
+		{
+			Buffer = std::make_unique<char[]>(Size);
+			Capacity = Size;
+		}
+		return Buffer.get();
 	}
 
-	delete[] PInfo.PanelItems;
-	delete[] PInfo.SelectedItems;
-}
+	bool load_items(HANDLE const Panel, FILE_CONTROL_COMMANDS const Command, size_t const Count, std::vector<PluginPanelItem>& Result)
+	{
+		Result.reserve(Count);
+		for (size_t i = 0; i != Count; ++i)
+		{
+			const auto Size = PsInfo.PanelControl(Panel, Command, i, {});
+			if (Size < static_cast<intptr_t>(sizeof(PluginPanelItem)))
+				return false;
 
+			const auto Item = static_cast<PluginPanelItem*>(allocate(Size));
+			FarGetPluginPanelItem Request{ sizeof(Request), static_cast<size_t>(Size), Item };
+			const auto Actual = PsInfo.PanelControl(Panel, Command, i, &Request);
+			if (Actual <= 0 || Actual > Size || !Item->FileName)
+				return false;
+
+			auto& Copy = Result.emplace_back(*Item);
+			Copy.FileName = Names.emplace_back(Item->FileName).c_str();
+			Copy.AlternateFileName = Item->AlternateFileName? Names.emplace_back(Item->AlternateFileName).c_str() : L"";
+			Copy.Description = {};
+			Copy.Owner = {};
+			Copy.CustomColumnData = {};
+			Copy.CustomColumnNumber = 0;
+			Copy.UserData = {};
+		}
+		return true;
+	}
+
+	std::unique_ptr<char[]> Buffer;
+	size_t Capacity{};
+	std::wstring Path;
+	std::deque<std::wstring> Names;
+	std::vector<PluginPanelItem> Items, Selected;
+};
 
 /****************************************************************************
  * Основная функция плагина. FAR её вызывает, когда пользователь зовёт плагин
  ****************************************************************************/
 HANDLE WINAPI OpenW(const OpenInfo *Info)
 {
-	OwnPanelInfo AInfo, PInfo;
-	memset(&AInfo,0,sizeof(OwnPanelInfo));
-	memset(&PInfo,0,sizeof(OwnPanelInfo));
-	PanelInfo AI = {sizeof(PanelInfo)}, PI = {sizeof(PanelInfo)};
-	PsInfo.PanelControl(PANEL_ACTIVE, FCTL_GETPANELINFO,0,&AI);
-	PsInfo.PanelControl(PANEL_PASSIVE, FCTL_GETPANELINFO,0,&PI);
-	AInfo.PanelType=AI.PanelType;
-	AInfo.Plugin=(AI.Flags&PFLAGS_PLUGIN) == PFLAGS_PLUGIN;
-	AInfo.ItemsNumber=AI.ItemsNumber;
-	AInfo.SelectedItemsNumber=AI.SelectedItemsNumber;
-	{
-		const auto Size = (int)PsInfo.PanelControl(PANEL_ACTIVE, FCTL_GETPANELDIRECTORY, 0, {});
-		const auto dir = reinterpret_cast<FarPanelDirectory*>(new char[Size]);
-		dir->StructSize = sizeof(FarPanelDirectory);
-		PsInfo.PanelControl(PANEL_ACTIVE, FCTL_GETPANELDIRECTORY, Size, dir);
-		AInfo.CurDir = wcsdup(dir->Name);
-		delete[]reinterpret_cast<char*>(dir);
-	}
-
-	if (AInfo.ItemsNumber)
-	{
-		AInfo.PanelItems=new PluginPanelItem[AInfo.ItemsNumber];
-
-		for (size_t i=0; i<AInfo.ItemsNumber; i++)
-			GetPanelItem(PANEL_ACTIVE, FCTL_GETPANELITEM,i,&AInfo.PanelItems[i]);
-	}
-	else
-	{
-		AInfo.PanelItems={};
-	}
-
-	if (AInfo.SelectedItemsNumber)
-	{
-		AInfo.SelectedItems=new PluginPanelItem[AInfo.SelectedItemsNumber];
-
-		for (size_t i=0; i<AInfo.SelectedItemsNumber; i++)
-			GetPanelItem(PANEL_ACTIVE, FCTL_GETSELECTEDPANELITEM,i,&AInfo.SelectedItems[i]);
-	}
-	else
-	{
-		AInfo.SelectedItems={};
-	}
-
-	PInfo.PanelType=PI.PanelType;
-	PInfo.Plugin=(PI.Flags&PFLAGS_PLUGIN) == PFLAGS_PLUGIN;
-	PInfo.ItemsNumber=PI.ItemsNumber;
-	PInfo.SelectedItemsNumber=PI.SelectedItemsNumber;
-	{
-		const auto Size = (int)PsInfo.PanelControl(PANEL_PASSIVE, FCTL_GETPANELDIRECTORY, 0, {});
-		const auto dir = reinterpret_cast<FarPanelDirectory*>(new char[Size]);
-		dir->StructSize = sizeof(FarPanelDirectory);
-		PsInfo.PanelControl(PANEL_PASSIVE, FCTL_GETPANELDIRECTORY, Size, dir);
-		PInfo.CurDir = wcsdup(dir->Name);
-		delete[]reinterpret_cast<char*>(dir);
-	}
-
-	if (PInfo.ItemsNumber)
-	{
-		PInfo.PanelItems=new PluginPanelItem[PInfo.ItemsNumber];
-
-		for (size_t i=0; i<PInfo.ItemsNumber; i++)
-			GetPanelItem(PANEL_PASSIVE, FCTL_GETPANELITEM,i,&PInfo.PanelItems[i]);
-	}
-	else
-	{
-		PInfo.PanelItems={};
-	}
-
-	if (PInfo.SelectedItemsNumber)
-	{
-		PInfo.SelectedItems=new PluginPanelItem[PInfo.SelectedItemsNumber];
-
-		for (size_t i=0; i<PInfo.SelectedItemsNumber; i++)
-			GetPanelItem(PANEL_PASSIVE, FCTL_GETSELECTEDPANELITEM,i,&PInfo.SelectedItems[i]);
-	}
-	else
-	{
-		PInfo.SelectedItems={};
-	}
+	panel_snapshot AInfo, PInfo;
+	if (!AInfo.load(PANEL_ACTIVE) || !PInfo.load(PANEL_PASSIVE))
+		return nullptr;
 
 	// Если панели нефайловые...
 	if (AInfo.PanelType != PTYPE_FILEPANEL || PInfo.PanelType != PTYPE_FILEPANEL)
@@ -1346,7 +1454,6 @@ HANDLE WINAPI OpenW(const OpenInfo *Info)
 			GetMsg(MOK)
 		};
 		PsInfo.Message(&MainGuid, nullptr, FMSG_WARNING, {}, MsgItems, ARRAYSIZE(MsgItems), 1);
-		FreePanelItems(AInfo,PInfo);
 		return nullptr;
 	}
 
@@ -1355,13 +1462,14 @@ HANDLE WINAPI OpenW(const OpenInfo *Info)
 	                (AInfo.SelectedItemsNumber && (AInfo.SelectedItems[0].Flags & PPIF_SELECTED)) ||
 	                (PInfo.SelectedItemsNumber && (PInfo.SelectedItems[0].Flags & PPIF_SELECTED))))
 	{
-		FreePanelItems(AInfo,PInfo);
 		return nullptr;
 	}
 
 	// Откроем консольный ввод для проверок на Esc...
 	HANDLE hScreen = PsInfo.SaveScreen(0, 0, -1, -1);
+#ifdef _WIN32
 	hConInp = CreateFile(L"CONIN$", GENERIC_READ, FILE_SHARE_READ, {}, OPEN_EXISTING, 0, {});
+#endif
 	// Определим оптимальную ширину диалога сравнения...
 	SMALL_RECT rcFar = {0};
 
@@ -1371,19 +1479,21 @@ HANDLE WINAPI OpenW(const OpenInfo *Info)
 
 		if ((iTruncLen = X - 20) > MAX_PATH - 2)
 			iTruncLen = MAX_PATH - 2;
-		else if (iTruncLen < 0)
-			iTruncLen = X - X / 4;
+		else if (iTruncLen <= 0)
+			iTruncLen = X > 0? X - X / 4 : 1;
 	}
 	else
 	{
 		iTruncLen = 60;
 	}
 
+#ifdef _WIN32
 	// На время сравнения изменим заголовок консоли ФАРа...
 	wchar_t cConsoleTitle[512], cBuffer[MAX_PATH];
 	DWORD dwTitleSaved = GetConsoleTitle(cConsoleTitle, ARRAYSIZE(cConsoleTitle));
 	lstrcpy(cBuffer, GetMsg(MComparingFiles));
 	SetConsoleTitle(cBuffer);
+#endif
 	// Читаем размер буфера сравнения из настроек...
 	{
 		PluginSettings settings(MainGuid, PsInfo.SettingsControl);
@@ -1415,10 +1525,16 @@ HANDLE WINAPI OpenW(const OpenInfo *Info)
 	PsInfo.FileFilterControl(PFilter, FFCTL_FREEFILEFILTER, 0, {});
 	free(ABuf);
 	free(PBuf);
+#ifdef _WIN32
 	CloseHandle(hConInp);
+#endif
 	PsInfo.RestoreScreen(hScreen);
 
 	// Отмечаем файлы и перерисовываем панели. Если нужно показываем сообщение...
+#ifndef _WIN32
+	if (!bBrokenByEsc && (!AInfo.still_current(PANEL_ACTIVE) || !PInfo.still_current(PANEL_PASSIVE)))
+		return nullptr;
+#endif
 	if (!bBrokenByEsc)
 	{
 		PsInfo.PanelControl(PANEL_ACTIVE,FCTL_BEGINSELECTION,0,{});
@@ -1463,10 +1579,11 @@ HANDLE WINAPI OpenW(const OpenInfo *Info)
 		}
 	}
 
+#ifdef _WIN32
 	// Восстановим заголовок консоли ФАРа...
 	if (dwTitleSaved)
 		SetConsoleTitle(cConsoleTitle);
+#endif
 
-	FreePanelItems(AInfo,PInfo);
 	return nullptr;
 }

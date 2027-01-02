@@ -89,7 +89,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "lockscrn.hpp"
 #include "exception_handler.hpp"
 #include "color_picker.hpp"
+#ifdef _WIN32
 #include "log.hpp"
+#endif
 #include "filestr.hpp"
 #include "colormix.hpp"
 
@@ -103,6 +105,10 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "common/scope_exit.hpp"
 
 // External:
+#include <cstdarg>
+#ifndef _WIN32
+#include <charconv>
+#endif
 
 //----------------------------------------------------------------------------
 
@@ -163,14 +169,118 @@ namespace cfunctions
 
 namespace pluginapi
 {
+#ifndef _WIN32
+// Far's wide printf / scanf API follows the Microsoft CRT. POSIX requires an explicit
+// l for wide characters and strings, and treats %S and %C as wide too.
+static string posix_format(const wchar_t* Format, bool const Scan)
+{
+	string Result;
+	while (*Format)
+	{
+		if (*Format != L'%')
+		{
+			Result += *Format++;
+			continue;
+		}
+
+		const auto Begin = Format++;
+		Format += std::wcsspn(Format, L"-+ #0*.123456789$");
+		Result.append(Begin, Format);
+
+		const auto Length = Format;
+		Format += std::wcsspn(Format, L"hlw");
+		const string_view Modifier(Length, Format);
+		if (Scan && *Format == L'[')
+		{
+			if (Modifier != L"h"sv)
+				Result += L'l';
+			// A scanset can contain both a leading ] and literal percent signs.
+			const auto Set = Format++;
+			if (*Format == L'^')
+				++Format;
+			if (*Format == L']')
+				++Format;
+			Format += std::wcscspn(Format, L"]");
+			if (*Format)
+				++Format;
+			Result.append(Set, Format);
+			continue;
+		}
+
+		if (*Format && std::wcschr(L"scSC", *Format))
+		{
+			if (Modifier == L"l"sv || Modifier == L"w"sv || (Modifier.empty() && (*Format == L's' || *Format == L'c')))
+				Result += L'l';
+			Result += *Format == L's' || *Format == L'S'? L's' : L'c';
+			++Format;
+			continue;
+		}
+
+		Result += Modifier;
+		if (*Format == L'I')
+		{
+			++Format;
+			if (std::wcsncmp(Format, L"64", 2) == 0)
+			{
+				Result += L"ll"sv;
+				Format += 2;
+			}
+			else if (std::wcsncmp(Format, L"32", 2) == 0)
+				Format += 2;
+			else
+				Result += L'z';
+		}
+
+		if (*Format)
+			Result += *Format++;
+	}
+	return Result;
+}
+
+template<typename T>
+static wchar_t* integer_to_string(T Value, wchar_t* Str, int Radix) noexcept
+{
+	if (!Str || Radix < 2 || Radix > 36)
+	{
+		errno = EINVAL;
+		return nullptr;
+	}
+
+	// Only decimal output has a minus sign. Other bases use the original bit width.
+	using unsigned_type = std::make_unsigned_t<T>;
+	char Buffer[std::numeric_limits<unsigned_type>::digits];
+	const auto End = Radix == 10?
+		std::to_chars(std::begin(Buffer), std::end(Buffer), Value):
+		std::to_chars(std::begin(Buffer), std::end(Buffer), static_cast<unsigned_type>(Value), Radix);
+	*std::copy(Buffer, End.ptr, Str) = L'\0';
+	return Str;
+}
+#endif
+
+static int plugin_vswprintf(wchar_t* Dest, size_t Count, const wchar_t* Format, va_list Args) noexcept
+{
+#ifdef _WIN32
+	return _vsnwprintf(Dest, Count, Format, Args);
+#else
+	try
+	{
+		return std::vswprintf(Dest, Count, posix_format(Format, false).c_str(), Args);
+	}
+	catch (const std::exception&)
+	{
+		errno = ENOMEM;
+		return -1;
+	}
+#endif
+}
+
 static int WINAPIV apiSprintf(wchar_t* Dest, const wchar_t* Format, ...) noexcept //?deprecated
 {
 	// noexcept
 	va_list argptr;
 	va_start(argptr, Format);
 	SCOPE_EXIT noexcept { va_end(argptr); };
-	// BUGBUG, do not use vswprintf here, %s treated as char* in GCC
-	return _vsnwprintf(Dest, 32000, Format, argptr);
+	return plugin_vswprintf(Dest, 32000, Format, argptr);
 }
 
 static int WINAPIV apiSnprintf(wchar_t* Dest, size_t Count, const wchar_t* Format, ...) noexcept
@@ -179,8 +289,7 @@ static int WINAPIV apiSnprintf(wchar_t* Dest, size_t Count, const wchar_t* Forma
 	va_list argptr;
 	va_start(argptr, Format);
 	SCOPE_EXIT noexcept { va_end(argptr); };
-	// BUGBUG, do not use vswprintf here, %s treated as char* in GCC
-	return _vsnwprintf(Dest, Count, Format, argptr);
+	return plugin_vswprintf(Dest, Count, Format, argptr);
 }
 
 static int WINAPIV apiSscanf(const wchar_t* Src, const wchar_t* Format, ...) noexcept
@@ -190,22 +299,42 @@ static int WINAPIV apiSscanf(const wchar_t* Src, const wchar_t* Format, ...) noe
 	va_start(argptr, Format);
 	SCOPE_EXIT noexcept { va_end(argptr); };
 
+#ifdef _WIN32
 WARNING_PUSH()
 WARNING_DISABLE_CLANG("-Wused-but-marked-unused")
 	return vswscanf(Src, Format, argptr);
 WARNING_POP()
+#else
+	try
+	{
+		return std::vswscanf(Src, posix_format(Format, true).c_str(), argptr);
+	}
+	catch (const std::exception&)
+	{
+		errno = ENOMEM;
+		return EOF;
+	}
+#endif
 }
 
 static wchar_t *WINAPI apiItoa(int value, wchar_t *Str, int radix) noexcept
 {
 	// noexcept
+#ifdef _WIN32
 	return _itow(value,Str,radix);
+#else
+	return integer_to_string(value, Str, radix);
+#endif
 }
 
 static wchar_t *WINAPI apiItoa64(long long value, wchar_t *Str, int radix) noexcept
 {
 	// noexcept
+#ifdef _WIN32
 	return _i64tow(value, Str, radix);
+#else
+	return integer_to_string(value, Str, radix);
+#endif
 }
 
 static int WINAPI apiAtoi(const wchar_t *Str) noexcept
@@ -465,6 +594,11 @@ intptr_t WINAPI apiAdvControl(const UUID* PluginId, ADVANCED_CONTROL_COMMANDS Co
 
 			return TRUE;
 
+#ifndef _WIN32
+		case ACTL_CHECKESCAPE:
+			return CheckForEscSilent();
+#endif
+
 		/* $ 24.08.2000 SVS
 			ожидать определенную (или любую) клавишу
 			(const INPUT_RECORD*)Param2 - код клавиши, которую ожидаем, или nullptr
@@ -707,7 +841,7 @@ intptr_t WINAPI apiAdvControl(const UUID* PluginId, ADVANCED_CONTROL_COMMANDS Co
 				if (!console.GetCursorPosition(CursorPosition))
 					return false;
 
-				auto& Pos = *static_cast<PCOORD>(Param2);
+				auto& Pos = *static_cast<COORD*>(Param2);
 				Pos.X = CursorPosition.x;
 				Pos.Y = CursorPosition.y;
 
@@ -2627,7 +2761,9 @@ static intptr_t WINAPI apiRegExpControl(HANDLE hHandle, FAR_REGEXP_CONTROL_COMMA
 			}
 			catch (regex_exception const& e)
 			{
+#ifdef _WIN32
 				LOGERROR(L"RECTL_COMPILE: {}"sv, e.message());
+#endif
 				Handle.set_status(e);
 				return false;
 			}
@@ -2660,7 +2796,9 @@ static intptr_t WINAPI apiRegExpControl(HANDLE hHandle, FAR_REGEXP_CONTROL_COMMA
 			}
 			catch (regex_exception const& e)
 			{
+#ifdef _WIN32
 				LOGERROR(L"RECTL_{}CHEX: {}"sv, Command == RECTL_SEARCHEX? L"SEAR"s : L"MAT"s, e.message());
+#endif
 				Handle.set_status(e);
 				return false;
 			}
@@ -3238,3 +3376,35 @@ void CreatePluginStartupInfo(PluginStartupInfo* PSI, FarStandardFunctions* FSF)
 	*FSF = NativeFSF;
 	PSI->FSF = FSF;
 }
+
+#if defined(ENABLE_TESTS) && !defined(_WIN32)
+#include "testing.hpp"
+
+TEST_CASE("plugapi.posix.standard_functions")
+{
+	wchar_t Buffer[80];
+	REQUIRE(pluginapi::apiSnprintf(Buffer, std::size(Buffer), L"%% %.2s %c %S %hs %ls", L"Łódź", L'ą', "a", "b", L"ż") == 12);
+	REQUIRE(Buffer == L"% Łó ą a b ż"sv);
+	REQUIRE(pluginapi::apiSprintf(Buffer, L"%*s %I64d", 3, L"x", 4294967296LL) == 14);
+	REQUIRE(Buffer == L"  x 4294967296"sv);
+	REQUIRE(pluginapi::apiSnprintf(Buffer, 2, L"%s", L"abc") < 0);
+
+	char Narrow[8]{};
+	wchar_t Letter{};
+	REQUIRE(pluginapi::apiSscanf(L"Łódź x ą", L"%7s %7S %c", Buffer, Narrow, &Letter) == 3);
+	REQUIRE(Buffer == L"Łódź"sv);
+	REQUIRE(Narrow == "x"sv);
+	REQUIRE(Letter == L'ą');
+	REQUIRE(pluginapi::apiSscanf(L"]%s xy", L"%7[]%s] %7hs", Buffer, Narrow) == 2);
+	REQUIRE(Buffer == L"]%s"sv);
+	REQUIRE(Narrow == "xy"sv);
+	REQUIRE(pluginapi::apiSscanf(L"żółć", L"%7ls", Buffer) == 1);
+	REQUIRE(Buffer == L"żółć"sv);
+
+	REQUIRE(pluginapi::apiItoa(-1, Buffer, 16) == L"ffffffff"sv);
+	REQUIRE(pluginapi::apiItoa64(-1, Buffer, 16) == L"ffffffffffffffff"sv);
+	REQUIRE(pluginapi::apiItoa64(std::numeric_limits<long long>::min(), Buffer, 10) == L"-9223372036854775808"sv);
+	REQUIRE(pluginapi::apiItoa(35, Buffer, 36) == L"z"sv);
+	REQUIRE_FALSE(pluginapi::apiItoa(10, Buffer, 1));
+}
+#endif

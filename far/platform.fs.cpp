@@ -60,6 +60,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #ifdef _WIN32
 #include "platform.reg.hpp"
 #include "platform.version.hpp"
+#else
+#include "platform.terminal.hpp"
 #endif
 
 // Common:
@@ -220,6 +222,11 @@ namespace os::fs
 			return m_Descriptor;
 		}
 
+		int file_descriptor::release() noexcept
+		{
+			return std::exchange(m_Descriptor, -1);
+		}
+
 		void file_descriptor::close()
 		{
 			if (m_Descriptor < 0)
@@ -227,7 +234,7 @@ namespace os::fs
 
 			const auto Error = errno;
 			// No retries on EINTR: the descriptor is released anyway
-			::close(std::exchange(m_Descriptor, -1));
+			::close(release());
 			errno = Error;
 		}
 	}
@@ -683,6 +690,18 @@ namespace os::fs
 		}
 
 		return Result;
+	}
+
+	handle create_file(string_view const Object, DWORD const DesiredAccess, DWORD, SECURITY_ATTRIBUTES* const SecurityAttributes, DWORD const CreationDistribution, DWORD const FlagsAndAttributes, HANDLE const TemplateFile, bool const ForceElevation)
+	{
+		if (TemplateFile || ForceElevation)
+		{
+			errno = ENOTSUP;
+			return nullptr;
+		}
+
+		auto File = open_file(Object, DesiredAccess, SecurityAttributes, CreationDistribution, FlagsAndAttributes);
+		return File? handle(terminal::to_handle(File.release())) : nullptr;
 	}
 
 	// The kernel escapes spaces, tabs, line breaks and backslashes as \ooo.
@@ -5811,6 +5830,24 @@ TEST_CASE("fs.posix.enum")
 	const auto Files = os::fs::enum_files(Dir / L"*.txt"sv);
 	REQUIRE(std::distance(Files.begin(), Files.end()) == 2);
 	REQUIRE(std::distance(Files.begin(), Files.end()) == 2);
+}
+
+TEST_CASE("fs.posix.create_file")
+{
+	temp_directory const Dir;
+	const auto Name = Dir / L"file"sv;
+	REQUIRE_FALSE(os::fs::create_file(Name, GENERIC_READ, 0, nullptr, OPEN_EXISTING));
+	REQUIRE(errno == ENOENT);
+
+	auto File = os::fs::create_file(Name, GENERIC_WRITE, 0, nullptr, CREATE_NEW);
+	REQUIRE(File);
+	const auto Descriptor = os::terminal::to_descriptor(File.native_handle());
+	REQUIRE(write(Descriptor, "x", 1) == 1);
+	REQUIRE_FALSE(os::fs::create_file(Name, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, File.native_handle()));
+	REQUIRE(errno == ENOTSUP);
+	File.close();
+	REQUIRE(fcntl(Descriptor, F_GETFD) == -1);
+	REQUIRE(errno == EBADF);
 }
 
 TEST_CASE("fs.posix.file")

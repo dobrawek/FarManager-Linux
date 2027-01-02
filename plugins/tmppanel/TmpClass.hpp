@@ -47,6 +47,7 @@ private:
 	void SwitchToPanel(size_t NewPanelIndex);
 	void FindSearchResultsPanel();
 	void SaveListFile(const string& Path);
+	string GetCurrentFile();
 	string IsCurrentFileCorrect();
 
 	PluginPanel m_LocalPanel, * m_Panel{ &m_LocalPanel };

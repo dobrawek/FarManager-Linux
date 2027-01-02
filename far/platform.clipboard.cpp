@@ -36,24 +36,54 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "platform.clipboard.hpp"
 
 // Internal:
-#include "console.hpp"
 #include "encoding.hpp"
 #include "eol.hpp"
+#ifdef _WIN32
+#include "console.hpp"
 #include "log.hpp"
 #include "wm_listener.hpp"
+#endif
 
 // Platform:
+#ifdef _WIN32
 #include "platform.chrono.hpp"
 #include "platform.process.hpp"
+#else
+#include "platform.concurrency.hpp"
+#include "platform.fs.hpp"
+#endif
 
 // Common:
 #include "common/enum_substrings.hpp"
+#include "common/scope_exit.hpp"
 #include "common/string_utils.hpp"
 
 // External:
+#ifndef _WIN32
+#include <condition_variable>
+#include <mutex>
+
+#include <signal.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+
+#include <glib-unix.h>
+#include <gtk/gtk.h>
+#include <gdk/gdkx.h>
+
+// These X11 macros are too generic
+#undef Always
+#undef Bool
+#undef False
+#undef None
+#undef Status
+#undef Success
+#undef True
+#endif
 
 //----------------------------------------------------------------------------
 
+#ifdef _WIN32
 // Moved from platform.memory. It is only used with clipboard, no point to share it.
 namespace os::memory::global
 {
@@ -717,3 +747,1615 @@ namespace os::clipboard
 	}
 #endif
 }
+#else
+
+/*
+The system clipboard is the CLIPBOARD selection of the X server, accessed through GTK.
+
+- In X11 the data stays in the process that owns the selection and is sent on request at any moment,
+  so there is a thread with the GTK main loop. Everything related to GLib, GTK, GDK and Xlib happens only there:
+  if the X server hangs or disappears, the thread can hold any of their locks, and nobody else is allowed to wait for them.
+- It starts with the first use of the clipboard, and only if there is a display.
+- In Wayland it is Xwayland: the native protocol gives the clipboard only to the client with a focused window,
+  and our window belongs to the terminal. GDK would report success and do nothing.
+- There is no fallback to the internal clipboard: without a display it is an error. The reason is in errno.
+*/
+namespace os::clipboard
+{
+	namespace
+	{
+		// A hung owner of the clipboard must not hang us
+		constexpr auto RequestTimeout = 5s;
+		constexpr auto StoreTimeout = 2s;
+		constexpr auto ExitTimeout = 1s;
+
+		namespace target
+		{
+			constexpr auto
+				utf8 = "UTF8_STRING"sv,
+				mime_utf8 = "text/plain;charset=utf-8"sv,
+				mime_utf8_upper = "text/plain;charset=UTF-8"sv,
+				mime_text = "text/plain"sv,
+				compound_text = "COMPOUND_TEXT"sv,
+				string = "STRING"sv,
+				text = "TEXT"sv,
+				// Our own, raw wchar_t. Only for strings that UTF-8 cannot represent.
+				exact_text = "application/x-far-manager-utf32"sv,
+				// The same names as in Windows
+				vertical_block = "FAR_VerticalBlock_Unicode"sv,
+				ms_dev_column_select = "MSDEVColumnSelect"sv,
+				borland_ide_dev_block = "Borland IDE Block Type"sv,
+				uri_list = "text/uri-list"sv,
+				gnome_files = "x-special/gnome-copied-files"sv,
+				kde_cut = "application/x-kde-cutselection"sv;
+		}
+
+		struct format
+		{
+			std::string Target;
+			std::shared_ptr<std::string const> Data;
+			// UTF-8, to be converted by GTK to whatever the target is
+			bool Convert{};
+			std::string Type{ Target };
+			int UnitSize{ 8 };
+		};
+
+		using formats = std::vector<format>;
+
+		template<auto Deleter>
+		using c_ptr_deleter = decltype([](auto* const Ptr){ Deleter(Ptr); });
+
+		template<typename T>
+		using glib_ptr = std::unique_ptr<T, c_ptr_deleter<g_free>>;
+
+		using selection_data_ptr = std::unique_ptr<GtkSelectionData, c_ptr_deleter<gtk_selection_data_free>>;
+
+		bool has_target(std::vector<std::string> const& Targets, std::string_view const Target)
+		{
+			return std::ranges::find(Targets, Target) != Targets.cend();
+		}
+
+		GdkAtom to_atom(std::string_view const Name)
+		{
+			return gdk_atom_intern(std::string(Name).c_str(), false);
+		}
+
+		class service;
+
+		class request
+		{
+		public:
+			NONCOPYABLE(request);
+
+			using work = std::function<bool(request&)>;
+
+			request(service& Service, work&& Work):
+				m_Service(Service),
+				m_Work(std::move(Work))
+			{
+			}
+
+			// Nobody waits for the result anymore
+			[[nodiscard]]
+			bool stopped() const;
+
+			// Must be called right before changing the clipboard. After that the request cannot be abandoned.
+			// If false, it has already been abandoned and the clipboard must not be changed.
+			[[nodiscard]]
+			bool commit()
+			{
+				auto Expected = state::pending;
+				if (!stopped() && m_State.compare_exchange_strong(Expected, state::committed))
+					return true;
+
+				errno = ECANCELED;
+				return false;
+			}
+
+		private:
+			friend service;
+
+			enum class state
+			{
+				pending,
+				committed,
+				abandoned
+			};
+
+			bool abandon()
+			{
+				auto Expected = state::pending;
+				return m_State.compare_exchange_strong(Expected, state::abandoned);
+			}
+
+			service& m_Service;
+			work m_Work;
+			std::atomic<state> m_State{ state::pending };
+
+			// Protected by the lock of the service
+			std::exception_ptr m_Exception;
+			int m_Error{};
+			bool m_Result{};
+			bool m_Done{};
+		};
+
+		class service
+		{
+		public:
+			NONCOPYABLE(service);
+
+			using work = request::work;
+
+			static service& instance()
+			{
+				struct finaliser
+				{
+					service& Service;
+					~finaliser() { Service.stop(); }
+				};
+
+				// Never destroyed: if the X server does not respond, the thread can outlive the static objects
+				static auto& Instance = *new service;
+				static finaliser const Finaliser{ Instance };
+				return Instance;
+			}
+
+			bool run(work Work, std::chrono::milliseconds const Timeout = RequestTimeout)
+			{
+				const auto Request = std::make_shared<request>(*this, std::move(Work));
+
+				std::unique_lock Lock(m_Lock);
+
+				if (m_Lost || m_Stopped)
+				{
+					errno = ENOTCONN;
+					return false;
+				}
+
+				if (!m_Thread.joinable())
+					start();
+
+				m_Queue.push_back(Request);
+				wake();
+
+				const auto wait = [&]
+				{
+					return m_Condition.wait_for(Lock, Timeout, [&]{ return Request->m_Done || m_Lost; });
+				};
+
+				// If the clipboard is already being changed, it is too late to say that it is not
+				if (!wait() && !Request->abandon())
+					wait();
+
+				if (m_Lost || !Request->m_Done)
+				{
+					errno = m_Lost? ENOTCONN : ETIMEDOUT;
+					// The thread can be waiting for somebody else's data
+					wake();
+					return false;
+				}
+
+				if (Request->m_Exception)
+					std::rethrow_exception(Request->m_Exception);
+
+				if (!Request->m_Result)
+					errno = Request->m_Error;
+
+				return Request->m_Result;
+			}
+
+			[[nodiscard]]
+			bool is_lost() const
+			{
+				return m_Lost;
+			}
+
+		private:
+			service() = default;
+
+			// Never blocks, and does not need GLib
+			void wake() const
+			{
+				const auto Errno = errno;
+				const uint64_t Value = 1;
+				// The only possible error is that it is already signaled more than enough
+				[[maybe_unused]] const auto Result = write(m_Wake.native_handle(), &Value, sizeof(Value));
+				errno = Errno;
+			}
+
+			void start()
+			{
+				// Signals are for the main thread. SIGPIPE, if the X server is gone, is for nobody.
+				// The synchronous ones are still needed to restore the terminal after a crash.
+				sigset_t Signals, Saved;
+				sigfillset(&Signals);
+				for (const auto i: { SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGSYS, SIGTRAP })
+					sigdelset(&Signals, i);
+
+				pthread_sigmask(SIG_BLOCK, &Signals, &Saved);
+				SCOPE_EXIT{ pthread_sigmask(SIG_SETMASK, &Saved, {}); };
+
+				if (!m_Wake)
+				{
+					m_Wake = os::fs::detail::file_descriptor(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+					if (!m_Wake)
+						throw std::system_error(errno, std::generic_category(), "eventfd");
+				}
+
+				m_Thread = os::thread([this]{ loop(); });
+			}
+
+			void loop()
+			{
+				m_WorkerId = std::this_thread::get_id();
+
+				// The locale belongs to Far
+				gtk_disable_setlocale();
+				gdk_set_allowed_backends("x11");
+
+				g_unix_fd_add(m_Wake.native_handle(), G_IO_IN, [](gint const Descriptor, GIOCondition, gpointer) -> gboolean
+				{
+					uint64_t Value;
+					[[maybe_unused]] const auto Result = read(Descriptor, &Value, sizeof(Value));
+					return G_SOURCE_CONTINUE;
+				}, {});
+
+				// Our own loop, so nobody has to ask GLib to stop it
+				while (!m_Lost)
+				{
+					std::shared_ptr<request> Request;
+
+					{
+						SCOPED_ACTION(std::scoped_lock)(m_Lock);
+
+						if (!m_Queue.empty())
+						{
+							Request = std::move(m_Queue.front());
+							m_Queue.pop_front();
+						}
+						else if (m_Stopped)
+							break;
+					}
+
+					if (Request)
+						process(*Request);
+					else
+						g_main_context_iteration({}, true);
+				}
+			}
+
+			void process(request& Request)
+			{
+				if (Request.stopped())
+					return;
+
+				bool Result{};
+				std::exception_ptr Exception;
+
+				errno = 0;
+
+				try
+				{
+					Result = connect() && !Request.stopped() && Request.m_Work(Request);
+				}
+				catch (...)
+				{
+					// Not through the C code of the main loop
+					Exception = std::current_exception();
+				}
+
+				const auto Error = errno;
+
+				{
+					SCOPED_ACTION(std::scoped_lock)(m_Lock);
+					Request.m_Result = Result;
+					Request.m_Exception = Exception;
+					Request.m_Error = Error;
+					Request.m_Done = true;
+				}
+
+				m_Condition.notify_all();
+			}
+
+			bool connect()
+			{
+				if (m_Display)
+					return true;
+
+				// The handlers are common for all the connections in the process, and GDK replaces them.
+				// So remember the original ones first: everything that is not ours goes there.
+				if (!m_HandlersInstalled)
+				{
+					m_PreviousErrorHandler = XSetErrorHandler(on_error);
+					m_PreviousIOErrorHandler = XSetIOErrorHandler(on_io_error);
+					m_HandlersInstalled = true;
+				}
+
+				const auto IsInitialised = gtk_init_check({}, {});
+
+				if (IsInitialised)
+				{
+					const auto XDisplay = gdk_x11_display_get_xdisplay(gdk_display_get_default());
+					// By default Xlib ends the process after the handler. It also locks the display for this thread before that,
+					// and if it remains locked, the process hangs on exit: the destructor of libGLX needs it.
+					XSetIOErrorExitHandler(XDisplay, [](Display* const LostDisplay, void*){ XUnlockDisplay(LostDisplay); }, {});
+					m_Socket = XConnectionNumber(XDisplay);
+					m_Display = XDisplay;
+				}
+
+				XSetErrorHandler(on_error);
+				XSetIOErrorHandler(on_io_error);
+
+				if (!IsInitialised)
+					errno = ENXIO;
+
+				return IsInitialised;
+			}
+
+			bool is_ours(Display const* const XDisplay) const
+			{
+				return XDisplay == m_Display && std::this_thread::get_id() == m_WorkerId.load();
+			}
+
+			// Errors are possible at any moment, e.g. if whoever requests the data has just exited.
+			// By default GDK ends the process, and the unsaved text with it.
+			static int on_error(Display* const XDisplay, XErrorEvent* const Event)
+			{
+				const auto& Service = instance();
+				if (Service.is_ours(XDisplay))
+					return 0;
+
+				const auto Previous = Service.m_PreviousErrorHandler.load();
+				return Previous? Previous(XDisplay, Event) : 0;
+			}
+
+			// The X server can be closed while we are still running, e.g. in tmux.
+			// After this all the functions of Xlib fail and return, and the loop ends.
+			static int on_io_error(Display* const XDisplay)
+			{
+				auto& Service = instance();
+				if (!Service.is_ours(XDisplay))
+				{
+					const auto Previous = Service.m_PreviousIOErrorHandler.load();
+					return Previous? Previous(XDisplay) : 0;
+				}
+
+				{
+					SCOPED_ACTION(std::scoped_lock)(Service.m_Lock);
+					Service.m_Lost = true;
+				}
+
+				Service.m_Condition.notify_all();
+				return 0;
+			}
+
+			void stop()
+			{
+				if (!m_Thread.joinable())
+					return;
+
+				// If there is a clipboard manager, it takes the data
+				if (m_Display && !m_Lost)
+				{
+					run([](request&)
+					{
+						gtk_clipboard_store(gtk_clipboard_get(to_atom("CLIPBOARD"sv)));
+						return true;
+					}, StoreTimeout);
+				}
+
+				{
+					SCOPED_ACTION(std::scoped_lock)(m_Lock);
+					m_Stopped = true;
+				}
+
+				wake();
+
+				auto IsFinished = m_Thread.is_signaled(ExitTimeout);
+
+				if (!IsFinished && m_Display)
+				{
+					// The server does not respond. Turn it into a lost connection, so the thread releases whatever it holds.
+					shutdown(m_Socket, SHUT_RDWR);
+					IsFinished = m_Thread.is_signaled(ExitTimeout);
+				}
+
+				if (IsFinished)
+					m_Thread.join();
+				else
+					m_Thread.detach();
+			}
+
+			std::mutex m_Lock;
+			std::condition_variable m_Condition;
+			std::deque<std::shared_ptr<request>> m_Queue;
+			os::fs::detail::file_descriptor m_Wake;
+			os::thread m_Thread;
+			std::atomic<std::thread::id> m_WorkerId{};
+			// Set before the display
+			std::atomic<int> m_Socket{ -1 };
+			std::atomic<Display*> m_Display{};
+			std::atomic<XErrorHandler> m_PreviousErrorHandler{};
+			std::atomic<XIOErrorHandler> m_PreviousIOErrorHandler{};
+			bool m_HandlersInstalled{};
+			// Changed only under the lock
+			std::atomic<bool> m_Lost{};
+			bool m_Stopped{};
+		};
+
+		bool request::stopped() const
+		{
+			return m_State == state::abandoned || m_Service.is_lost();
+		}
+
+		// Everything in this namespace must be called only from the thread of the service
+		namespace gtk
+		{
+			GtkClipboard* get()
+			{
+				return gtk_clipboard_get(to_atom("CLIPBOARD"sv));
+			}
+
+			bool has_owner()
+			{
+				const auto Display = gdk_display_get_default();
+				return XGetSelectionOwner(gdk_x11_display_get_xdisplay(Display), gdk_x11_get_xatom_by_name_for_display(Display, "CLIPBOARD")) != 0;
+			}
+
+			guint32 get_server_time()
+			{
+				static const auto Window = []
+				{
+					const auto Widget = gtk_invisible_new();
+					gtk_widget_add_events(Widget, GDK_PROPERTY_CHANGE_MASK);
+					gtk_widget_realize(Widget);
+					return gtk_widget_get_window(Widget);
+				}();
+
+				return gdk_x11_get_server_time(Window);
+			}
+
+			bool clear(request& Request)
+			{
+				// Whoever takes the clipboard after this moment keeps it: the server ignores requests with an older time
+				const auto Time = get_server_time();
+
+				if (!has_owner())
+					return true;
+
+				if (!Request.commit())
+					return false;
+
+				// This one works only if the data is ours
+				gtk_clipboard_clear(get());
+
+				// And this one is for the others
+				if (has_owner())
+					gdk_selection_owner_set_for_display(gdk_display_get_default(), {}, to_atom("CLIPBOARD"sv), Time, false);
+
+				if (!has_owner())
+					return true;
+
+				errno = EBUSY;
+				return false;
+			}
+
+			bool set(request& Request, formats const& Formats)
+			{
+				std::vector<GtkTargetEntry> Targets;
+				Targets.reserve(Formats.size());
+
+				for (const auto& i: Formats)
+				{
+					// GTK uses int for the size
+					if (i.Data->size() >= static_cast<size_t>(std::numeric_limits<int>::max()))
+					{
+						errno = EFBIG;
+						return false;
+					}
+
+					Targets.push_back({ const_cast<char*>(i.Target.c_str()), 0, static_cast<guint>(Targets.size()) });
+				}
+
+				auto Data = std::make_unique<formats>(Formats);
+
+				// If the server does not respond, it is better to find it out while it is still possible to give up
+				get_server_time();
+
+				if (!Request.commit())
+					return false;
+
+				if (!gtk_clipboard_set_with_data(
+					get(),
+					Targets.data(),
+					static_cast<guint>(Targets.size()),
+					[](GtkClipboard*, GtkSelectionData* const Selection, guint const Index, gpointer const UserData)
+					{
+						const auto& Format = (*static_cast<formats const*>(UserData))[Index];
+						const auto Size = static_cast<int>(Format.Data->size());
+
+						if (Format.Convert)
+							gtk_selection_data_set_text(Selection, Format.Data->c_str(), Size);
+						else
+							gtk_selection_data_set(
+								Selection,
+								gdk_atom_intern(Format.Type.c_str(), false),
+								Format.UnitSize,
+								static_cast<guchar const*>(static_cast<void const*>(Format.Data->c_str())),
+								Size
+							);
+					},
+					[](GtkClipboard*, gpointer const UserData)
+					{
+						delete static_cast<formats*>(UserData);
+					},
+					Data.get()
+				))
+				{
+					errno = EBUSY;
+					return false;
+				}
+
+				// Owned by GTK now
+				(void)Data.release();
+
+				gtk_clipboard_set_can_store(get(), {}, 0);
+				return true;
+			}
+
+			// gtk_clipboard_wait_for_* cannot be interrupted, so the wait is our own
+			selection_data_ptr get_selection(request const& Request, std::string_view const Target)
+			{
+				struct reply
+				{
+					selection_data_ptr Selection;
+					bool Done{};
+				};
+
+				// GTK always replies, but maybe when we are not here anymore
+				const auto Reply = std::make_shared<reply>();
+
+				gtk_clipboard_request_contents(
+					get(),
+					to_atom(Target),
+					[](GtkClipboard*, GtkSelectionData* const Selection, gpointer const UserData)
+					{
+						const std::unique_ptr<std::shared_ptr<reply>> ReplyPtr(static_cast<std::shared_ptr<reply>*>(UserData));
+						auto& Reply = **ReplyPtr;
+
+						if (gtk_selection_data_get_length(Selection) >= 0)
+							Reply.Selection.reset(gtk_selection_data_copy(Selection));
+
+						Reply.Done = true;
+					},
+					new std::shared_ptr(Reply)
+				);
+
+				while (!Reply->Done)
+				{
+					if (Request.stopped())
+						return {};
+
+					g_main_context_iteration({}, true);
+				}
+
+				return std::move(Reply->Selection);
+			}
+
+			std::vector<std::string> get_targets(request const& Request)
+			{
+				const auto Selection = get_selection(Request, "TARGETS"sv);
+
+				GdkAtom* RawAtoms;
+				int Count;
+				if (!Selection || !gtk_selection_data_get_targets(Selection.get(), &RawAtoms, &Count))
+					return {};
+
+				const glib_ptr<GdkAtom> Atoms(RawAtoms);
+
+				std::vector<std::string> Result;
+				Result.reserve(Count);
+
+				for (const auto& i: std::span(Atoms.get(), Count))
+				{
+					if (const glib_ptr<char> Name(gdk_atom_name(i)); Name)
+						Result.emplace_back(Name.get());
+				}
+
+				return Result;
+			}
+
+			std::optional<std::string> get_data(request const& Request, std::string_view const Target)
+			{
+				const auto Selection = get_selection(Request, Target);
+				if (!Selection)
+					return {};
+
+				const auto Size = gtk_selection_data_get_length(Selection.get());
+				if (!Size)
+					return ""s;
+
+				return std::string(static_cast<char const*>(static_cast<void const*>(gtk_selection_data_get_data(Selection.get()))), Size);
+			}
+		}
+
+		bool is_surrogate(wchar_t const Char)
+		{
+			return encoding::utf16::is_high_surrogate(Char) || encoding::utf16::is_low_surrogate(Char);
+		}
+
+		formats make_text_formats(string_view const Str)
+		{
+			// Surrogates, i.e. invalid bytes in file names, are not valid in UTF-8, and a NUL at the end can be considered a terminator
+			const auto IsInvalid = [](wchar_t const Char){ return is_surrogate(Char) || static_cast<uint32_t>(Char) > 0x10FFFF; };
+			const auto HasInvalid = std::ranges::any_of(Str, IsInvalid);
+
+			string ValidStr;
+			if (HasInvalid)
+			{
+				ValidStr = Str;
+				std::ranges::replace_if(ValidStr, IsInvalid, encoding::replace_char);
+			}
+
+			const auto Utf8 = std::make_shared<std::string const>(encoding::utf8::get_bytes(HasInvalid? ValidStr : Str));
+
+			formats Result;
+
+			if (HasInvalid || Str.ends_with(L'\0'))
+				Result.push_back({ .Target{ target::exact_text }, .Data = std::make_shared<std::string const>(static_cast<char const*>(static_cast<void const*>(Str.data())), Str.size() * sizeof(wchar_t)) });
+
+			for (const auto& i: { target::utf8, target::mime_utf8, target::mime_text })
+				Result.push_back({ .Target{ i }, .Data = Utf8 });
+
+			for (const auto& i: { target::compound_text, target::string, target::text })
+				Result.push_back({ .Target{ i }, .Data = Utf8, .Convert = true });
+
+			return Result;
+		}
+
+		formats make_vertical_text_formats(string_view const Str)
+		{
+			auto Result = make_text_formats(Str);
+
+			const auto Zero = std::make_shared<std::string const>(sizeof(int), '\0');
+			Result.push_back({ .Target{ target::vertical_block }, .Data = Zero });
+			Result.push_back({ .Target{ target::borland_ide_dev_block }, .Data = std::make_shared<std::string const>("\2"s) });
+			Result.push_back({ .Target{ target::ms_dev_column_select }, .Data = Zero });
+
+			return Result;
+		}
+
+		std::optional<formats> make_files_formats(string_view const NamesData, bool const Move)
+		{
+			std::string UriList, GnomeFiles = Move? "cut"s : "copy"s;
+
+			for (const auto& i: enum_substrings(NamesData))
+			{
+				const auto Name = os::fs::to_native(i);
+
+				// Also fails if the path is not absolute
+				const glib_ptr<char> Uri(g_filename_to_uri(Name.c_str(), {}, {}));
+				if (!Uri)
+				{
+					errno = EINVAL;
+					return {};
+				}
+
+				UriList.append(Uri.get()).append("\r\n"sv);
+				GnomeFiles.append("\n"sv).append(Uri.get());
+			}
+
+			if (UriList.empty())
+			{
+				errno = EINVAL;
+				return {};
+			}
+
+			return formats
+			{
+				{ .Target{ target::uri_list }, .Data = std::make_shared<std::string const>(std::move(UriList)) },
+				{ .Target{ target::gnome_files }, .Data = std::make_shared<std::string const>(std::move(GnomeFiles)) },
+				{ .Target{ target::kde_cut }, .Data = std::make_shared<std::string const>(Move? "1"s : "0"s) },
+			};
+		}
+
+		string uris_to_text(std::string_view const Uris)
+		{
+			const auto Eol = eol::system.str();
+			string Result;
+
+			for (const auto& Part: std::views::split(Uris, '\n'))
+			{
+				std::string Uri(std::string_view{ Part });
+
+				// \0 can be at the end of the list
+				while (!Uri.empty() && (Uri.back() == '\r' || Uri.back() == '\0'))
+					Uri.pop_back();
+
+				if (Uri.empty() || Uri.starts_with('#'))
+					continue;
+
+				char* RawHost{};
+				const glib_ptr<char> Name(g_filename_from_uri(Uri.c_str(), &RawHost, {}));
+				const glib_ptr<char> Host(RawHost);
+
+				const auto IsLocal = Name && (!Host || Host.get() == "localhost"sv || std::string_view(Host.get()) == g_get_host_name());
+
+				// Whatever is not a local file, e.g. sftp://, is returned as is
+				append(Result, IsLocal? os::fs::from_native(Name.get()) : encoding::utf8::get_chars(Uri), Eol);
+			}
+
+			return Result;
+		}
+
+		std::optional<string> read_text(request const& Request)
+		{
+			if (!gtk::has_owner())
+				return {};
+
+			const auto Targets = gtk::get_targets(Request);
+
+			const auto get = [&](std::string_view const Target) -> std::optional<std::string>
+			{
+				if (Request.stopped() || !has_target(Targets, Target))
+					return {};
+
+				return gtk::get_data(Request, Target);
+			};
+
+			if (const auto Data = get(target::exact_text); Data && !(Data->size() % sizeof(wchar_t)))
+			{
+				string Result(Data->size() / sizeof(wchar_t), {});
+				std::memcpy(Result.data(), Data->data(), Data->size());
+				return Result;
+			}
+
+			const auto from_utf8 = [](std::string_view Data)
+			{
+				// Some applications include the terminator. Ours use exact_text if it is a part of the text.
+				if (Data.ends_with('\0'))
+					Data.remove_suffix(1);
+
+				return encoding::utf8::get_chars(Data);
+			};
+
+			for (const auto& i: { target::utf8, target::mime_utf8, target::mime_utf8_upper })
+			{
+				if (const auto Data = get(i))
+					return from_utf8(*Data);
+			}
+
+			for (const auto& i: { target::compound_text, target::string, target::text })
+			{
+				if (Request.stopped() || !has_target(Targets, i))
+					continue;
+
+				const auto Selection = gtk::get_selection(Request, i);
+				if (!Selection)
+					continue;
+
+				if (const glib_ptr<guchar> Text(gtk_selection_data_get_text(Selection.get())); Text)
+					return encoding::utf8::get_chars(static_cast<char const*>(static_cast<void const*>(Text.get())));
+			}
+
+			if (const auto Data = get(target::mime_text))
+				return from_utf8(*Data);
+
+			if (const auto Data = get(target::uri_list))
+				return uris_to_text(*Data);
+
+			if (const auto Data = get(target::gnome_files))
+			{
+				// The first line is the operation
+				if (const auto Pos = Data->find('\n'); Pos != Data->npos)
+					return uris_to_text(std::string_view(*Data).substr(Pos + 1));
+			}
+
+			return {};
+		}
+
+		bool is_vertical_block(request const& Request)
+		{
+			const auto Targets = gtk::get_targets(Request);
+
+			return
+				has_target(Targets, target::vertical_block) ||
+				has_target(Targets, target::ms_dev_column_select) ||
+				(has_target(Targets,target::borland_ide_dev_block) && gtk::get_data(Request, target::borland_ide_dev_block).value_or(""s).starts_with('\2'));
+		}
+
+		bool set_formats(formats Formats)
+		{
+			return service::instance().run([Formats = std::move(Formats)](request& Request)
+			{
+				return gtk::set(Request, Formats);
+			});
+		}
+
+		bool get_text(string& Data, bool const Vertical)
+		{
+			// Shared, because we might not wait for the end
+			const auto Result = std::make_shared<std::optional<string>>();
+
+			if (!service::instance().run([Result, Vertical](request const& Request)
+			{
+				if (!Vertical || is_vertical_block(Request))
+					*Result = read_text(Request);
+
+				if (*Result)
+					return true;
+
+				errno = ENODATA;
+				return false;
+			}))
+				return false;
+
+			Data = std::move(**Result);
+			return true;
+		}
+	}
+
+	bool open()
+	{
+		// Do not even start anything in a pure terminal
+		if (const auto Name = getenv("DISPLAY"); !Name || !*Name)
+		{
+			errno = ENXIO;
+			return false;
+		}
+
+		return service::instance().run([](request&){ return true; });
+	}
+
+	// The selection cannot be locked, so there is nothing to unlock
+	bool close()
+	{
+		return true;
+	}
+
+	bool clear()
+	{
+		return service::instance().run([](request& Request){ return gtk::clear(Request); });
+	}
+
+	bool set_text(string_view const Str)
+	{
+		return set_formats(make_text_formats(Str));
+	}
+
+	bool set_vtext(string_view const Str)
+	{
+		return set_formats(make_vertical_text_formats(Str));
+	}
+
+	bool set_files(string_view const NamesData, bool const Move)
+	{
+		auto Formats = make_files_formats(NamesData, Move);
+		return Formats && set_formats(std::move(*Formats));
+	}
+
+	bool get_text(string& Data)
+	{
+		return get_text(Data, false);
+	}
+
+	bool get_vtext(string& Data)
+	{
+		return get_text(Data, true);
+	}
+
+#ifdef ENABLE_TESTS
+	namespace testing
+	{
+		class state
+		{
+		public:
+			formats Formats;
+		};
+
+		state* capture()
+		{
+			const auto Result = std::make_shared<formats>();
+
+			if (!service::instance().run([Result](request const& Request)
+			{
+				for (const auto& i: gtk::get_targets(Request))
+				{
+					// These are not data
+					if (Request.stopped() || has_target({ "TARGETS"s, "MULTIPLE"s, "TIMESTAMP"s, "SAVE_TARGETS"s, "DELETE"s }, i))
+						continue;
+
+					const auto Selection = gtk::get_selection(Request, i);
+					if (!Selection)
+						continue;
+
+					const auto Size = gtk_selection_data_get_length(Selection.get());
+					const glib_ptr<char> Type(gdk_atom_name(gtk_selection_data_get_data_type(Selection.get())));
+					if (Size < 0 || !Type)
+						continue;
+
+					Result->push_back(
+					{
+						.Target = i,
+						.Data = std::make_shared<std::string const>(Size? std::string(static_cast<char const*>(static_cast<void const*>(gtk_selection_data_get_data(Selection.get()))), Size) : ""s),
+						.Type = Type.get(),
+						.UnitSize = gtk_selection_data_get_format(Selection.get())
+					});
+				}
+
+				return true;
+			}))
+				return {};
+
+			return std::make_unique<state>(*Result).release();
+		}
+
+		void restore(state* const State)
+		{
+			if (const std::unique_ptr<state> Ptr{ State }; Ptr && !Ptr->Formats.empty())
+				set_formats(std::move(Ptr->Formats));
+			else
+				clear();
+		}
+
+		bool is_isolated()
+		{
+			const auto
+				Name = getenv("DISPLAY"),
+				TestName = getenv("FAR_TEST_CLIPBOARD_DISPLAY");
+
+			return Name && *Name && TestName && Name == std::string_view(TestName);
+		}
+	}
+#endif
+}
+
+#ifdef ENABLE_TESTS
+
+#include "testing.hpp"
+
+#include <poll.h>
+#include <spawn.h>
+#include <sys/wait.h>
+
+// Never touch the clipboard of the user
+#define REQUIRE_ISOLATED_CLIPBOARD() \
+	do \
+	{ \
+		if (!os::clipboard::testing::is_isolated()) \
+			SKIP("Requires an isolated X server, see test_clipboard in makefile_gcc_linux"); \
+	} \
+	while (false)
+
+namespace
+{
+	constexpr auto
+		PeerReady = 100,
+		PeerRelease = 101;
+
+	// Nothing here waits forever
+	constexpr auto PeerTimeout = 20s;
+
+	bool read_byte(int const Descriptor, char& Byte)
+	{
+		pollfd Source{ Descriptor, POLLIN, 0 };
+		return poll(&Source, 1, static_cast<int>(std::chrono::milliseconds(PeerTimeout).count())) == 1 && read(Descriptor, &Byte, 1) == 1;
+	}
+
+	// The process is always reaped. If it does not end by itself, it is killed.
+	std::optional<int> reap(pid_t const Pid, std::chrono::milliseconds const Timeout)
+	{
+		int Status;
+
+		for (const auto End = std::chrono::steady_clock::now() + Timeout; std::chrono::steady_clock::now() < End; std::this_thread::sleep_for(10ms))
+		{
+			if (const auto Result = waitpid(Pid, &Status, WNOHANG); Result == Pid)
+				return Status;
+			else if (Result < 0 && errno != EINTR)
+				return {};
+		}
+
+		kill(Pid, SIGKILL);
+		while (waitpid(Pid, &Status, 0) < 0 && errno == EINTR)
+			;
+
+		return {};
+	}
+
+	// One more X server, to do to it what the tests cannot do to the common one
+	class x_server
+	{
+	public:
+		NONCOPYABLE(x_server);
+
+		x_server()
+		{
+			int Pipe[2];
+			REQUIRE(pipe2(Pipe, O_CLOEXEC) == 0);
+			const os::fs::detail::file_descriptor Read(Pipe[0]);
+			os::fs::detail::file_descriptor Write(Pipe[1]);
+
+			posix_spawn_file_actions_t Actions;
+			REQUIRE(posix_spawn_file_actions_init(&Actions) == 0);
+			SCOPE_EXIT{ posix_spawn_file_actions_destroy(&Actions); };
+			REQUIRE(posix_spawn_file_actions_adddup2(&Actions, Pipe[1], PeerReady) == 0);
+
+			std::string Args[]{ "Xvfb"s, "-displayfd"s, std::to_string(PeerReady), "-nolisten"s, "tcp"s };
+			char* ArgsPtrs[]{ Args[0].data(), Args[1].data(), Args[2].data(), Args[3].data(), Args[4].data(), {} };
+			REQUIRE(posix_spawnp(&m_Pid, "Xvfb", &Actions, {}, ArgsPtrs, environ) == 0);
+			Write = {};
+
+			for (char Char; read_byte(Read.native_handle(), Char) && Char != '\n';)
+				m_Name += Char;
+
+			if (m_Name.size() > 1)
+				return;
+
+			stop();
+			FAIL("Xvfb did not start");
+		}
+
+		~x_server()
+		{
+			stop();
+		}
+
+		void stop()
+		{
+			if (!m_Pid)
+				return;
+
+			kill(m_Pid, SIGTERM);
+			kill(m_Pid, SIGCONT);
+			reap(std::exchange(m_Pid, 0), 5s);
+		}
+
+		void freeze() const
+		{
+			REQUIRE(kill(m_Pid, SIGSTOP) == 0);
+		}
+
+		void unfreeze() const
+		{
+			REQUIRE(kill(m_Pid, SIGCONT) == 0);
+		}
+
+		std::string const& name() const
+		{
+			return m_Name;
+		}
+
+	private:
+		pid_t m_Pid{};
+		std::string m_Name{ ':' };
+	};
+
+	// Another process: GTK does not use the X server to get its own data
+	class peer
+	{
+	public:
+		NONCOPYABLE(peer);
+
+		explicit peer(const char* const TestName, std::vector<std::string> Environment = {})
+		{
+			// The first one wins
+			std::vector<char*> EnvironmentPtrs;
+			for (auto& i: Environment)
+				EnvironmentPtrs.push_back(i.data());
+			for (auto i = environ; *i; ++i)
+				EnvironmentPtrs.push_back(*i);
+			EnvironmentPtrs.push_back({});
+
+			int Ready[2], Release[2];
+			REQUIRE(pipe2(Ready, O_CLOEXEC) == 0);
+			m_Ready = os::fs::detail::file_descriptor(Ready[0]);
+			const os::fs::detail::file_descriptor ReadyWrite(Ready[1]);
+
+			REQUIRE(pipe2(Release, O_CLOEXEC) == 0);
+			const os::fs::detail::file_descriptor ReleaseRead(Release[0]);
+			m_Release = os::fs::detail::file_descriptor(Release[1]);
+
+			posix_spawn_file_actions_t Actions;
+			REQUIRE(posix_spawn_file_actions_init(&Actions) == 0);
+			SCOPE_EXIT{ posix_spawn_file_actions_destroy(&Actions); };
+
+			REQUIRE(posix_spawn_file_actions_adddup2(&Actions, Ready[1], PeerReady) == 0);
+			REQUIRE(posix_spawn_file_actions_adddup2(&Actions, Release[0], PeerRelease) == 0);
+
+			std::string Args[]{ "peer"s, TestName, "--reporter"s, "compact"s };
+			char* ArgsPtrs[]{ Args[0].data(), Args[1].data(), Args[2].data(), Args[3].data(), {} };
+			REQUIRE(posix_spawn(&m_Pid, "/proc/self/exe", &Actions, {}, ArgsPtrs, EnvironmentPtrs.data()) == 0);
+		}
+
+		~peer()
+		{
+			if (m_Pid)
+				reap(m_Pid, 0ms);
+		}
+
+		bool wait_ready() const
+		{
+			char Byte;
+			return read_byte(m_Ready.native_handle(), Byte);
+		}
+
+		// To the next serve()
+		bool proceed() const
+		{
+			return write(m_Release.native_handle(), "", 1) == 1;
+		}
+
+		bool finish()
+		{
+			m_Release = {};
+			// Empty if it hangs
+			const auto Status = reap(std::exchange(m_Pid, 0), PeerTimeout);
+			CAPTURE(Status);
+			CHECK(Status == 0);
+			return Status == 0;
+		}
+
+	private:
+		pid_t m_Pid{};
+		os::fs::detail::file_descriptor m_Ready, m_Release;
+	};
+
+	bool run_peer(const char* const TestName)
+	{
+		return peer(TestName).finish();
+	}
+
+	std::vector<std::string> use_server(x_server const& Server)
+	{
+		return { "DISPLAY=" + Server.name(), "FAR_TEST_CLIPBOARD_DISPLAY=" + Server.name() };
+	}
+
+	// For the peers: tell the test that we are ready and wait until it does its part
+	void serve()
+	{
+		REQUIRE(write(PeerReady, "", 1) == 1);
+		pollfd Source{ PeerRelease, POLLIN, 0 };
+		REQUIRE(poll(&Source, 1, static_cast<int>(std::chrono::milliseconds(PeerTimeout).count())) == 1);
+		char Byte;
+		REQUIRE(read(PeerRelease, &Byte, 1) >= 0);
+	}
+
+	std::optional<std::string> get_raw(std::string_view const Target)
+	{
+		const auto Result = std::make_shared<std::optional<std::string>>();
+
+		// Otherwise it can still be in use
+		if (!os::clipboard::service::instance().run([Result, Target = std::string(Target)](os::clipboard::request const& Request)
+		{
+			*Result = os::clipboard::gtk::get_data(Request, Target);
+			return true;
+		}))
+			return {};
+
+		return *Result;
+	}
+
+	bool set_raw(std::initializer_list<std::pair<std::string_view, std::string_view>> const Data)
+	{
+		os::clipboard::formats Formats;
+		for (const auto& [Target, Value]: Data)
+			Formats.push_back({ .Target{ Target }, .Data = std::make_shared<std::string const>(Value) });
+
+		return os::clipboard::set_formats(std::move(Formats));
+	}
+
+	constexpr auto
+		TestText = L"\0za\x017C\x00F3\x0142\x0107 \x1F600\0\r\n\tend"sv,
+		TestExactText = L"/tmp/\xDCFF \xD800 name\0"sv,
+		TestFiles = L"/tmp/a b\0/tmp/\x017C%#\n\xDCFF\0"sv;
+
+	constexpr auto TestTextUtf8 = "\0za\xC5\xBC\xC3\xB3\xC5\x82\xC4\x87 \xF0\x9F\x98\x80\0\r\n\tend"sv;
+
+	// More than one X11 request can carry
+	string large_text()
+	{
+		string Result;
+		for (const auto i: std::views::iota(0, 500'000))
+			Result += static_cast<wchar_t>(i % 7? L'a' + i % 26 : 0x0105);
+
+		return Result;
+	}
+}
+
+TEST_CASE("platform.clipboard.formats")
+{
+	const auto data = [](os::clipboard::formats const& Formats, std::string_view const Target) -> std::optional<std::string>
+	{
+		const auto Iterator = std::ranges::find(Formats, Target, &os::clipboard::format::Target);
+		return Iterator == Formats.cend()? std::optional<std::string>{} : *Iterator->Data;
+	};
+
+	{
+		const auto Formats = os::clipboard::make_text_formats(TestText);
+		REQUIRE(data(Formats, "UTF8_STRING"sv) == TestTextUtf8);
+		REQUIRE(data(Formats, "text/plain;charset=utf-8"sv) == TestTextUtf8);
+		REQUIRE(!data(Formats, os::clipboard::target::exact_text));
+		REQUIRE(!data(Formats, os::clipboard::target::vertical_block));
+	}
+
+	{
+		const auto Formats = os::clipboard::make_text_formats(TestExactText);
+		REQUIRE(data(Formats, "UTF8_STRING"sv) == "/tmp/\xEF\xBF\xBD \xEF\xBF\xBD name\0"sv);
+		REQUIRE(data(Formats, os::clipboard::target::exact_text).value().size() == TestExactText.size() * sizeof(wchar_t));
+	}
+
+	for (const auto Move: { false, true })
+	{
+		const auto Formats = os::clipboard::make_files_formats(TestFiles, Move);
+		REQUIRE(Formats);
+		REQUIRE(data(*Formats, "text/uri-list"sv) == "file:///tmp/a%20b\r\nfile:///tmp/%C5%BC%25%23%0A%FF\r\n"sv);
+		REQUIRE(data(*Formats, "x-special/gnome-copied-files"sv) == (Move? "cut"s : "copy"s) + "\nfile:///tmp/a%20b\nfile:///tmp/%C5%BC%25%23%0A%FF");
+		REQUIRE(data(*Formats, "application/x-kde-cutselection"sv) == (Move? "1"sv : "0"sv));
+	}
+
+	for (const auto& i: { L""sv, L"\0"sv, L"relative\0"sv, L"/tmp/a\0relative\0"sv, L"/tmp/\xD800\0"sv })
+	{
+		errno = 0;
+		REQUIRE(!os::clipboard::make_files_formats(i, false));
+		REQUIRE(errno == EINVAL);
+	}
+
+	const auto Eol = eol::system.str();
+	REQUIRE(os::clipboard::uris_to_text("# comment\r\nfile:///tmp/a%20b\r\nfile://localhost/%FF\r\nsftp://host/a%20b\r\n\0"sv) == concat(L"/tmp/a b"sv, Eol, L"/\xDCFF"sv, Eol, L"sftp://host/a%20b"sv, Eol));
+	REQUIRE(os::clipboard::uris_to_text(""sv).empty());
+}
+
+TEST_CASE("platform.clipboard.headless")
+{
+	if (getenv("DISPLAY"))
+		SKIP("There is a display");
+
+	errno = 0;
+	REQUIRE(!os::clipboard::open());
+	REQUIRE(errno == ENXIO);
+}
+
+TEST_CASE("platform.clipboard.x11.text")
+{
+	REQUIRE_ISOLATED_CLIPBOARD();
+
+	REQUIRE(os::clipboard::open());
+
+	string Str;
+
+	for (const auto& i: { L""sv, L"a"sv, TestText, TestExactText })
+	{
+		REQUIRE(os::clipboard::set_text(i));
+		REQUIRE(os::clipboard::get_text(Str));
+		REQUIRE(Str == i);
+		REQUIRE(!os::clipboard::get_vtext(Str));
+		REQUIRE(errno == ENODATA);
+	}
+
+	REQUIRE(os::clipboard::set_text(TestText));
+	REQUIRE(run_peer("platform.clipboard.peer.read_text"));
+
+	REQUIRE(os::clipboard::set_text(TestExactText));
+	REQUIRE(run_peer("platform.clipboard.peer.read_exact_text"));
+
+	REQUIRE(os::clipboard::set_text({}));
+	REQUIRE(run_peer("platform.clipboard.peer.read_empty_text"));
+
+	REQUIRE(os::clipboard::set_text(large_text()));
+	REQUIRE(run_peer("platform.clipboard.peer.read_large_text"));
+
+	REQUIRE(os::clipboard::set_vtext(TestText));
+	REQUIRE(run_peer("platform.clipboard.peer.read_vertical_text"));
+
+	REQUIRE(os::clipboard::clear());
+	REQUIRE(!os::clipboard::get_text(Str));
+	REQUIRE(os::clipboard::close());
+}
+
+TEST_CASE("platform.clipboard.x11.files")
+{
+	REQUIRE_ISOLATED_CLIPBOARD();
+
+	REQUIRE(os::clipboard::open());
+
+	REQUIRE(os::clipboard::set_files(TestFiles, true));
+	REQUIRE(run_peer("platform.clipboard.peer.read_files"));
+
+	// An error does not change anything
+	REQUIRE(!os::clipboard::set_files(L"relative\0"sv, false));
+	REQUIRE(run_peer("platform.clipboard.peer.read_files"));
+
+	REQUIRE(os::clipboard::clear());
+}
+
+TEST_CASE("platform.clipboard.x11.foreign")
+{
+	REQUIRE_ISOLATED_CLIPBOARD();
+
+	REQUIRE(os::clipboard::open());
+
+	const auto Eol = eol::system.str();
+	string Str;
+
+	{
+		peer Peer("platform.clipboard.peer.own_text");
+		REQUIRE(Peer.wait_ready());
+		REQUIRE(os::clipboard::get_text(Str));
+		REQUIRE(Str == L"a\0\x017C"sv);
+		REQUIRE(!os::clipboard::get_vtext(Str));
+
+		// It is not ours
+		REQUIRE(os::clipboard::clear());
+		REQUIRE(!os::clipboard::get_text(Str));
+		REQUIRE(errno == ENODATA);
+		REQUIRE(Peer.finish());
+	}
+
+	{
+		peer Peer("platform.clipboard.peer.own_latin1");
+		REQUIRE(Peer.wait_ready());
+		REQUIRE(os::clipboard::get_text(Str));
+		REQUIRE(Str == L"\x00F3"sv);
+		REQUIRE(Peer.finish());
+	}
+
+	{
+		peer Peer("platform.clipboard.peer.own_column");
+		REQUIRE(Peer.wait_ready());
+		REQUIRE(os::clipboard::get_vtext(Str));
+		REQUIRE(Str == L"1\n2"sv);
+		REQUIRE(Peer.finish());
+	}
+
+	{
+		peer Peer("platform.clipboard.peer.own_files");
+		REQUIRE(Peer.wait_ready());
+		REQUIRE(os::clipboard::get_text(Str));
+		REQUIRE(Str == concat(L"/tmp/a b"sv, Eol, L"/tmp/c"sv, Eol));
+
+		// The data is gone with its owner
+		REQUIRE(Peer.finish());
+		REQUIRE(!os::clipboard::get_text(Str));
+	}
+}
+
+TEST_CASE("platform.clipboard.x11.connection_lost")
+{
+	REQUIRE_ISOLATED_CLIPBOARD();
+
+	x_server Server;
+	peer Peer("platform.clipboard.peer.connection_lost", use_server(Server));
+	REQUIRE(Peer.wait_ready());
+	Server.stop();
+	REQUIRE(Peer.finish());
+}
+
+TEST_CASE("platform.clipboard.x11.other_connection_lost")
+{
+	REQUIRE_ISOLATED_CLIPBOARD();
+
+	x_server Server;
+	peer Peer("platform.clipboard.peer.other_connection_lost", { "FAR_TEST_OTHER_DISPLAY=" + Server.name() });
+	REQUIRE(Peer.wait_ready());
+	Server.stop();
+	REQUIRE(Peer.finish());
+}
+
+TEST_CASE("platform.clipboard.x11.frozen_server")
+{
+	REQUIRE_ISOLATED_CLIPBOARD();
+
+	x_server Server;
+	peer Peer("platform.clipboard.peer.frozen_server", use_server(Server));
+	REQUIRE(Peer.wait_ready());
+	Server.freeze();
+	REQUIRE(Peer.proceed());
+	REQUIRE(Peer.wait_ready());
+	Server.unfreeze();
+	REQUIRE(Peer.finish());
+}
+
+TEST_CASE("platform.clipboard.x11.frozen_server_exit")
+{
+	REQUIRE_ISOLATED_CLIPBOARD();
+
+	x_server Server;
+	peer Peer("platform.clipboard.peer.own_text", use_server(Server));
+	REQUIRE(Peer.wait_ready());
+	Server.freeze();
+	REQUIRE(Peer.finish());
+}
+
+// Hidden, these are run by the tests above in another process
+
+TEST_CASE("platform.clipboard.peer.read_text", "[.]")
+{
+	REQUIRE_ISOLATED_CLIPBOARD();
+
+	REQUIRE(os::clipboard::open());
+	REQUIRE(get_raw("UTF8_STRING"sv) == TestTextUtf8);
+	REQUIRE(get_raw("text/plain;charset=utf-8"sv) == TestTextUtf8);
+	REQUIRE(!get_raw("text/uri-list"sv));
+
+	string Str;
+	REQUIRE(os::clipboard::get_text(Str));
+	REQUIRE(Str == TestText);
+	REQUIRE(!os::clipboard::get_vtext(Str));
+}
+
+TEST_CASE("platform.clipboard.peer.read_exact_text", "[.]")
+{
+	REQUIRE_ISOLATED_CLIPBOARD();
+
+	string Str;
+	REQUIRE(os::clipboard::open());
+	REQUIRE(os::clipboard::get_text(Str));
+	REQUIRE(Str == TestExactText);
+}
+
+TEST_CASE("platform.clipboard.peer.read_empty_text", "[.]")
+{
+	REQUIRE_ISOLATED_CLIPBOARD();
+
+	auto Str = L"a"s;
+	REQUIRE(os::clipboard::open());
+	REQUIRE(os::clipboard::get_text(Str));
+	REQUIRE(Str.empty());
+}
+
+TEST_CASE("platform.clipboard.peer.read_large_text", "[.]")
+{
+	REQUIRE_ISOLATED_CLIPBOARD();
+
+	string Str;
+	REQUIRE(os::clipboard::open());
+	REQUIRE(os::clipboard::get_text(Str));
+	const auto IsEqual = Str == large_text();
+	REQUIRE(IsEqual);
+}
+
+TEST_CASE("platform.clipboard.peer.read_vertical_text", "[.]")
+{
+	REQUIRE_ISOLATED_CLIPBOARD();
+
+	REQUIRE(os::clipboard::open());
+	REQUIRE(get_raw("UTF8_STRING"sv) == TestTextUtf8);
+	REQUIRE(get_raw("FAR_VerticalBlock_Unicode"sv) == "\0\0\0\0"sv);
+	REQUIRE(get_raw("MSDEVColumnSelect"sv) == "\0\0\0\0"sv);
+	REQUIRE(get_raw("Borland IDE Block Type"sv) == "\2"sv);
+
+	string Str;
+	REQUIRE(os::clipboard::get_vtext(Str));
+	REQUIRE(Str == TestText);
+	REQUIRE(os::clipboard::get_text(Str));
+	REQUIRE(Str == TestText);
+}
+
+TEST_CASE("platform.clipboard.peer.read_files", "[.]")
+{
+	REQUIRE_ISOLATED_CLIPBOARD();
+
+	REQUIRE(os::clipboard::open());
+	REQUIRE(get_raw("text/uri-list"sv) == "file:///tmp/a%20b\r\nfile:///tmp/%C5%BC%25%23%0A%FF\r\n"sv);
+	REQUIRE(get_raw("x-special/gnome-copied-files"sv) == "cut\nfile:///tmp/a%20b\nfile:///tmp/%C5%BC%25%23%0A%FF"sv);
+	REQUIRE(get_raw("application/x-kde-cutselection"sv) == "1"sv);
+
+	const auto Eol = eol::system.str();
+	string Str;
+	REQUIRE(os::clipboard::get_text(Str));
+	REQUIRE(Str == concat(L"/tmp/a b"sv, Eol, L"/tmp/\x017C%#\n\xDCFF"sv, Eol));
+}
+
+TEST_CASE("platform.clipboard.peer.own_text", "[.]")
+{
+	REQUIRE_ISOLATED_CLIPBOARD();
+
+	REQUIRE(os::clipboard::open());
+	REQUIRE(set_raw({ { "UTF8_STRING"sv, "a\0\xC5\xBC\0"sv } }));
+	serve();
+}
+
+TEST_CASE("platform.clipboard.peer.own_latin1", "[.]")
+{
+	REQUIRE_ISOLATED_CLIPBOARD();
+
+	REQUIRE(os::clipboard::open());
+	REQUIRE(set_raw({ { "STRING"sv, "\xF3"sv } }));
+	serve();
+}
+
+TEST_CASE("platform.clipboard.peer.own_column", "[.]")
+{
+	REQUIRE_ISOLATED_CLIPBOARD();
+
+	REQUIRE(os::clipboard::open());
+	REQUIRE(set_raw({ { "UTF8_STRING"sv, "1\n2"sv }, { "Borland IDE Block Type"sv, "\2"sv } }));
+	serve();
+}
+
+TEST_CASE("platform.clipboard.peer.own_files", "[.]")
+{
+	REQUIRE_ISOLATED_CLIPBOARD();
+
+	REQUIRE(os::clipboard::open());
+	REQUIRE(set_raw({ { "x-special/gnome-copied-files"sv, "copy\nfile:///tmp/a%20b\nfile:///tmp/c"sv } }));
+	serve();
+}
+
+TEST_CASE("platform.clipboard.peer.connection_lost", "[.]")
+{
+	REQUIRE_ISOLATED_CLIPBOARD();
+
+	string Str;
+	REQUIRE(os::clipboard::open());
+	REQUIRE(os::clipboard::set_text(L"a"sv));
+	REQUIRE(os::clipboard::get_text(Str));
+
+	serve();
+
+	// We are still here, and nothing pretends to work
+	REQUIRE(!os::clipboard::set_text(L"b"sv));
+	REQUIRE(errno == ENOTCONN);
+	REQUIRE(!os::clipboard::open());
+	REQUIRE(errno == ENOTCONN);
+}
+
+TEST_CASE("platform.clipboard.peer.other_connection_lost", "[.]")
+{
+	REQUIRE_ISOLATED_CLIPBOARD();
+
+	// As if it was in a plugin: its connection and handlers have nothing to do with ours
+	static std::atomic<Display*> Lost;
+	static std::atomic<int> Errors;
+	XSetErrorHandler([](Display*, XErrorEvent*){ ++Errors; return 0; });
+	XSetIOErrorHandler([](Display* const XDisplay){ Lost = XDisplay; return 0; });
+
+	const auto Name = getenv("FAR_TEST_OTHER_DISPLAY");
+	REQUIRE(Name);
+	const auto Other = XOpenDisplay(Name);
+	REQUIRE(Other);
+	XSetIOErrorExitHandler(Other, [](Display*, void*){}, {});
+
+	REQUIRE(os::clipboard::open());
+	REQUIRE(os::clipboard::set_text(L"a"sv));
+
+	// There is no such window
+	XMapWindow(Other, 1);
+	XSync(Other, false);
+	REQUIRE(Errors == 1);
+
+	serve();
+
+	XSync(Other, false);
+	REQUIRE(Lost == Other);
+
+	string Str;
+	REQUIRE(os::clipboard::get_text(Str));
+	REQUIRE(Str == L"a"sv);
+	REQUIRE(os::clipboard::set_text(L"b"sv));
+}
+
+TEST_CASE("platform.clipboard.peer.frozen_server", "[.]")
+{
+	REQUIRE_ISOLATED_CLIPBOARD();
+
+	REQUIRE(os::clipboard::open());
+	REQUIRE(os::clipboard::set_text(L"a"sv));
+
+	serve();
+
+	REQUIRE(!os::clipboard::set_text(L"b"sv));
+	REQUIRE(errno == ETIMEDOUT);
+	REQUIRE(!os::clipboard::clear());
+	REQUIRE(errno == ETIMEDOUT);
+
+	serve();
+
+	// What has failed must not happen later
+	string Str;
+	REQUIRE(os::clipboard::get_text(Str));
+	REQUIRE(Str == L"a"sv);
+	REQUIRE(os::clipboard::set_text(L"c"sv));
+}
+#endif
+#endif

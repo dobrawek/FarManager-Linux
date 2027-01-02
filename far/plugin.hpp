@@ -1345,6 +1345,13 @@ enum ADVANCED_CONTROL_COMMANDS
 	ACTL_SETCURSORPOS               = 26,
 	ACTL_PROGRESSNOTIFY             = 27,
 	ACTL_GETWINDOWTYPE              = 28,
+#ifdef __cplusplus
+#ifndef _WIN32
+	// Linux C++ extension. LuaMacro's Windows flag generator skips C++ blocks.
+	// Check one input event through Far. True for Esc, Break or shutdown.
+	ACTL_CHECKESCAPE                = 0x10000,
+#endif
+#endif
 };
 
 enum FAR_MACRO_CONTROL_COMMANDS

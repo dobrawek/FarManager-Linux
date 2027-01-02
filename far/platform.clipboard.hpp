@@ -45,7 +45,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 namespace os::clipboard
 {
+#ifdef _WIN32
 	void enable_ansi_to_unicode_conversion_workaround(bool Enable);
+#endif
 
 	bool open();
 	bool close();
@@ -62,6 +64,10 @@ namespace os::clipboard
 		class state;
 		state* capture();
 		void restore(state* State);
+#ifndef _WIN32
+		// The tests use the clipboard only if the display is explicitly designated for that
+		bool is_isolated();
+#endif
 	}
 #endif
 }

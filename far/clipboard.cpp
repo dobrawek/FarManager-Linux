@@ -354,8 +354,47 @@ private:
 	os::clipboard::testing::state* m_Data{};
 };
 
+#ifdef _WIN32
+#define REQUIRE_ISOLATED_CLIPBOARD()
+#else
+// Never touch the clipboard of the user: the data belongs to its owner, and it is not always possible to restore everything
+#define REQUIRE_ISOLATED_CLIPBOARD() \
+	do \
+	{ \
+		if (!os::clipboard::testing::is_isolated()) \
+			SKIP("Requires an isolated X server, see test_clipboard in makefile_gcc_linux"); \
+	} \
+	while (false)
+
+TEST_CASE("clipboard.headless")
+{
+	if (getenv("DISPLAY"))
+		SKIP("There is a display");
+
+	const auto Mode = default_clipboard_mode::get();
+	string Str;
+
+	// An error, not the internal clipboard instead
+	default_clipboard_mode::set(clipboard_mode::system);
+	REQUIRE(!SetClipboardText(L"a"sv));
+	REQUIRE(!SetClipboardVText(L"a"sv));
+	REQUIRE(!GetClipboardText(Str));
+
+	default_clipboard_mode::set(clipboard_mode::internal);
+	REQUIRE(!GetClipboardText(Str));
+	REQUIRE(SetClipboardText(L"a\0b"sv));
+	REQUIRE(GetClipboardText(Str));
+	REQUIRE(Str == L"a\0b"sv);
+	REQUIRE(ClearClipboard());
+
+	default_clipboard_mode::set(Mode);
+}
+#endif
+
 TEST_CASE("clipboard.stream")
 {
+	REQUIRE_ISOLATED_CLIPBOARD();
+
 	SCOPED_ACTION(clipboard_guard);
 
 	const auto Baseline = L"\0 Comfortably Numb \0"sv;
@@ -389,6 +428,8 @@ TEST_CASE("clipboard.stream")
 
 TEST_CASE("clipboard.accessors")
 {
+	REQUIRE_ISOLATED_CLIPBOARD();
+
 	SCOPED_ACTION(clipboard_guard);
 
 	const auto Baseline = L"\0 Hey Macarena \0"sv;

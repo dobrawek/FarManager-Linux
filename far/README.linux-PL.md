@@ -6,7 +6,7 @@
 z listy `SRCS` w `makefile_gcc` natywnym GCC, plik po pliku, i służy do prowadzenia portu.
 Nie linkuje Fara. Kompilacja dla Windows pozostaje bez zmian.
 
-Wymagania: Linux x86_64, glibc z `statx`, `renameat2` i `fchmodat` bez podążania za dowiązaniami, zamontowany `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config, libsystemd i libelf (elfutils) z plikami deweloperskimi (np. `libsystemd-dev`, `libelf-dev`).
+Wymagania: Linux x86_64, glibc z `statx`, `renameat2` i `fchmodat` bez podążania za dowiązaniami, zamontowany `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config, libsystemd, libelf (elfutils), GTK 3 z obsługą X11 i libX11 1.7+ z plikami deweloperskimi (np. `libsystemd-dev`, `libelf-dev`, `libgtk-3-dev`, `libx11-dev`). Testy wymagają też `xvfb-run` (np. `xvfb`, `xauth`), ale nie sesji graficznej.
 
 Testowano tylko z glibc 2.43 i GCC 15.2.0: kompilację przeniesionych plików i ich testy jednostkowe, nie samego Fara. Minimalna wersja glibc nie jest znana, inne biblioteki C nie były testowane.
 
@@ -16,6 +16,7 @@ Polecenia należy uruchamiać w katalogu `far`:
 | --- | --- |
 | `make -f makefile_gcc_linux -j8 check` | Kompiluje już przeniesione pliki i sprawdza, czy powstały niepuste obiekty ELF, a potem uruchamia `test`. Musi się udać. |
 | `make -f makefile_gcc_linux -j8 test` | Linkuje oryginalne pliki z `TEST_SRCS` z oryginalnym `testing.cpp` (Catch2) i wykonuje ich testy jednostkowe. `testing_native.cpp` zawiera tylko `main()`, bo `main.cpp` nie da się jeszcze zlinkować. Dlatego `/service:test` Fara jest kompilowane, ale nie uruchamiane. Buduje też przeniesione wtyczki, bo testy je ładują. Musi się udać. |
+| `make -f makefile_gcc_linux test_clipboard` | Tylko testy schowka systemowego, w tymczasowym Xvfb. Są też częścią `test`. Musi się udać. |
 | `make -f makefile_gcc_linux -j8 status` | Próbuje skompilować wszystkie pliki, wypisuje podsumowanie i pierwszy błąd każdego nieudanego. |
 | `make -f makefile_gcc_linux main` | Kompiluje oryginalny `main.cpp`. Musi się udać. |
 | `make -f makefile_gcc_linux -j8 -k` | Kompiluje wszystko. |
@@ -133,6 +134,21 @@ Terminal (`console`, `platform.terminal`) w Linuksie:
 - Testy używają prawdziwych pseudoterminali, ale nie prawdziwych emulatorów terminala: wyjście sprawdza minimalny emulator w `platform.terminal.cpp`. Działają też oryginalne testy `console.vt_*`. `ScreenBuf` jest testowany bez `Flush`, który wymaga makr i menedżera okien i nie da się go jeszcze zlinkować.
 - Nieprzeniesione, błędy linkera: paleta, zmiana rozmiaru okna, przewijanie, `unstash_output`, aliasy, strony kodowe, układy klawiatury, `SetControlHandler`, wykrywanie klastrów grafemów. `wAttributes` w `get_console_screen_buffer_info` ma zawsze wartość 0, bo wymaga palety: należy używać `GetTextAttributes`.
 
+Schowek (`clipboard`, `platform.clipboard`) w Linuksie:
+- Schowek systemowy to zaznaczenie `CLIPBOARD` serwera X, obsługiwane przez GTK 3 w osobnym wątku. Wątek rusza przy pierwszym użyciu schowka. Zaznaczenie wklejane środkowym przyciskiem myszy (`PRIMARY`) nie jest używane.
+- W Waylandzie działa przez Xwayland: natywny protokół udostępnia schowek tylko aktywnemu oknu, a jest nim okno terminala. Wymiana z aplikacjami Waylanda zależy od kompozytora: niektóre pozwalają na nią tylko wtedy, gdy aktywne jest okno X11. Testowano tylko z Xvfb.
+- Bez `DISPLAY` nic nie jest uruchamiane, a wszystkie operacje kończą się błędem. Schowek wewnętrzny nigdy nie jest używany zamiast systemowego. `GDK_BACKEND`, jeśli jest ustawione, musi dopuszczać `x11`.
+- Tekst jest w UTF-8, a znaki NUL wewnątrz są zachowywane. To, czego nie da się zapisać w UTF-8, np. niepoprawne bajty nazw plików, jest przenoszone dokładnie tylko między Farami w Linuksie, inne programy dostają U+FFFD. Jeden NUL na końcu cudzego tekstu jest uznawany za jego zakończenie.
+- Bloki pionowe mają te same nazwy formatów co w Windows: `FAR_VerticalBlock_Unicode`, `MSDEVColumnSelect`, `Borland IDE Block Type`. Format OEM starych wersji nie jest obsługiwany.
+- Pliki to `text/uri-list`, `x-special/gnome-copied-files` i `application/x-kde-cutselection` (kopiowanie lub wycinanie). Są wklejane jako tekst, po jednej ścieżce w wierszu. Sam Far nie wkleja plików, tak samo jak w Windows.
+- `eol::system` to LF, więc skopiowane listy nazw i fragmenty ekranu mają linuksowe końce wierszy.
+- Dane należą do procesu: po zakończeniu Fara znikają, chyba że przejmie je menedżer schowka. Gdy Far jest wstrzymany, inne aplikacje nie mogą ich wkleić.
+- Limit to 5 sekund na operację, np. gdy właściciel danych się zawiesi, wynikiem jest wtedy `ETIMEDOUT`. Operacja, która przekroczyła limit, nie zmienia później schowka. Jedyny wyjątek to serwer, który przestaje odpowiadać już w trakcie samej zmiany: Far czeka jeszcze 5 sekund, a potem wynik nie jest znany.
+- Jeśli połączenie z serwerem X zostanie zerwane podczas inicjalizacji GTK, zanim Far przejmie obsługę błędu, proces może się zakończyć. GTK może też wypisywać ostrzeżenia na stderr.
+- Jeśli serwer X zostanie zamknięty, Far działa dalej, ale do ponownego uruchomienia bez schowka systemowego (`ENOTCONN`). Nie wpływa to na połączenia wtyczek z serwerami X. Gdy serwer nie odpowiada, zakończenie Fara trwa do 4 sekund.
+- `ClipboardUnicodeWorkaround` nie ma znaczenia: nie ma niejawnych konwersji z ANSI.
+- Testy nigdy nie używają schowka użytkownika: są pomijane, jeśli `FAR_TEST_CLIPBOARD_DISPLAY` nie jest takie samo jak `DISPLAY`, a `test_clipboard` ustawia je tylko dla własnego Xvfb.
+
 Klawiatura (`keyboard`) w Linuksie:
 - Obliczanie i konwersja klawiszy są oryginalne: `InputRecordToKey`, `KeyToInputRecord`, `TranslateKeyToVK`, `FarKeyToInputRecord`, `KeyNameToKey`, `KeyToText`, `KeyToKeyLayout`.
 - `GetInputRecord` czeka jednocześnie na konsolę i na zdarzenie z `main_loop_process_messages`, bez aktywnego odpytywania. Zdarzenie można ustawić z dowolnego wątku, przed oczekiwaniem lub w jego trakcie, także w środku sekwencji. Kilka sygnałów przed oczekiwaniem to jeden. Jeśli jest też wejście, ma pierwszeństwo, a zdarzenie pozostaje. Wejście powinien czytać tylko jeden wątek.
@@ -190,21 +206,25 @@ Wtyczki w Linuksie. Polecenia należy uruchamiać w katalogu `plugins`:
 | `make -f makefile_all_gcc_linux clean` | Usuwa pliki utworzone przez tę kompilację. Wszystko inne w katalogach wynikowych pozostaje. |
 
 - Nazwy, źródła, pliki `.def` i dokumentacja pochodzą z oryginalnego `makefile_gcc` każdej wtyczki. Jedna wtyczka: `make -C align -f ../makefile_gcc_linux`. Wyniki trafiają do `<wtyczka>/Release.64.linux.gcc`.
-- Budują się, 8 z 16: `align`, `autowrap`, `brackets`, `drawline`, `editcase`, `filecase`, `hlfviewer`, `samefolder`. Nie ma jeszcze Fara dla Linuksa, w którym można je uruchomić. `filecase` i `hlfviewer` są testowane na prawdziwych plikach przez eksportowane funkcje, ale z hostem testowym (`common/posix/plugin_test_host.hpp`). W pozostałych poza ładowaniem i metadanymi nic nie było testowane.
+- Budują się, 10 z 16: `align`, `autowrap`, `brackets`, `compare`, `drawline`, `editcase`, `filecase`, `hlfviewer`, `samefolder`, `tmppanel`. Nie ma jeszcze Fara dla Linuksa, w którym można je uruchomić. `compare`, `filecase`, `hlfviewer` i `tmppanel` są testowane na prawdziwych plikach przez eksportowane funkcje, ale z hostem testowym (`common/posix/plugin_test_host.hpp`). W pozostałych poza ładowaniem i metadanymi nic nie było testowane.
+- `compare` rozróżnia wielkość liter. Przy porównywaniu zawartości odczytuje cele dowiązań symbolicznych i nie wchodzi do wskazywanych katalogów. Urządzenia i potoki zgłasza jako błąd otwarcia. Po zmianie kolejności nazw w panelu pomija zaznaczanie wyników. Nie zmienia tytułu terminala.
+- W Linuksie `AdvControl(ACTL_CHECKESCAPE)` wywołuje `CheckForEscSilent()` w Farze. Sprawdza jedno zdarzenie wejściowe i sygnalizuje Esc, Break lub zamykanie Fara. Test wtyczki symuluje odpowiedź hosta. Pełne sprawdzenie wymaga uruchomienia Fara.
+- `plugapi.cpp` kompiluje się w Linuksie. `os::fs::create_file` pomija flagi współdzielenia plików z Windows. W Linuksie `RegExpControl` nie zapisuje jeszcze błędów wyrażeń regularnych w dzienniku.
 - `filecase`: nic nigdy nie jest nadpisywane. Jeśli nowa nazwa już istnieje albo system plików nie obsługuje `RENAME_NOREPLACE`, element bez komunikatu zachowuje nazwę. Najprawdopodobniej dotyczy to każdej zmiany wielkości liter w systemach plików, które jej nie rozróżniają, np. FAT (nietestowane). Nazwy dowiązań są zmieniane, ale ich cele nie są odwiedzane. `\` i kropka na końcu są częścią nazwy.
 - `hlfviewer`: w `%NAZWA%` w wierszu poleceń wielkość liter ma znaczenie. Plik tymczasowy na niezapisany tekst jest w UTF-8 i może go czytać tylko użytkownik.
+- `tmppanel`: listy są w UTF-8 lub UTF-16 ze znacznikiem kolejności bajtów. Bez znacznika bajty są odczytywane jako natywne nazwy plików, także gdy nie są poprawnym UTF-8. Zapis używa UTF-8 lub UTF-16LE ze znacznikiem. Lista nie może zawierać nazwy z CR lub LF. Polecenie po `<` wykonuje `/bin/sh`, a wtyczka przechwytuje standardowe wyjście i błędy. Do otwarcia pliku z menu potrzebny jest `xdg-open`.
 - Katalog wynikowy jest stały. Dozwolone zmienne w wierszu poleceń: `CC`, `CXX`, `GCC_PREFIX`, `DEBUG`, `USERC`, `USERCPP`. Wszystkie inne są błędem, podobnie jak `-e`, `-i` i `-t`.
-- Nieprzeniesione, 8 z 16: `arclite`, `compare`, `emenu`, `farcmds`, `luamacro`, `network`, `proclist`, `tmppanel`. `compare` odczytuje Esc bezpośrednio z konsoli. W Linuksie podbierałoby to wejście Farowi, a API wtyczek nie ma zamiennika.
+- Nieprzeniesione, 6 z 16: `arclite`, `emenu`, `farcmds`, `luamacro`, `network`, `proclist`.
 - `plugins/common/posix/windows.h` zawiera tylko typy i funkcje tekstowe używane przez przeniesione wtyczki. Zakaz zaślepek obowiązuje także tam. Porównywanie jest binarne, nie językowe.
 - Nazwy plików należy konwertować przez `plugins/common/posix/native_name.hpp`: zasady są takie same jak w `os::fs`, także dla nazw niebędących UTF-8.
 - Linkowanie z `-z defs`: użycie nieprzeniesionego API jest błędem kompilacji lub linkowania.
 
 Ładowanie wtyczek (`plclass`, `os::rtdl`) w Linuksie:
-- To oryginalna `native_plugin_factory`. Kompiluje się, ale nie da się jej zlinkować ani uruchomić, dopóki nie zostaną przeniesione `log`, `exception_handler` i interfejs użytkownika. Testy obejmują to, co wywołuje: na 8 powyższych wtyczkach znajdują eksporty, ładują oryginalny `native_plugin_module`, pobierają funkcje, wywołują `GetGlobalInfoW` i wyładowują moduł. `SetStartupInfoW` i wszystko, co następuje po nim, nie było testowane w Farze.
+- To oryginalna `native_plugin_factory`. Kompiluje się, ale nie da się jej zlinkować ani uruchomić, dopóki nie zostaną przeniesione `log`, `exception_handler` i interfejs użytkownika. Testy obejmują to, co wywołuje: na 10 powyższych wtyczkach znajdują eksporty, ładują oryginalny `native_plugin_module`, pobierają funkcje, wywołują `GetGlobalInfoW` i wyładowują moduł. `SetStartupInfoW` i wszystko, co następuje po nim, nie było testowane w Farze.
 - Wtyczka to plik `*.so` (wielkość liter ma znaczenie), który eksportuje `GetGlobalInfoW`. Tak jak w Windows, wyszukiwanie tylko czyta plik (`os::rtdl::find_export`, libelf): niczego nie ładuje ani nie wykonuje. Programy, biblioteki dla innych architektur, biblioteki bez nagłówków sekcji, potoki i urządzenia nie są wtyczkami. Przyczyna trafia do logu.
 - Moduły są ładowane z `RTLD_NOW | RTLD_LOCAL`: brak zależności lub symbolu to błąd z tekstem z `dlerror`. Zależności nie są szukane w katalogu wtyczki, należy użyć `RUNPATH` z `$ORIGIN`.
 - Eksporty modułu to tylko jego własne funkcje, a nie funkcje jego zależności.
-- `dlclose` nie gwarantuje wyładowania biblioteki, np. gdy ma ona symbole `STB_GNU_UNIQUE`. 8 powyższych wtyczek jest wyładowywanych.
+- `dlclose` nie gwarantuje wyładowania biblioteki, np. gdy ma ona symbole `STB_GNU_UNIQUE`. 10 powyższych wtyczek jest wyładowywanych.
 - Wyjątki C++ z wtyczek są obsługiwane tak jak w Windows. Nie ma SEH: awaria wtyczki to awaria Fara.
 
 Uruchamianie (`main.cpp`) w Linuksie:

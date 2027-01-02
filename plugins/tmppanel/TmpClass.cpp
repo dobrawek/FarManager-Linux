@@ -19,6 +19,11 @@ Temporary panel plugin class implementation
 #include <smart_ptr.hpp>
 #include <string_utils.hpp>
 
+#ifndef _WIN32
+#include <posix/native_name.hpp>
+#include <fstream>
+#endif
+
 constexpr auto REMOVE_FLAG = 1;
 
 static bool IsLinksDisplayed(const string_view ColumnTypes)
@@ -150,7 +155,7 @@ int TmpPanel::SetDirectory(const wchar_t* Dir, const OPERATION_MODES OpMode)
 	if ((OpMode & OPM_FIND)/* || lstrcmp(Dir,L"\\")==0*/)
 		return(FALSE);
 
-	if (lstrcmp(Dir, L"\\") == 0)
+	if (string_view(Dir) == string_view(&PathSeparator, 1))
 		PsInfo.PanelControl(this, FCTL_CLOSEPANEL, 0, {});
 	else
 		PsInfo.PanelControl(this, FCTL_CLOSEPANEL, 0, const_cast<wchar_t*>(Dir));
@@ -224,8 +229,12 @@ bool TmpPanel::PutOneFile(const string& SrcPath, const PluginPanelItem& PanelIte
 {
 	auto& NewItem = m_Panel->Items.emplace_back(PanelItem);
 	auto& NewStr = m_Panel->StringData.emplace_back(NewItem.FileName);
-	if (!SrcPath.empty() && !contains(PanelItem.FileName, L'\\'))
-		NewStr = concat(SrcPath, SrcPath.back() == L'\\'? L""sv : L"\\"sv, PanelItem.FileName);
+#ifdef _WIN32
+	if (!SrcPath.empty() && !contains(PanelItem.FileName, PathSeparator))
+#else
+	if (!SrcPath.empty() && !NewStr.starts_with(PathSeparator))
+#endif
+		NewStr = concat(SrcPath, SrcPath.back() == PathSeparator? L""sv : string_view(&PathSeparator, 1), PanelItem.FileName);
 
 	NewItem.FileName = NewStr.c_str();
 	NewItem.AlternateFileName = {};
@@ -379,13 +388,16 @@ void TmpPanel::UpdateItems(const bool ShowOwners, const bool ShowLinks)
 	m_LastOwnersRead = ShowOwners;
 	m_LastLinksRead = ShowLinks;
 
+#ifdef _WIN32
 	unordered_string_map_icase<PluginPanelItem*> SameFolderItems;
+#endif
 
 	auto NameDataIterator = m_Panel->StringData.begin();
 	for (auto CurItem = m_Panel->Items.begin(), end = m_Panel->Items.end(); CurItem != end; ++CurItem, ++NameDataIterator)
 	{
 		const string_view FullName(CurItem->FileName);
-		const auto SlashPos = FullName.rfind(L'\\');
+#ifdef _WIN32
+		const auto SlashPos = FullName.rfind(PathSeparator);
 		const auto Dir = FullName.substr(0, SlashPos == FullName.npos? 0 : SlashPos + 1);
 		size_t SameFolderItemsNumber = 1;
 
@@ -398,7 +410,7 @@ void TmpPanel::UpdateItems(const bool ShowOwners, const bool ShowLinks)
 		{
 			for (auto Next = CurItem + 1; Next != end; ++Next)
 			{
-				if (const string_view NextName = Next->FileName; NextName.starts_with(Dir) && !NextName.substr(Dir.size()).contains(L'\\'))
+				if (const string_view NextName = Next->FileName; NextName.starts_with(Dir) && !NextName.substr(Dir.size()).contains(PathSeparator))
 					SameFolderItemsNumber++;
 				else
 					break;
@@ -446,6 +458,7 @@ void TmpPanel::UpdateItems(const bool ShowOwners, const bool ShowLinks)
 			std::advance(NameDataIterator, SameFolderItemsNumber - 1);
 		}
 		else
+#endif
 		{
 			if (!GetFileInfoAndValidate(FullName, *CurItem, *NameDataIterator, Opt.AnyInPanel))
 				CurItem->Flags |= REMOVE_FLAG;
@@ -509,26 +522,35 @@ int TmpPanel::ProcessEvent(intptr_t Event, void*)
 }
 
 
+string TmpPanel::GetCurrentFile()
+{
+	const size_t Size = PsInfo.PanelControl(this, FCTL_GETCURRENTPANELITEM, 0, {});
+	if (Size < sizeof(PluginPanelItem))
+		return {};
+
+	const block_ptr<PluginPanelItem> Item(Size);
+	FarGetPluginPanelItem Data{ sizeof(Data), Size, Item.data() };
+	if (!PsInfo.PanelControl(this, FCTL_GETCURRENTPANELITEM, 0, &Data))
+		return {};
+
+	return Item->FileName;
+}
+
 string TmpPanel::IsCurrentFileCorrect()
 {
-	PanelInfo PInfo{ sizeof(PanelInfo) };
-	PsInfo.PanelControl(this, FCTL_GETPANELINFO, 0, &PInfo);
-	const size_t Size = PsInfo.PanelControl(this, FCTL_GETPANELITEM, PInfo.CurrentItem, {});
-	if (!Size)
+	const auto FileName = GetCurrentFile();
+	if (FileName.empty())
 		return {};
-	const block_ptr<PluginPanelItem> ppi(Size);
-	FarGetPluginPanelItem gpi{ sizeof(gpi), Size, ppi.data() };
-	PsInfo.PanelControl(this, FCTL_GETPANELITEM, PInfo.CurrentItem, &gpi);
 
-	if (lstrcmp(ppi->FileName, L".."))
+	if (FileName != L".."sv)
 	{
 		PluginPanelItem TempFindData;
 		string NameData;
-		if (!GetFileInfoAndValidate(ppi->FileName, TempFindData, NameData, false))
+		if (!GetFileInfoAndValidate(FileName, TempFindData, NameData, false))
 			return {};
 	}
 
-	return ppi->FileName;
+	return FileName;
 }
 
 bool TmpPanel::ProcessKey(const INPUT_RECORD* Rec)
@@ -580,9 +602,12 @@ bool TmpPanel::ProcessKey(const INPUT_RECORD* Rec)
 
 	if (ControlState == 0 && Key == VK_RETURN && Opt.AnyInPanel)
 	{
-		if (const auto CurFileName = IsCurrentFileCorrect(); CurFileName.empty())
+		const auto FileName = GetCurrentFile();
+		PluginPanelItem Item{};
+		string NameData;
+		if (!FileName.empty() && FileName != L".."sv && !GetFileInfoAndValidate(FileName, Item, NameData, false))
 		{
-			PsInfo.PanelControl(this, FCTL_SETCMDLINE, 0, const_cast<wchar_t*>(CurFileName.c_str()));
+			PsInfo.PanelControl(this, FCTL_SETCMDLINE, 0, const_cast<wchar_t*>(FileName.c_str()));
 			return true;
 		}
 	}
@@ -639,10 +664,17 @@ void TmpPanel::ProcessRemoveKey()
 	for (size_t i = 0; i != PInfo.SelectedItemsNumber; ++i)
 	{
 		const size_t Size = PsInfo.PanelControl(this, FCTL_GETSELECTEDPANELITEM, i, {});
+		if (Size < sizeof(PluginPanelItem))
+			continue;
+
 		const block_ptr<PluginPanelItem> ppi(Size);
 		FarGetPluginPanelItem gpi{ sizeof(gpi), Size, ppi.data() };
-		PsInfo.PanelControl(this, FCTL_GETSELECTEDPANELITEM, i, &gpi);
-		m_Panel->Items[reinterpret_cast<size_t>(ppi->UserData.Data)].Flags |= REMOVE_FLAG;
+		if (!PsInfo.PanelControl(this, FCTL_GETSELECTEDPANELITEM, i, &gpi))
+			continue;
+
+		const auto Index = reinterpret_cast<size_t>(gpi.Item->UserData.Data);
+		if (Index < m_Panel->Items.size())
+			m_Panel->Items[Index].Flags |= REMOVE_FLAG;
 	}
 
 	RemoveEmptyItems();
@@ -666,13 +698,16 @@ void TmpPanel::ProcessSaveListKey()
 
 	// default path: opposite panel directory\panel<index>.<mask extension>
 	const size_t Size = PsInfo.PanelControl(PANEL_PASSIVE, FCTL_GETPANELDIRECTORY, 0, {});
+	if (Size < sizeof(FarPanelDirectory))
+		return;
+
 	const block_ptr<FarPanelDirectory> Dir(Size);
 	Dir->StructSize = sizeof(*Dir);
 	PsInfo.PanelControl(PANEL_PASSIVE, FCTL_GETPANELDIRECTORY, Size, Dir.data());
 	string ListPath = Dir->Name;
 
-	if (ListPath.back() != L'\\')
-		ListPath.push_back(L'\\');
+	if (!ListPath.empty() && ListPath.back() != PathSeparator)
+		ListPath.push_back(PathSeparator);
 
 	ListPath += L"panel"sv;
 
@@ -700,6 +735,7 @@ void TmpPanel::SaveListFile(const string& Path)
 	if (m_Panel->Items.empty())
 		return;
 
+#ifdef _WIN32
 	const auto NtPath = FormNtPath(GetFullPath(Path));
 
 	const auto File = CreateFile(NtPath.c_str(), GENERIC_WRITE, 0, {}, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, {});
@@ -748,6 +784,19 @@ void TmpPanel::SaveListFile(const string& Path)
 			WriteFile(File, CRLF, 2 * sizeof(char), &BytesWritten, {});
 		}
 	}
+#else
+	std::ofstream File(posix::to_native(GetFullPath(Path)), std::ios::binary);
+	File << (Opt.ListUTF8? "\xef\xbb\xbf" : "\xff\xfe");
+	for (const auto& Item: m_Panel->Items)
+		File << EncodeListLine(Item.FileName, Opt.ListUTF8);
+
+	File.close();
+	if (!File)
+	{
+		const wchar_t* Items[]{ GetMsg(MError) };
+		PsInfo.Message(&MainGuid, {}, FMSG_WARNING | FMSG_ERRORTYPE | FMSG_MB_OK, {}, Items, std::size(Items), 0);
+	}
+#endif
 }
 
 void TmpPanel::SwitchToPanel(const size_t NewPanelIndex)

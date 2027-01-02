@@ -1948,11 +1948,13 @@ TestPlugins[]
 	{ L"../plugins/align/Release.64.linux.gcc/Align.so"sv,           L"Align"sv },
 	{ L"../plugins/autowrap/Release.64.linux.gcc/AutoWrap.so"sv,     L"AutoWrap"sv },
 	{ L"../plugins/brackets/Release.64.linux.gcc/Brackets.so"sv,     L"Brackets"sv },
+	{ L"../plugins/compare/Release.64.linux.gcc/Compare.so"sv,       L"Compare"sv },
 	{ L"../plugins/drawline/Release.64.linux.gcc/DrawLine.so"sv,     L"DrawLine"sv },
 	{ L"../plugins/editcase/Release.64.linux.gcc/EditCase.so"sv,     L"EditCase"sv },
 	{ L"../plugins/filecase/Release.64.linux.gcc/FileCase.so"sv,     L"FileCase"sv },
 	{ L"../plugins/hlfviewer/Release.64.linux.gcc/HlfViewer.so"sv,   L"HlfViewer"sv },
 	{ L"../plugins/samefolder/Release.64.linux.gcc/SameFolder.so"sv, L"SameFolder"sv },
+	{ L"../plugins/tmppanel/Release.64.linux.gcc/TmpPanel.so"sv,     L"TmpPanel"sv },
 };
 
 TEST_CASE("platform.rtdl.posix.plugins")
