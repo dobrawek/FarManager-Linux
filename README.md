@@ -1,88 +1,129 @@
-|[Polski](README-PL.md)|[Русский](README-RU.md)|
-|-|-|
+[Polski](README-PL.md) | [Русский](README-RU.md)
 
-[![Header][logo-img]][logo-url]
+[![Far Manager][logo-img]][logo-url]
 
-### Far Manager
-| | AppVeyor | Azure |
-|-|-|-|
-| VS | [![AppVeyor][VS-AppVeyor-img]][VS-AppVeyor-url] | [![Azure Pipelines][VS-Azure-img]][VS-Azure-url] |
-| GCC | [![AppVeyor][GCC-AppVeyor-img]][GCC-AppVeyor-url] | TBD |
-| Clang | [![AppVeyor][Clang-AppVeyor-img]][Clang-AppVeyor-url] | TBD |
+# Far Manager Multiplatform
 
+[![Port artifacts][ci-img]][ci-url]
 
-### Far Manager — what is it?
-Far Manager is a program for managing files and archives in Windows operating systems. Far Manager works in text mode and provides a simple and intuitive interface for performing most of the necessary actions:
-* viewing files and directories;
-* editing, copying and renaming files;
-* and many other actions.
+Far Manager is a fast, keyboard-driven file manager with two panels and a built-in viewer and editor. This fork of the original [FarGroup/FarManager][upstream] runs natively on Windows, Linux and Apple Silicon Macs.
 
-### Customize it
-Far Manager has a multi-language, easily configurable interface. File system navigation is made easier through the use of color highlighting and sort groups.
+| Platform | Architecture | Plugins | Artifact |
+|-|-|-|-|
+| Windows | x64 | 16 | `FarManager-windows-x64` |
+| Windows | ARM64 | 16 | `FarManager-windows-arm64` |
+| Linux (experimental) | x64 | 10 | `FarManager-linux-x64` |
+| Linux (experimental) | ARM64 | 10 | `FarManager-linux-arm64` |
+| macOS 26 or later (experimental) | Apple Silicon ARM64 only | 11 | `FarManager-macos-arm64` |
 
-### Your task — your way
-The functionality of Far Manager is greatly extended by external DLL modules — plugins (made possible by a special set of interfaces — the [Plugins API](https://api.farmanager.com/)). For example: archive support, FTP client, temporary panel and network browser are all implemented as plugins included in the standard distribution of Far.
+## Download
 
-### Linux (experimental)
-The same Far sources can also be built as a native Linux terminal program for x86_64 and ARM64. The Windows build is unchanged. The [Port artifacts](.github/workflows/port-artifacts.yml) workflow makes packages for Windows and Linux, x64 and ARM64.
+1. Sign in to GitHub and open the [Port artifacts workflow][ci-url].
+2. Select a successful run on the `linux` branch and download the package for your system from the **Artifacts** section.
+3. Unzip the file downloaded from GitHub, then unpack the ZIP or TAR archive inside it.
+
+Artifacts expire after a while. If a package is no longer available, pick a newer run.
+
+## Run
+
+Run these commands from the unpacked folder and keep its files together.
+
+**Windows**
+
+```powershell
+.\Far.exe
+```
+
+**Linux**
+
+```sh
+./Far
+```
+
+**macOS**
+
+```sh
+open Far.app
+```
+
+To use Far in your own terminal instead of the app window, start the bundled executable directly.
+
+```sh
+./Far.app/Contents/Resources/Far/Far
+```
+
+The downloadable app currently requires macOS 26 or later on Apple Silicon. It includes ICU, so it does not need Homebrew. It is signed ad hoc and not notarized, so macOS may block the first launch. If you trust the download, allow it in **System Settings → Privacy & Security**.
+
+## macOS highlights
+
+- **Native menu bar.** Far.app mirrors the Left, Files, Commands, Options and Right menus from F9, with localized names, checkmarks and shortcut hints.
+- **Touch Bar.** F1–F12 show Far's own key captions and follow Control, Option and Shift.
+- **Terminal.app.** Panels now redraw correctly in Apple's terminal.
+
+## Good to know
+
+- Archive browsing (`arclite`), `luamacro`, `network`, `proclist` and `emenu` are available only on Windows. `farcmds` is available on Windows and macOS.
+- Linux packages are built on Ubuntu 26.04 and use system libraries, so they may not start on other distributions.
+- The menu bar integration and custom Touch Bar captions require Far.app. Terminal.app can show only the standard F1–F12 keys.
+- For Alt shortcuts in a macOS terminal, configure Option to send Esc.
+- Intel Macs are not supported.
+
+See the detailed notes for [Linux](far/README.linux.md), [macOS](far/README.macos.md), [Far.app](macos/README.md) and [macOS plugins](plugins/README.mac.md).
+
+## Build from source
+
+Clone this repository and run the commands from its root.
+
+### Windows
+
+Open [`_build/vc/far.slnx`](_build/vc/far.slnx) in Visual Studio. The [workflow file](.github/workflows/port-artifacts.yml) shows how the x64 and ARM64 packages are built with LLVM-MinGW.
+
+### Linux
+
+Install the [required packages](far/README.linux.md), including GCC 14 or later, then build Far with its plugins.
 
 ```sh
 make -C far -f makefile_gcc_linux ENABLE_TESTS=0 -j8 far
 ./far/Release.64.linux.notests.gcc/Far
 ```
 
-On ARM64 the directory is `Release.ARM64.linux.notests.gcc`.
+On ARM64 the output directory is `far/Release.ARM64.linux.notests.gcc`.
 
-Not everything from Windows is available: for example, 10 of 16 plugins are ported. See [requirements, test status and limitations](far/README.linux.md).
+### macOS
 
-
-### macOS (experimental)
-Native terminal build for Apple Silicon (ARM64). Only native ARM64 macOS is supported. Intel Macs are unsupported and there are no Intel plans. Requires Xcode / Command Line Tools with Apple Clang 21 and C++23 support, Python 3.9+, and Homebrew `icu4c` and `gawk`.
-
-Run these commands from the repository root.
+You need an Apple Silicon Mac, Apple Clang 21, Python 3.9 or later and Homebrew. Local builds use ICU from Homebrew and need it at run time.
 
 ```sh
+brew install icu4c gawk
 python3 far/build-mac.py
 python3 plugins/build-mac.py
-./mac-build/Far -s mac-build/profile mac-build/profile
+./mac-build/Far
 ```
 
-The second command builds and verifies 11 ported plugins, including FARCmds. Five functional suites pass on Mac. Configure the terminal to send Option as Esc for Alt shortcuts. See [requirements, terminal options, test status and limitations](far/README.macos.md).
+Building Far.app also requires Swift 6.2 or later and SwiftTerm 1.99.8 at the pinned commit. The app wrapper supports macOS 13 or later, but the bundled Far executable can require a newer system. The current CI build targets macOS 26. Build Far and its plugins first, then run these commands.
 
+```sh
+git clone https://github.com/migueldeicaza/SwiftTerm.git mac-build/vendor/SwiftTerm
+git -C mac-build/vendor/SwiftTerm checkout 4f6daccd1c63da27deac354d112472d3299627a1
+./macos/build.sh
+open mac-build/Far.app
+```
 
-An optional native `Far.app` is built with `./macos/build.sh` using a local SwiftTerm checkout as described in [the app build instructions](macos/README.md). Its `NSTouchBar` displays real Far keybar titles for all eight Ctrl, Alt and Shift modifier groups. Terminal.app can show standard F1–F12 through the macOS system setting, but cannot show Far’s custom captions.
+## Original project and community
 
-Ctrl+A Finder Hidden (`UF_HIDDEN`) and FSEvents updates for files changed in place are verified. Dotfiles remain hidden by name. Trash uses a native `NSFileManager` bridge. Finder **Put Back** has not been successfully verified.
+Far Manager is developed by [FarGroup and its contributors][upstream]. This fork builds on their work and keeps the original [license](LICENSE).
 
-#### Support forum
-https://enforum.farmanager.com/<br/>
-https://forum.farmanager.com/
+The channels below belong to the original project. Please do not use them for problems specific to this fork.
 
-#### Bug tracker
-https://bugs.farmanager.com/
-
-#### Developers mailing list (english)
-https://groups.google.com/group/fardeven<br/>
-<fardeven@googlegroups.com>
-
-#### Developers mailing list (russian)
-https://groups.google.com/group/fardev<br/>
-<fardev@googlegroups.com>
-
-#### Commits mailing list
-https://groups.google.com/group/farcommits<br/>
-<farcommits@googlegroups.com>
-
-#### Source code
-https://github.com/FarGroup/FarManager
+- [Website][logo-url]
+- [Plugins API documentation](https://api.farmanager.com/)
+- [English forum](https://enforum.farmanager.com/) and [Russian forum](https://forum.farmanager.com/)
+- [Bug tracker](https://bugs.farmanager.com/)
+- [Developer mailing list in English](https://groups.google.com/group/fardeven) and [in Russian](https://groups.google.com/group/fardev)
+- [Commits mailing list](https://groups.google.com/group/farcommits)
 
 [logo-img]: ./logo.svg
 [logo-url]: https://www.farmanager.com
-[VS-AppVeyor-img]: https://ci.appveyor.com/api/projects/status/6pca73evwo3oxvr9?svg=true
-[VS-AppVeyor-url]: https://ci.appveyor.com/project/FarGroup/farmanager/history
-[GCC-AppVeyor-img]: https://ci.appveyor.com/api/projects/status/k7ln3edp8nt5aoay?svg=true
-[GCC-AppVeyor-url]: https://ci.appveyor.com/project/FarGroup/farmanager-5lhsj/history
-[Clang-AppVeyor-img]: https://ci.appveyor.com/api/projects/status/pvwnc6gc5tjlpmti?svg=true
-[Clang-AppVeyor-url]: https://ci.appveyor.com/project/FarGroup/farmanager-tgu1s/history
-[VS-Azure-img]: https://img.shields.io/azure-devops/build/FarGroup/66d0ddcf-a098-4b98-9470-1c90632c4ba3/1.svg?logo=azuredevops
-[VS-Azure-url]: https://dev.azure.com/FarGroup/FarManager/_build?definitionId=1
+[upstream]: https://github.com/FarGroup/FarManager
+[ci-img]: https://github.com/dobrawek/FarManager-Multiplatform/actions/workflows/port-artifacts.yml/badge.svg?branch=linux
+[ci-url]: https://github.com/dobrawek/FarManager-Multiplatform/actions/workflows/port-artifacts.yml

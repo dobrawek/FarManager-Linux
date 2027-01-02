@@ -2,8 +2,10 @@
 
 AppKit hosts the original Far executable in SwiftTerm's `LocalProcessTerminalView`.
 Terminal.app configuration is unaffected. No Far2l code or private APIs are used.
-Requires native arm64 macOS 13+, Swift 6.2+, and the original Far build with
-languages, help files and Plugins in `mac-build/`.
+Requires native arm64 macOS, Swift 6.2+, and the original Far build with
+languages, help files and Plugins in `mac-build/`. The app wrapper targets
+macOS 13+, but the bundled Far executable can require a newer system. The
+current CI artifact targets macOS 26.
 
 SwiftTerm must already be cloned at `mac-build/vendor/SwiftTerm`, version 1.99.8,
 commit `4f6daccd1c63da27deac354d112472d3299627a1`. The package uses a local path,
@@ -89,5 +91,18 @@ are exercised as actions inside Far; all other Far actions remain untouched. Run
 Bar layout and modifier tracking should additionally be checked on hardware (or
 Xcode's Touch Bar simulator using its public developer UI).
 
-The original Far currently links Homebrew ICU libraries. This local app keeps
-those runtime dependencies; it is not a standalone distribution to other Macs.
+## Local app and CI artifact
+
+The original Far links Homebrew ICU libraries. The local app produced by
+`build.sh` keeps those runtime dependencies and is not a standalone distribution
+to other Macs.
+
+For the `FarManager-macos-arm64` CI artifact, `package.py` copies that app, adds
+ICU and the licenses, signs the copy ad hoc and verifies the extracted ZIP.
+The result does not need Homebrew and is not notarized. Its minimum macOS
+version in `Info.plist` is the highest one required by any bundled Mach-O file,
+currently macOS 26. Run this command after `build.sh` to make a package locally.
+
+```sh
+python3 macos/package.py mac-build/FarManager-macos-arm64.zip
+```

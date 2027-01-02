@@ -305,3 +305,66 @@ jobs:
           path: ${{ runner.temp }}/${{ env.PACKAGE }}.tar.gz
           if-no-files-found: error
           compression-level: 0
+
+#------------------------------------------------------------------------------
+  macos:
+    name: macos-arm64
+    runs-on: macos-26
+    timeout-minutes: 120
+
+    env:
+      PACKAGE: FarManager-macos-arm64
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout SwiftTerm v1.99.8
+        uses: actions/checkout@v4
+        with:
+          repository: migueldeicaza/SwiftTerm
+          # The same commit as in macos/build.sh
+          ref: 4f6daccd1c63da27deac354d112472d3299627a1
+          path: mac-build/vendor/SwiftTerm
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          brew install gawk icu4c
+          # The build script looks for ICU there
+          if [ ! -e /opt/homebrew/opt/icu4c/include/unicode ]; then
+            prefix=$(brew --prefix icu4c)
+            test -e "$prefix/include/unicode"
+            echo "CPATH=$prefix/include" >> "$GITHUB_ENV"
+            echo "LIBRARY_PATH=$prefix/lib" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Far
+        run: |
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          /usr/bin/clang++ --version
+          swift --version
+          python3 far/build-mac.py || { cat mac-build/progress.txt mac-build/link.log; exit 1; }
+          for i in $LANGUAGES; do
+            test -s "mac-build/Far$i.lng" || { echo "::error::Far$i.lng is missing"; exit 1; }
+          done
+
+      - name: Build and test plugins
+        run: python3 plugins/build-mac.py
+
+      - name: Build and test the application
+        run: ./macos/build.sh
+
+      - name: Pack, validate and smoke test
+        run: python3 macos/package.py "$RUNNER_TEMP/$PACKAGE.zip"
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}
+          path: ${{ runner.temp }}/${{ env.PACKAGE }}.zip
+          if-no-files-found: error
+          compression-level: 0
