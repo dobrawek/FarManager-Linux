@@ -46,6 +46,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 //----------------------------------------------------------------------------
 
+#ifdef _WIN32
 /*
 SQLite >= 3.54 uses GetTickCount64 to gather entropy for some randomness stuff.
 Unfortunately, they call it in a stupid way that prevents us from hooking it.
@@ -84,6 +85,7 @@ WARNING_POP()
 
 
 #define SQLITE_API __declspec(dllexport)
+#endif
 
 WARNING_PUSH(3)
 

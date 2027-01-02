@@ -111,6 +111,55 @@ $(NATIVE_OBJS): | $(OBJDIR) $(GENERATED)
 
 native: $(NATIVE_OBJS)
 
+# The program itself: the original entry point and everything from the original list, except what exists only in Windows.
+# Only the link skips these units. "native" and "status" still try them and report the failures.
+WINDOWS_ONLY_SRCS = \
+	cddrv.cpp \
+	eject.cpp \
+	elevation.cpp \
+	initguid.cpp \
+	pipe.cpp \
+	platform.com.cpp \
+	platform.imports.cpp \
+	platform.process.cpp \
+	platform.reg.cpp \
+	PluginA.cpp \
+
+ifneq (,$(filter-out $(SRCS),$(WINDOWS_ONLY_SRCS)))
+$(error Unknown units: $(filter-out $(SRCS),$(WINDOWS_ONLY_SRCS)))
+endif
+
+# The rules in makefile_gcc are already bound to Far.exe, this affects only the rules below and "clean"
+override EXENAME = Far
+FAR_OBJS = $(filter-out $(patsubst %.cpp,$(OBJDIR)%.o,$(WINDOWS_ONLY_SRCS)),$(NATIVE_OBJS)) $(OBJDIR)sqlite.o
+FAR_HELP := $(patsubst %.hlf.m4,$(EXEDIR)%.hlf,$(wildcard Far*.hlf.m4))
+
+# In Windows it is a separate DLL. Here it is a part of the program, and hidden:
+# a library loaded into the process, e.g. by GTK, can bring the system SQLite with the same names.
+$(OBJDIR)sqlite.o: CFLAGS := $(filter-out -Wa$(comma)-mbig-obj,$(CFLAGS)) -fvisibility=hidden -MMD -MP
+$(OBJDIR)sqlite.o: makefile_gcc_linux makefile_gcc makefile_gcc_common | $(OBJDIR)
+
+$(FAR_HELP): | $(OBJDIR)
+
+# No --gc-sections: it would also hide the missing functions in the code that it drops.
+# Not stripped: the symbols are needed for debuggers and core dumps.
+$(EXEFULLNAME): $(FAR_OBJS)
+	@echo Linking $@
+	$(CXX) -m$(DIRBIT) -o $@ $^ $(NATIVE_LIBS)
+
+# The language files are made together with lang.inc
+.PHONY: far
+far: $(EXEFULLNAME) $(FAR_HELP) plugins
+	@[ -f "$(EXEDIR)FarEng.lng" ] || { echo "$(EXEDIR)FarEng.lng is not found, run \"clean\" and try again"; exit 1; }
+	@echo "$(EXEFULLNAME) is ready"
+
+# The ported plugins next to the program, where it looks for them.
+# See test_plugins about MAKEFLAGS.
+.PHONY: plugins
+plugins:
+	@MAKEFLAGS="$${MAKEFLAGS%%-- *}" $(MAKE) --no-print-directory -C ../plugins -f makefile_all_gcc_linux install \
+		INSTALL_DIR="$(abspath $(EXEDIR))/Plugins" CC="$(CC)" CXX="$(CXX)" $(if $(DEBUG),DEBUG="$(DEBUG)")
+
 # The original entry point
 .PHONY: main
 main: $(OBJDIR)main.o
@@ -174,6 +223,7 @@ READY_SRCS = \
 	console.cpp \
 	console_session.cpp \
 	constitle.cpp \
+	copy.cpp \
 	copy_progress.cpp \
 	ctrlobj.cpp \
 	cvtname.cpp \
@@ -221,8 +271,10 @@ READY_SRCS = \
 	headers.cpp \
 	help.cpp \
 	hilight.cpp \
+	hotplug.cpp \
 	history.cpp \
 	hmenu.cpp \
+	infolist.cpp \
 	interf.cpp \
 	keybar.cpp \
 	keyboard.cpp \
@@ -261,6 +313,8 @@ READY_SRCS = \
 	platform.terminal.cpp \
 	platform.version.cpp \
 	plclass.cpp \
+	plist.cpp \
+	print.cpp \
 	plugapi.cpp \
 	plugins.cpp \
 	plugsettings.cpp \
@@ -274,6 +328,7 @@ READY_SRCS = \
 	savescr.cpp \
 	scantree.cpp \
 	scrbuf.cpp \
+	setattr.cpp \
 	scrobj.cpp \
 	scrsaver.cpp \
 	setcolor.cpp \
@@ -310,6 +365,7 @@ check: $(patsubst %.cpp,$(OBJDIR)%.o,$(READY_SRCS))
 # --gc-sections drops the functions that are not used by the tests and depend on the units that are not ported yet.
 # If a test does need something like that, it is a linker error.
 TEST_SRCS = \
+	copy.cpp \
 	clipboard.cpp \
 	codepage.cpp \
 	color_picker_rgb.cpp \
@@ -333,6 +389,8 @@ TEST_SRCS = \
 	findfile.cpp \
 	flink.cpp \
 	format.cpp \
+	infolist.cpp \
+	hotplug.cpp \
 	keyboard.cpp \
 	locale.cpp \
 	log.cpp \
@@ -352,8 +410,11 @@ TEST_SRCS = \
 	platform.security.cpp \
 	platform.terminal.cpp \
 	platform.version.cpp \
+	plist.cpp \
+	print.cpp \
 	plugapi.cpp \
 	RegExp.cpp \
+	setattr.cpp \
 	scantree.cpp \
 	string_sort.cpp \
 	string_utils.cpp \
@@ -418,6 +479,11 @@ test_clipboard: $(TEST_RUNNER)
 		$(TEST_RUNNER) --warn NoAssertions '$(subst $() ,$(comma),$(CLIPBOARD_TESTS))'
 
 check: | test
+
+# Both build the same files
+ifneq (,$(filter check test,$(MAKECMDGOALS)))
+plugins: | test_plugins
+endif
 else
 test test_clipboard:
 	$(error "$@" requires ENABLE_TESTS=1)
@@ -428,8 +494,9 @@ $(NATIVE_OBJS) $(TEST_RUNNER).o: makefile_gcc_linux makefile_gcc makefile_gcc_co
 
 clean: clean_native
 
+# "Plugins" is left alone: the user can have other plugins there
 .PHONY: clean_native
 clean_native:
-	$(RM) $(NATIVE_OBJS:.o=.d) $(STATUS_LOG) $(TEST_RUNNER) $(TEST_RUNNER).o $(TEST_RUNNER).d $(TEST_DEPS) $(TEST_DEPS:.o=.d)
+	$(RM) $(NATIVE_OBJS:.o=.d) $(STATUS_LOG) $(TEST_RUNNER) $(TEST_RUNNER).o $(TEST_RUNNER).d $(TEST_DEPS) $(TEST_DEPS:.o=.d) $(OBJDIR)sqlite.d
 
--include $(NATIVE_OBJS:.o=.d) $(TEST_RUNNER).d $(TEST_DEPS:.o=.d)
+-include $(NATIVE_OBJS:.o=.d) $(OBJDIR)sqlite.d $(TEST_RUNNER).d $(TEST_DEPS:.o=.d)

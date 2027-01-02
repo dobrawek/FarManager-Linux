@@ -67,6 +67,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 //----------------------------------------------------------------------------
 
+#ifdef _WIN32
 /*
 A device is considered a HotPlug device if the following are TRUE:
 - does NOT have problem CM_PROB_DEVICE_NOT_THERE
@@ -740,3 +741,98 @@ void ShowHotplugDevices()
 		return KeyProcessed;
 	});
 }
+#else
+
+static std::vector<string> removable_mounts(std::span<const os::fs::mount> Mounts)
+{
+	std::vector<string> Result;
+	for (const auto& Mount: Mounts)
+	{
+		if (os::fs::find_mount(Mounts, Mount.Path) != &Mount)
+			continue;
+
+		if (any_of(os::fs::drive::get_type(Mount), unsigned{ DRIVE_REMOVABLE }, unsigned{ DRIVE_CDROM }))
+			Result.emplace_back(Mount.Path);
+	}
+	std::ranges::sort(Result);
+	return Result;
+}
+
+void ShowHotplugDevices()
+{
+	const auto List = VMenu2::create(msg(lng::MHotPlugListTitle), {});
+	List->SetMenuFlags(VMENU_WRAPMODE | VMENU_SHOWAMPERSAND);
+	List->SetPosition({ -1, -1, 0, 0 });
+	List->SetBottomTitle(KeysToLocalizedText(KEY_CTRLR));
+
+	const auto Refresh = [&]
+	{
+		SCOPED_ACTION(Dialog::suppress_redraw)(List.get());
+		List->clear();
+		std::vector<os::fs::mount> Mounts;
+		if (!os::fs::get_mounts(Mounts))
+		{
+			Message(MSG_WARNING, os::last_error(), msg(lng::MError), {}, { lng::MOk });
+			return false;
+		}
+
+		for (const auto& Path: removable_mounts(Mounts))
+			List->AddItem(menu_item_ex{ Path });
+
+		return true;
+	};
+
+	if (!Refresh())
+		return;
+
+	SCOPED_ACTION(listener)(update_devices, [&]
+	{
+		List->ProcessKey(Manager::Key(KEY_CTRLR));
+	});
+
+	List->Run([&](Manager::Key const& Key)
+	{
+		switch (Key())
+		{
+		case KEY_CTRLR:
+		case KEY_RCTRLR:
+			if (!Refresh())
+				List->Close(-1);
+			return 1;
+
+		case KEY_NUMDEL:
+		case KEY_DEL:
+			if (!List->empty())
+			{
+				// Mount information alone does not grant permission to unmount a device.
+				errno = ENOTSUP;
+				Message(MSG_WARNING, os::last_error(), msg(lng::MError),
+					{ msg(lng::MChangeCouldNotEjectHotPlugMedia2), List->at(List->GetSelectPos()).get_name() },
+					{ lng::MOk });
+			}
+			return 1;
+
+		default:
+			return 0;
+		}
+	});
+}
+
+#ifdef ENABLE_TESTS
+#include "testing.hpp"
+
+TEST_CASE("hotplug.posix.mounts")
+{
+	const auto Mounts = os::fs::parse_mounts(
+		"1 0 0:1 / / rw - tmpfs tmpfs rw\n"
+		"2 1 11:0 / /media/cd rw - iso9660 /dev/sr0 rw\n"
+		"3 1 11:1 / /media/hidden rw - iso9660 /dev/sr1 rw\n"
+		"4 3 0:2 / /media/hidden rw - tmpfs tmpfs rw\n"
+		"5 1 0:3 / /network rw - nfs server:/export rw\n"sv);
+	const auto Paths = removable_mounts(Mounts);
+	REQUIRE(Paths.size() == 1);
+	REQUIRE(Paths.front() == L"/media/cd");
+	REQUIRE(removable_mounts({}).empty());
+}
+#endif
+#endif

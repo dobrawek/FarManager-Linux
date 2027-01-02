@@ -51,8 +51,12 @@ native: $(addprefix native_,$(ALLDIRS))
 check: $(addprefix check_,$(READY))
 	@echo "$(words $(READY)) of $(words $(ALLDIRS)) plugins built as native shared libraries"
 
+# Copy the ported plugins to INSTALL_DIR
+.PHONY: install
+install: $(addprefix install_,$(READY))
+
 .PHONY: clean
-clean: $(addprefix clean_,$(ALLDIRS))
+clean:$(addprefix clean_,$(ALLDIRS))
 
 .PHONY: $(addprefix native_,$(ALLDIRS))
 $(addprefix native_,$(ALLDIRS)): native_%:
@@ -61,6 +65,10 @@ $(addprefix native_,$(ALLDIRS)): native_%:
 .PHONY: $(addprefix check_,$(ALLDIRS))
 $(addprefix check_,$(ALLDIRS)): check_%:
 	@$(MAKE) $(PLUGIN_ARGS) -C $* check
+
+.PHONY: $(addprefix install_,$(ALLDIRS))
+$(addprefix install_,$(ALLDIRS)): install_%:
+	@$(MAKE) $(PLUGIN_ARGS) -C $* install
 
 .PHONY: $(addprefix clean_,$(ALLDIRS))
 $(addprefix clean_,$(ALLDIRS)): clean_%:

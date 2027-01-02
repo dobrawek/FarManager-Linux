@@ -1,29 +1,60 @@
-# Natywna kompilacja dla Linuksa (w trakcie prac)
+# Natywna kompilacja dla Linuksa (wersja eksperymentalna)
 
 [English](README.linux.md)
 
-**Nie ma jeszcze działającego Far Managera dla Linuksa.** Ta kompilacja buduje oryginalne źródła
-z listy `SRCS` w `makefile_gcc` natywnym GCC, plik po pliku, i służy do prowadzenia portu.
-Nie linkuje Fara. Kompilacja dla Windows pozostaje bez zmian.
+**Wersja eksperymentalna.** Ta kompilacja buduje oryginalne źródła z listy `SRCS` w `makefile_gcc` natywnym GCC
+i linkuje z nich oryginalnego Fara. Far działa, ale nie wszystko, co jest w Windows, jest dostępne. Kompilacja dla Windows pozostaje bez zmian.
+
+Budowanie i uruchamianie, z głównego katalogu repozytorium:
+
+```sh
+make -C far -f makefile_gcc_linux ENABLE_TESTS=0 -j8 far
+far/Release.64.linux.notests.gcc/Far
+```
+
+- Do tego katalogu trafiają też pliki językowe, pomoc i 10 przeniesionych wtyczek (`Plugins/<nazwa>`). Far szuka ich obok siebie, więc katalog należy przenosić w całości.
+- SQLite to dołączona oryginalna wersja, wlinkowana w `Far`. Pozostałe biblioteki pochodzą z systemu.
+- 10 plików przeznaczonych tylko dla Windows nie jest linkowanych, zob. `WINDOWS_ONLY_SRCS`. Każda inna brakująca funkcja to błąd linkera.
+- `DEBUG=1` tworzy wersję debug w `Debug.64.linux.notests.gcc`.
 
 Wymagania: Linux x86_64, glibc z `statx`, `renameat2` i `fchmodat` bez podążania za dowiązaniami, zamontowany `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config, libsystemd, libelf (elfutils), ICU (icu-i18n), GTK 3 z obsługą X11 i libX11 1.7+ z plikami deweloperskimi (np. `libsystemd-dev`, `libelf-dev`, `libicu-dev`, `libgtk-3-dev`, `libx11-dev`). Testy wymagają też `xvfb-run` (np. `xvfb`, `xauth`), ale nie sesji graficznej.
 
-Testowano tylko z glibc 2.43 i GCC 15.2.0: kompilację przeniesionych plików i ich testy jednostkowe, nie samego Fara. Minimalna wersja glibc nie jest znana, inne biblioteki C nie były testowane.
+Testowano tylko na x86_64 z glibc 2.43 i GCC 15.2.0. Minimalna wersja glibc nie jest znana, inne biblioteki C nie były testowane.
+
+Przetestowane w działającym Farze, w izolowanym terminalu VTE:
+- panele, Tab i tytuł okna;
+- na plikach tymczasowych: kopiowanie przez F5, wraz z zawartością, przenoszenie między panelami przez F6, tworzenie katalogu przez F7;
+- podgląd pliku UTF-8 zawierającego `Łódź` przez F3, jego edycja przez F4 i zapis przez F2, wraz z zapisanymi bajtami;
+- strzałki i kółko myszy po trzykrotnym wykonaniu `ls -l`;
+- przełączanie paneli kliknięciem myszy;
+- Alt+F1 i Alt+F2 po właściwych stronach, wyszukiwanie Alt+L w panelu;
+- otwarcie okna zaawansowanego porównywania (Advanced compare) z menu F11, ale nie samo porównywanie;
+- poprawne zakończenie przez F10.
+
+Pasek klawiszy reaguje na Ctrl, Alt i Shift tylko w terminalach, które zgłaszają ich naciśnięcie i zwolnienie przez protokół klawiatury kitty. Nie robi tego każdy terminal oparty na VTE ani konsola wirtualna Linuksa. Sprawdzono to, wstrzykując sekwencje klawiszy.
+
+Najważniejsze ograniczenia:
+- Przeniesiono 10 z 16 wtyczek. Niedostępne są archiwa (`arclite`), `luamacro`, `network`, `proclist`, `farcmds` i `emenu`.
+- Far niczego nie montuje, nie odmontowuje ani nie wysuwa.
+- Drukowanie przez `lp` nie było testowane.
+- Nie ma list kontroli dostępu Windows (DACL), kompresji, szyfrowania i strumieni NTFS, podnoszenia uprawnień ani rejestru.
+- To, czego nie wymieniono tu lub niżej jako przetestowane, może zawierać błędy.
 
 Polecenia należy uruchamiać w katalogu `far`:
 
 | Polecenie | Działanie |
 | --- | --- |
+| `make -f makefile_gcc_linux ENABLE_TESTS=0 -j8 far` | Buduje Fara z plikami językowymi, pomocą i wtyczkami. Bez `ENABLE_TESTS=0` zawiera on testy jednostkowe, a wyniki trafiają do `Release.64.linux.gcc`. |
+| `make -f makefile_gcc_linux ENABLE_TESTS=0 -j8 plugins` | Tylko buduje przeniesione wtyczki i kopiuje je do `Plugins`. |
 | `make -f makefile_gcc_linux -j8 check` | Kompiluje już przeniesione pliki i sprawdza, czy powstały niepuste obiekty ELF, a potem uruchamia `test`. Musi się udać. |
-| `make -f makefile_gcc_linux -j8 test` | Linkuje oryginalne pliki z `TEST_SRCS` z oryginalnym `testing.cpp` (Catch2) i wykonuje ich testy jednostkowe. `testing_native.cpp` zawiera tylko `main()`, bo `main.cpp` nie da się jeszcze zlinkować. Dlatego `/service:test` Fara jest kompilowane, ale nie uruchamiane. Buduje też przeniesione wtyczki, bo testy je ładują. Musi się udać. |
+| `make -f makefile_gcc_linux -j8 test` | Linkuje oryginalne pliki z `TEST_SRCS` z oryginalnym `testing.cpp` (Catch2) i wykonuje ich testy jednostkowe. `testing_native.cpp` zawiera tylko `main()`, więc te testy nie wymagają całego Fara. `-service:test` Fara nie jest uruchamiane. Buduje też przeniesione wtyczki, bo testy je ładują. Musi się udać. |
 | `make -f makefile_gcc_linux test_clipboard` | Tylko testy schowka systemowego, w tymczasowym Xvfb. Są też częścią `test`. Musi się udać. |
 | `make -f makefile_gcc_linux -j8 status` | Próbuje skompilować wszystkie pliki, wypisuje podsumowanie i pierwszy błąd każdego nieudanego. |
 | `make -f makefile_gcc_linux main` | Kompiluje oryginalny `main.cpp`. Musi się udać. |
 | `make -f makefile_gcc_linux -j8 -k` | Kompiluje wszystko. |
-| `make -f makefile_gcc_linux clean` | Czyści. |
+| `make -f makefile_gcc_linux clean` | Czyści. Katalog `Plugins` pozostaje, bo mogą w nim być własne wtyczki użytkownika. Należy podać te same `ENABLE_TESTS` i `DEBUG`, co przy budowaniu. |
 
-Wszystko poza `check`, `test`, `main` i `clean` obecnie **kończy się błędem i jest to oczekiwane**: kod wyjścia jest niezerowy,
-dopóki nie skompilują się wszystkie pliki. Wyniki trafiają do `Release.64.linux.gcc`.
+`status` i budowanie bez podania celu **kończą się błędem i jest to oczekiwane**: próbują też skompilować pliki przeznaczone tylko dla Windows.
 
 Zasady:
 - Nie dodawać zaślepek tylko po to, żeby plik się skompilował. Brak implementacji ma pozostać błędem.
@@ -39,11 +70,16 @@ Zasady:
 - Bajty nazw niebędące poprawnym UTF-8 są zamieniane na U+DC80 - U+DCFF i z powrotem.
 - `FILE_ATTRIBUTE_READONLY` oznacza brak praw do zapisu, `FILE_ATTRIBUTE_HIDDEN` - kropkę na początku nazwy, `FILE_ATTRIBUTE_REPARSE_POINT` - dowiązanie symboliczne.
 - `fileattr` zmienia prawa zapisu, właściciela oraz czas dostępu i modyfikacji. Właściciela można podać jako nazwę konta lub numeryczny UID. Zmiana właściciela i czasu dotyczy samego dowiązania i zachowuje grupę. Kompresja, szyfrowanie i zmiana flagi pliku rzadkiego z NTFS są dostępne tylko w Windows.
+- Drukowanie wymaga narzędzi CUPS `lpstat` i `lp` w `PATH`. Far odczytuje listę drukarek i przekazuje zawartość zwykłego pliku do `lp` przez standardowe wejście, bez powłoki. Przetestowany jest tylko odczyt listy drukarek z tekstu, a nie samo drukowanie.
+- Lista urządzeń wymiennych pokazuje aktywne montowania nośników wymiennych i napędów optycznych. Ctrl+R odświeża listę. Delete zgłasza `ENOTSUP` bez odmontowywania i wysuwania nośnika.
+- Dialog atrybutów pozwala zmieniać prawa zapisu, właściciela oraz czas dostępu i modyfikacji. Zapisuje tylko zmienione pola. Pokazuje cel dowiązania bez możliwości edycji i nie podąża za dowiązaniami przy przetwarzaniu podkatalogów.
 - Czas utworzenia można odczytać, ale nie ustawić.
 - `copy_file` kopiuje zawartość, uprawnienia (z uwzględnieniem `umask`, tylko dla nowych plików) oraz czasy dostępu i modyfikacji zwykłych plików. Dziury są zapisywane jako zera. Flagi nie są obsługiwane.
   - Istniejący plik jest zastępowany kompletną kopią, a nie nadpisywany: po błędzie, anulowaniu lub wyjątku pozostaje nienaruszony. Dowiązania symboliczne do niego pozostają dowiązaniami. Jego inne twarde dowiązania zachowują starą zawartość. Tylko `PROGRESS_STOP` zastępuje go niekompletną kopią.
   - Nowy plik zachowuje właściciela, uprawnienia, ACL i atrybuty `user.*` zastępowanego. Jeśli to niemożliwe albo w jego katalogu nie można tworzyć plików, jest to błąd.
   - Jeśli plik docelowy zostanie w trakcie kopiowania przeniesiony lub zastąpiony, wynikiem jest `EBUSY` i nic nie jest nadpisywane. Zabity proces może zostawić `.far-*.tmp` obok istniejącego pliku albo niekompletny nowy plik.
+- Okna kopiowania i przenoszenia (F5 i F6) obsługują postęp, anulowanie i dopisywanie. Dopisywanie wymaga prawa odczytu i zapisu oraz miejsca na cały wynik. Zatrzymanie lub anulowanie operacji z panelu odrzuca niekompletną kopię. Panel odmawia zastąpienia dowiązania symbolicznego lub pliku tylko do odczytu. Opcje zabezpieczeń, szyfrowania i punktów połączenia NTFS są niedostępne.
+- Przy przenoszeniu Far używa zmiany nazwy, jeśli to możliwe. Po skopiowaniu między systemami plików sprawdza tożsamość źródła przed usunięciem. Przenoszenie katalogu to seria operacji. Po anulowaniu już przeniesione pliki mogą zostać w miejscu docelowym.
 
 Ścieżki (`pathmix`, `cvtname`) w Linuksie:
 - Jedynym separatorem jest `/`. `\` i `:` to zwykłe znaki, nie ma dysków, ścieżek UNC ani prefiksów `\\?\`. Ścieżka bezwzględna to `root_type::posix`.
@@ -67,7 +103,7 @@ Katalogi (`dirmix`) w Linuksie:
 - Testy obejmują `TestFolder`, `CutToExistingParent` oraz kod wywoływany przez `FarChDir` i `CreatePath` (`change_directory`, `create_path`). Powiadomienie konsoli i wywołanie `TreeList::AddTreeName` wymagają jeszcze testów integracyjnych.
 
 Menu dysków (`diskmenu`, `drivemix`) i panel plików (`filelist`) w Linuksie:
-- To oryginalne menu Alt+F1 / Alt+F2 i oryginalny panel plików. Kompilują się, ale nie da się ich zlinkować ani uruchomić, dopóki nie zostaną przeniesione potrzebne im pliki. Testy obejmują listę lokalizacji, pozycję początkową, tekst i skróty pozycji oraz kody klawiszy, ale nie menu na ekranie, przełączanie panelu ani wyszukiwanie w nim przez Alt+litera.
+- To oryginalne menu Alt+F1 / Alt+F2 i oryginalny panel plików. Testy jednostkowe obejmują listę lokalizacji, pozycję początkową, tekst i skróty pozycji oraz kody klawiszy. Menu, przełączanie paneli i wyszukiwanie przez Alt+litera sprawdzono w działającym Farze.
 - Nie ma liter dysków. Menu pokazuje `/`, katalog domowy, `/media`, `/mnt`, `/run/media` (jeśli istnieją), a potem zamontowane systemy plików według ścieżki. Skróty to `/` dla katalogu głównego oraz `1` - `9` i `0` dla następnych dziesięciu.
 - Ctrl+H pokazuje też punkty montowania w `/boot`, `/dev`, `/etc`, `/proc`, `/run`, `/snap`, `/sys`, `/usr` i `/var`. Interfejsy jądra (`proc`, `sysfs`, `cgroup2` itp.), zamontowane pliki i punkty zasłonięte przez inne nie są pokazywane nigdy.
 - Pozycja początkowa to najdłuższa lokalizacja zawierająca bieżący katalog: `/mnt/a` nie jest nadrzędne dla `/mnt/ab`. Ścieżka jest porównywana bez zmian, dowiązania nie są rozwijane.
@@ -76,7 +112,7 @@ Menu dysków (`diskmenu`, `drivemix`) i panel plików (`filelist`) w Linuksie:
 - Etykieta pochodzi z `/dev/disk/by-label`. Każdy dysk optyczny to „CD-ROM”, a `tmpfs` to dysk RAM.
 - Tylko w Windows, niedostępne w menu: odłączanie i wysuwanie (Del, Shift+Del), zamykanie szuflady (Ins), zmiana etykiety (Shift+F6), nazwy z powłoki, dyski wirtualne. Far niczego nie montuje ani nie odmontowuje.
 - W panelu: twarde dowiązania są uznawane za obsługiwane wszędzie poza FAT i exFAT, strumieni nie ma. Jeśli odczyt katalogu się nie uda, komunikat pokazuje błąd systemu.
-- Po usunięciu lub zmianie nazwy kursor i zaznaczenie są przywracane według dokładnej nazwy: jeśli zniknie `readme`, `README` pozostaje nietknięte. To samo dotyczy wszystkich innych wyszukiwań po pełnej nazwie, także w makrach i na panelach wtyczek, również w systemach plików nierozróżniających wielkości liter. Wyszukiwanie Alt+litera nadal ignoruje wielkość liter. Przetestowana jest sama reguła (`find_file_name`), a nie panel.
+- Po usunięciu lub zmianie nazwy kursor i zaznaczenie są przywracane według dokładnej nazwy: jeśli zniknie `readme`, `README` pozostaje nietknięte. To samo dotyczy wszystkich innych wyszukiwań po pełnej nazwie, także w makrach i na panelach wtyczek, również w systemach plików nierozróżniających wielkości liter. Wyszukiwanie Alt+litera nadal ignoruje wielkość liter. Przetestowana jest sama reguła (`find_file_name`), a nie przywracanie kursora i zaznaczenia w panelu.
 - `GetPathRoot` rozwija dowiązania i zwraca punkt montowania z ukośnikiem na końcu: `/`, `/home/`, `/mnt/server/` (zamontowany plik jest zwracany bez ukośnika). Odpowiada to dyskowi w Windows, więc dostają go także wtyczki i `!:`. Bez `/proc` wynikiem jest zawsze `/`.
 - `ExtractComputerName` zawsze zwraca pusty napis: nie ma ścieżek sieciowych, a źródło montowania (`server:/export`) nie jest używane zamiast nich.
 - `flink` tworzy dowiązania twarde i symboliczne. Kopia dowiązania symbolicznego zachowuje jego cel, także względny lub nieistniejący. `HoldTarget` zachowuje podany zapis celu. Junction i montowanie woluminu zwracają `ENOTSUP`. Linux nie udostępnia strumieni NTFS. Panel pokazuje jeden strumień o rozmiarze pliku.
@@ -87,7 +123,7 @@ Menu dysków (`diskmenu`, `drivemix`) i panel plików (`filelist`) w Linuksie:
 - Wyszukiwanie UTF-16LE i UTF-16BE obsługuje oba wyrównania bajtowe i pary zastępcze na granicach bloków. Wątek wyszukiwania przekazuje wyjątki C++ do wątku interfejsu po zakończeniu pracy.
 
 Edytor, podgląd, szybki podgląd, drzewo i usuwanie w Linuksie:
-- `editor`, `fileedit`, `viewer`, `qview`, `treelist`, `dirinfo`, `delete`, `file_io`, `editcontrol`, `stddlg`, `mix`, `copy_progress` i `codepage_selection` to oryginalne pliki. Kompilują się, ale pełna obsługa w interfejsie wymaga jeszcze testów. Używane przez nie funkcje `os::fs`, `codepage`, `encoding`, `filestr` i `flink` są przetestowane.
+- `editor`, `fileedit`, `viewer`, `qview`, `treelist`, `dirinfo`, `delete`, `file_io`, `editcontrol`, `stddlg`, `mix`, `copy_progress` i `codepage_selection` to oryginalne pliki. W działającym Farze sprawdzono tylko podstawowy podgląd, edycję i zapis pliku UTF-8, zob. listę na początku. Szybki podgląd, drzewo, usuwanie, inne strony kodowe i kopie zapasowe nie były sprawdzane. Używane przez nie funkcje `os::fs`, `codepage`, `encoding`, `filestr` i `flink` są przetestowane.
 - Strony kodowe konwertuje `iconv`. Dostępne są tylko te, które znają i Windows, i `iconv`. ANSI i OEM są dobierane według języka użytkownika, np. 1250 i 852 dla polskiego, a 1252 i 850, gdy jest nieznany.
 - Znak powyżej U+FFFF to jeden `wchar_t`. Pliki UTF-16 są czytane i zapisywane bez strat, także z niesparowanymi surogatami, a pozycje w nich nadal są liczone w jednostkach UTF-16.
 - Automatyczne wykrywanie: BOM, UTF-8, UTF-16 na podstawie treści (własna heurystyka, wyniki mogą się różnić od `IsTextUnicode`), `uchardet`. Nie ma drugiej opinii z MLang.
@@ -137,7 +173,7 @@ Terminal (`console`, `platform.terminal`) w Linuksie:
 - `TERM=dumb`: żadnych sekwencji, tylko klawisze, rysowanie to `ENOTSUP`. `TERM=linux`: bez protokołów klawiatury i kształtów kursora.
 - Terminale nie udostępniają układu klawiatury: kody klawiszy pochodzą z układu US, a znaki spoza niego, np. Alt+ą, mają kod 0 i właściwy `UnicodeChar`. Kombinacje z Win są ignorowane.
 - Znaki sterujące w tytułach są zastępowane, a katalogi (`OSC 7`) kodowane procentowo, więc nie da się w nich przemycić sekwencji.
-- Testy używają prawdziwych pseudoterminali, ale nie prawdziwych emulatorów terminala: wyjście sprawdza minimalny emulator w `platform.terminal.cpp`. Działają też oryginalne testy `console.vt_*`. `ScreenBuf` jest testowany bez `Flush`, który wymaga makr i menedżera okien i nie da się go jeszcze zlinkować.
+- Testy jednostkowe używają prawdziwych pseudoterminali, ale nie prawdziwych emulatorów terminala: wyjście sprawdza minimalny emulator w `platform.terminal.cpp`. Działają też oryginalne testy `console.vt_*`. `ScreenBuf` jest testowany bez `Flush`, który wymaga makr i menedżera okien.
 - `SetPalette` zmienia kolory tylko wtedy, gdy terminal najpierw poda obecne (`OSC 4`), bo są one przywracane przy wyjściu, wstrzymaniu i sygnałach kończących proces. W przeciwnym razie kończy się błędem i niczego nie zmienia. `TERM=linux` i `TERM=dumb` to `ENOTSUP`.
 - Zapytania o paletę i klastry grafemów (tryb 2027) czekają 1 sekundę. Po jednym przekroczeniu czasu nie ma kolejnych do następnego wejścia. Nieznany stan klastrów grafemów jest uznawany za wyłączony.
 - `SetSize` i `SetScreenBufferSize` robią to samo: proszą terminal o zmianę rozmiaru okna, co najmniej 20x10. Wiele terminali to ignoruje. Jeśli po 500 ms rozmiar nie jest taki jak żądany, jest to `ENOTSUP`. Maksymalizacja to też tylko prośba, jej wynik nie jest znany.
@@ -164,12 +200,12 @@ Klawiatura (`keyboard`) w Linuksie:
 - Obliczanie i konwersja klawiszy są oryginalne: `InputRecordToKey`, `KeyToInputRecord`, `TranslateKeyToVK`, `FarKeyToInputRecord`, `KeyNameToKey`, `KeyToText`, `KeyToKeyLayout`.
 - `Xlat` zamienia znaki w obu kierunkach według `XLat.Table1` i `XLat.Table2` oraz stosuje reguły `XLat.Rules1`–`XLat.Rules3`. Terminal nie podaje bieżącego układu ani nie pozwala go przełączyć, więc Far pomija `XLat.Layouts` i reguły przypisane do konkretnych układów.
 - `GetInputRecord` czeka jednocześnie na konsolę i na zdarzenie z `main_loop_process_messages`, bez aktywnego odpytywania. Zdarzenie można ustawić z dowolnego wątku, przed oczekiwaniem lub w jego trakcie, także w środku sekwencji. Kilka sygnałów przed oczekiwaniem to jeden. Jeśli jest też wejście, ma pierwszeństwo, a zdarzenie pozostaje. Wejście powinien czytać tylko jeden wątek.
-- `GetInputRecord`, `PeekInputRecord` i `WaitKey` kompilują się, ale nie da się ich jeszcze zlinkować: wymagają makr, wtyczek i menedżera okien. Testy obejmują to, z czego korzystają: oczekiwanie i obliczenia.
+- `GetInputRecord`, `PeekInputRecord` i `WaitKey` nie mają testów jednostkowych: wymagają makr, wtyczek i menedżera okien. Testy jednostkowe obejmują to, z czego korzystają: oczekiwanie i obliczenia.
 - Jeśli terminal zniknął, a `SIGHUP` jest ignorowany (w przeciwnym razie kończy proces), Far dostaje polecenie zakończenia, tak jak po zamknięciu okna w Windows. Wszystko, co nadal czeka na klawisz, dostaje Esc, najwyżej 5 razy na sekundę. Ta część nie jest przetestowana.
 - Znak powyżej U+FFFF, np. emoji, nie ma kodu klawisza: klawisz to `KEY_NONE`, a znak jest tylko w `INPUT_RECORD`. Nie da się go więc jeszcze wpisać.
 - Układ to zawsze US: nie ma układów narodowych, martwych klawiszy ani wykrywania AltGr. Alt+ą to `KEY_ALT` + U+0105, a nie Alt+A. `KeyToKeyLayout` znajduje odpowiednik z układu US tylko wtedy, gdy jest on w tabelach XLat.
 - Terminale nie udostępniają ustawień systemu, więc obowiązują wartości domyślne: kółko przewija 3 wiersze lub znaki, a powtarzanie to 500 ms i około 16 na sekundę.
-- `InitConsole`, `CloseConsole` i `SetVideoMode` z `interf` kompilują się i wymagają testów integracyjnych z menedżerem okien. Testy obejmują wywoływane przez nie funkcje `console`.
+- Start i zakończenie Fara używają `InitConsole` i `CloseConsole` z `interf`. `SetVideoMode` nie było testowane w działającym Farze. Testy jednostkowe obejmują wywoływane przez nie funkcje `console`.
   - `InitConsole` kończy się błędem z komunikatem, jeśli nie ma terminala, nie obsługuje on sekwencji sterujących albo nie da się odczytać jego rozmiaru lub ustawić trybu.
   - Ctrl+C to zwykły klawisz, nie ma Ctrl+Break. Sygnały przywracają terminal i od razu kończą proces, bez zwykłego zamykania Fara.
   - Początkowy tytuł nie jest znany, terminal przywraca go sam, jeśli potrafi. Ikon nie da się zmienić, więc `consoleicons` i opcje `Interface.SetIcon`, `IconIndex` i `SetAdminIcon` są tylko w Windows. `IsConsoleFullscreen` zawsze zwraca false: dotyczy sprzętowego trybu tekstowego.
@@ -184,7 +220,7 @@ Tekst, czas i oczekiwanie w Linuksie:
 - Far obsługuje wątki, muteksy, nienazwane zdarzenia, `wait_any`, `wait_all` i porównywanie binarne. Błędy wątków, muteksów, zdarzeń i oczekiwania to `std::system_error`.
 - Na `os::thread` można czekać razem ze zdarzeniami. Jest sygnalizowany, gdy jego funkcja się zakończyła, a jego obiekty `thread_local` zostały zniszczone, `join` czeka na sam wątek. `get_id` to identyfikator systemowy, ten sam co w `/proc/self/task`. Działający wątek potrzebuje dwóch deskryptorów.
 - `wait_all` resetuje zdarzenia automatyczne dopiero wtedy, gdy wszystko jest sygnalizowane jednocześnie. Jeśli dokładnie w tym momencie inny wątek przejmie jedno z nich, pozostałe są ustawiane ponownie, więc przez chwilę mogą wyglądać na zresetowane. Dwa razy ten sam uchwyt to `EINVAL`.
-- `os::mutex` jest rekurencyjny, także przez różne obiekty o tej samej nazwie. Nazwane działają między procesami tego samego użytkownika: `configdb` otwiera pod nimi bazy danych.
+- `os::mutex` jest rekurencyjny, także przez różne obiekty o tej samej nazwie. Nazwane działają między procesami tego samego użytkownika: `configdb` inicjalizuje pod nimi bazy danych.
   - Są to blokady `flock` na plikach `<nazwa>.lock` w `/run/user/<uid>/far-manager-locks`, a jeśli nie ma `/run/user/<uid>`, w `/tmp/far-manager-locks-<uid>`. System zwalnia je, gdy proces się kończy, nawet po `SIGKILL`. Nie ma odpowiednika `WAIT_ABANDONED`.
   - Środowisko (`HOME`, `XDG_*`, `TMPDIR`) nie jest używane, więc wszystkie procesy użytkownika znajdują te same pliki. Wyjątki to procesy, które widzą inny `/run/user` lub `/tmp`, np. w kontenerach, oraz chwila, gdy `/run/user/<uid>` pojawia się lub znika (pierwsze logowanie, ostatnie wylogowanie) podczas używania muteksu.
   - Katalogi i pliki muszą należeć do użytkownika i być niedostępne dla innych, dowiązania nie są śledzone. Wszystko inne to błąd, zwykle `EPERM`, bez przechodzenia na inną ścieżkę. Inny użytkownik może więc uniemożliwić blokowanie, tworząc wcześniej ten katalog w `/tmp`, ale nie może na nie wpłynąć w żaden inny sposób.
@@ -210,15 +246,17 @@ Wyrażenia regularne (`RegExp`) w Linuksie:
 - Nazwa wątku mieści do 15 bajtów UTF-8. Komunikaty diagnostyczne trafiają na standardowe wyjście błędów. Wykrywanie debuggera korzysta z `TracerPid` w `/proc/thread-self/status`.
 
 Interfejs użytkownika i ustawienia w Linuksie:
-- Dialogi, menu, pola edycji, filtry, kolorowanie plików, historia, makra, menedżer wtyczek i bazy danych kompilują się, ale część potrzebnych im plików nie jest jeszcze przeniesiona, więc niczego z tego nie da się uruchomić.
+- Dialogi, menu, pola edycji, filtry, kolorowanie plików, historia, makra, menedżer wtyczek i bazy danych są oryginalne i wlinkowane w Fara. W działającym Farze sprawdzono tylko to, co wymieniono na początku.
+- Ustawienia wtyczek i inne ustawienia hierarchiczne (`configdb`): baza jest zamykana synchronicznie, przed powrotem z wywołania. Windows zamyka ją w tle i czeka na to przez nazwane zdarzenie. Tworzenie, sprawdzanie i import bazy chroni muteks wspólny dla procesów Fara danego użytkownika. Potem równoczesny dostęp obsługuje SQLite.
 - Przy obsłudze list w oknach dialogowych i wyników makr `os::memory::is_pointer` odrzuca małe liczby i sprawdza w `/proc/self/maps`, czy adres należy do obszaru z prawem odczytu. Gdy mapa jest niedostępna, zwraca fałsz. Za istnienie obiektu właściwego typu nadal odpowiada wywołujący.
 - `KeyMacro::CallFar` obsługuje ścieżki POSIX i sygnał dźwiękowy terminala. `kbdLayout` zwraca 0, bo terminal nie udostępnia układu klawiatury. `Window.Scroll` zwraca fałsz, ponieważ historia przewijania należy do terminala.
-- Testy obejmują pola edycji, `use_forward_slashes`, `open_stream`, `copy_file` i rezerwowanie skrótów w menu. `configdb`, `fnparse`, `hilight`, `map_file`, `plugins` i `sqlitedb` są objęte kontrolą kompilacji.
+- Lista zadań odczytuje PID i nazwę z `/proc`. F2 przełącza na ścieżkę programu, jeśli jest dostępna, a Ctrl+R odświeża listę. Delete po potwierdzeniu wysyła `SIGTERM` przez `pidfd`, bez ponownego użycia numeru PID. Far nie kończy siebie ani procesu 1. Bez deskryptora procesu można tylko przeglądać wpis. Terminal nie pozwala przełączać okien.
+- Testy jednostkowe obejmują pola edycji, `use_forward_slashes`, `open_stream`, `copy_file` i rezerwowanie skrótów w menu. `configdb`, `fnparse`, `hilight`, `map_file`, `plugins` i `sqlitedb` nie są objęte natywnymi testami jednostkowymi.
 - Czas podwójnego kliknięcia to 500 ms, czyli wartość domyślna w Windows: terminale go nie udostępniają.
 - Kody klawiszy mają tylko 16 bitów na znak, więc znaki powyżej U+FFFF nie mogą być jeszcze klawiszami. W ustawieniach kolorowania plików są zapisywane w `Mark`, a dawne `MarkChar` ma wartość 0.
 - Modyfikator `S` plików listy (`!@S!`) nie zmienia `\`: jest to część nazwy.
 - Adaptery wtyczek to `Adapters/*.so`.
-- `config` jest tylko kompilowany: opcji nie da się jeszcze wczytać ani zapisać. Wartości domyślne inne niż w Windows:
+- Far wczytuje opcje (`config`) przy starcie. Ich zmiana i zapis nie były osobno testowane. Wartości domyślne inne niż w Windows:
   - `System.Executor`: `~` to `%HOME%`, `Comspec` to `%SHELL%`, `ComspecArguments` to `-c {0}`.
   - `System.QuotedSymbols` zawiera dodatkowo `$*?|<>#~"\`, tabulator i znak nowego wiersza. Nazwy są nadal tylko ujmowane w `"`, co nie wyłącza w powłoce znaków `$`, `` ` ``, `"` i `\`.
   - Grupa masek `exec` to `*.sh,*.run,*.appimage`. Prawo do wykonywania nie jest brane pod uwagę.
@@ -235,21 +273,21 @@ Wtyczki w Linuksie. Polecenia należy uruchamiać w katalogu `plugins`:
 | `make -f makefile_all_gcc_linux clean` | Usuwa pliki utworzone przez tę kompilację. Wszystko inne w katalogach wynikowych pozostaje. |
 
 - Nazwy, źródła, pliki `.def` i dokumentacja pochodzą z oryginalnego `makefile_gcc` każdej wtyczki. Jedna wtyczka: `make -C align -f ../makefile_gcc_linux`. Wyniki trafiają do `<wtyczka>/Release.64.linux.gcc`.
-- Budują się, 10 z 16: `align`, `autowrap`, `brackets`, `compare`, `drawline`, `editcase`, `filecase`, `hlfviewer`, `samefolder`, `tmppanel`. Nie ma jeszcze Fara dla Linuksa, w którym można je uruchomić. `compare`, `filecase`, `hlfviewer` i `tmppanel` są testowane na prawdziwych plikach przez eksportowane funkcje, ale z hostem testowym (`common/posix/plugin_test_host.hpp`). W pozostałych poza ładowaniem i metadanymi nic nie było testowane.
+- Budują się, 10 z 16: `align`, `autowrap`, `brackets`, `compare`, `drawline`, `editcase`, `filecase`, `hlfviewer`, `samefolder`, `tmppanel`. `compare`, `filecase`, `hlfviewer` i `tmppanel` są testowane na prawdziwych plikach przez eksportowane funkcje, ale z hostem testowym (`common/posix/plugin_test_host.hpp`). W pozostałych poza ładowaniem i metadanymi nic nie było testowane. W działającym Farze sprawdzono tylko otwarcie okna `compare`.
 - `compare` rozróżnia wielkość liter. Przy porównywaniu zawartości odczytuje cele dowiązań symbolicznych i nie wchodzi do wskazywanych katalogów. Urządzenia i potoki zgłasza jako błąd otwarcia. Po zmianie kolejności nazw w panelu pomija zaznaczanie wyników. Nie zmienia tytułu terminala.
-- W Linuksie `AdvControl(ACTL_CHECKESCAPE)` wywołuje `CheckForEscSilent()` w Farze. Sprawdza jedno zdarzenie wejściowe i sygnalizuje Esc, Break lub zamykanie Fara. Test wtyczki symuluje odpowiedź hosta. Pełne sprawdzenie wymaga uruchomienia Fara.
+- W Linuksie `AdvControl(ACTL_CHECKESCAPE)` wywołuje `CheckForEscSilent()` w Farze. Sprawdza jedno zdarzenie wejściowe i sygnalizuje Esc, Break lub zamykanie Fara. Test wtyczki symuluje odpowiedź hosta. Przerywanie operacji przez Esc nie było testowane w działającym Farze.
 - `plugapi.cpp` kompiluje się w Linuksie. `os::fs::create_file` pomija flagi współdzielenia plików z Windows. W Linuksie `RegExpControl` nie zapisuje jeszcze błędów wyrażeń regularnych w dzienniku.
 - `filecase`: nic nigdy nie jest nadpisywane. Jeśli nowa nazwa już istnieje albo system plików nie obsługuje `RENAME_NOREPLACE`, element bez komunikatu zachowuje nazwę. Najprawdopodobniej dotyczy to każdej zmiany wielkości liter w systemach plików, które jej nie rozróżniają, np. FAT (nietestowane). Nazwy dowiązań są zmieniane, ale ich cele nie są odwiedzane. `\` i kropka na końcu są częścią nazwy.
 - `hlfviewer`: w `%NAZWA%` w wierszu poleceń wielkość liter ma znaczenie. Plik tymczasowy na niezapisany tekst jest w UTF-8 i może go czytać tylko użytkownik.
 - `tmppanel`: listy są w UTF-8 lub UTF-16 ze znacznikiem kolejności bajtów. Bez znacznika bajty są odczytywane jako natywne nazwy plików, także gdy nie są poprawnym UTF-8. Zapis używa UTF-8 lub UTF-16LE ze znacznikiem. Lista nie może zawierać nazwy z CR lub LF. Polecenie po `<` wykonuje `/bin/sh`, a wtyczka przechwytuje standardowe wyjście i błędy. Do otwarcia pliku z menu potrzebny jest `xdg-open`.
-- Katalog wynikowy jest stały. Dozwolone zmienne w wierszu poleceń: `CC`, `CXX`, `GCC_PREFIX`, `DEBUG`, `USERC`, `USERCPP`. Wszystkie inne są błędem, podobnie jak `-e`, `-i` i `-t`.
+- Katalog wynikowy jest stały. Dozwolone zmienne w wierszu poleceń: `CC`, `CXX`, `GCC_PREFIX`, `DEBUG`, `USERC`, `USERCPP`, `INSTALL_DIR` (ścieżka bezwzględna, tylko dla celu `install`). Wszystkie inne są błędem, podobnie jak `-e`, `-i` i `-t`.
 - Nieprzeniesione, 6 z 16: `arclite`, `emenu`, `farcmds`, `luamacro`, `network`, `proclist`.
 - `plugins/common/posix/windows.h` zawiera tylko typy i funkcje tekstowe używane przez przeniesione wtyczki. Zakaz zaślepek obowiązuje także tam. Porównywanie jest binarne, nie językowe.
 - Nazwy plików należy konwertować przez `plugins/common/posix/native_name.hpp`: zasady są takie same jak w `os::fs`, także dla nazw niebędących UTF-8.
 - Linkowanie z `-z defs`: użycie nieprzeniesionego API jest błędem kompilacji lub linkowania.
 
 Ładowanie wtyczek (`plclass`, `os::rtdl`) w Linuksie:
-- To oryginalna `native_plugin_factory`. Kompiluje się, ale nie da się jej zlinkować ani uruchomić, dopóki nie zostanie przeniesiony interfejs użytkownika. Testy obejmują to, co wywołuje: na 10 powyższych wtyczkach znajdują eksporty, ładują oryginalny `native_plugin_module`, pobierają funkcje, wywołują `GetGlobalInfoW` i wyładowują moduł. `SetStartupInfoW` i wszystko, co następuje po nim, nie było testowane w Farze.
+- To oryginalna `native_plugin_factory`. Testy obejmują to, co wywołuje: na 10 powyższych wtyczkach znajdują eksporty, ładują oryginalny `native_plugin_module`, pobierają funkcje, wywołują `GetGlobalInfoW` i wyładowują moduł. Dalsze kroki, od `SetStartupInfoW`, sprawdzono w działającym Farze tylko przez otwarcie okna `compare`.
 - Linux nie ładuje wtyczek OEM z Far 1.x. Opcja `-u` dotycząca ich ustawień w rejestrze jest dostępna tylko w Windows.
 - Wtyczka to plik `*.so` (wielkość liter ma znaczenie), który eksportuje `GetGlobalInfoW`. Tak jak w Windows, wyszukiwanie tylko czyta plik (`os::rtdl::find_export`, libelf): niczego nie ładuje ani nie wykonuje. Programy, biblioteki dla innych architektur, biblioteki bez nagłówków sekcji, potoki i urządzenia nie są wtyczkami. Przyczyna trafia do logu.
 - Moduły są ładowane z `RTLD_NOW | RTLD_LOCAL`: brak zależności lub symbolu to błąd z tekstem z `dlerror`. Zależności nie są szukane w katalogu wtyczki, należy użyć `RUNPATH` z `$ORIGIN`.
@@ -271,10 +309,10 @@ Wyjątki i awarie (`exception_handler`) w Linuksie:
 - Testy wykonują każdą awarię w procesie potomnym z wyłączonymi zrzutami core. Okno dialogowe wyjątku nie jest testowane. `exception_handler_test.cpp` jest tylko kompilowany: jego test wymaga oryginalnej klasy `Plugin` i `unhandled_exception_filter`, a one całego interfejsu użytkownika.
 
 Uruchamianie (`main.cpp`) w Linuksie:
-- Kompiluje się, ale nie da się go jeszcze zlinkować ani uruchomić: duża część wywoływanego kodu jest w nieprzeniesionych plikach, np. `interf`.
+- To oryginalny punkt wejścia programu `Far`. Start z panelami i zakończenie przez F10 sprawdzono w działającym Farze.
 - Argumenty są czytane z `/proc/self/cmdline`: mogą być potrzebne jeszcze przed `main()`.
 - Tylko `-` rozpoczyna przełącznik: `/` rozpoczyna ścieżkę. Nazwy zaczynające się od `-` należy podawać jako `./-nazwa`.
-- Domyślny profil: `$XDG_CONFIG_HOME/Far Manager/Profile` (`~/.config`), profil lokalny: `$XDG_STATE_HOME/Far Manager/Profile` (`~/.local/state`). Brakujące katalogi są tworzone z domyślnymi uprawnieniami (`umask`), a nie z zalecanymi przez specyfikację XDG 0700. Testy tworzą je tak samo jak `InitProfile`, ale samego `InitProfile` nie da się jeszcze uruchomić.
+- Domyślny profil: `$XDG_CONFIG_HOME/Far Manager/Profile` (`~/.config`), profil lokalny: `$XDG_STATE_HOME/Far Manager/Profile` (`~/.local/state`). Brakujące katalogi są tworzone z domyślnymi uprawnieniami (`umask`), a nie z zalecanymi przez specyfikację XDG 0700. Testy jednostkowe tworzą je tak samo jak `InitProfile`, ale nie uruchamiają samego `InitProfile`.
 - `%NAZWA%` jest rozwijana tak samo jak w Windows, ale wielkość liter w nazwach ma znaczenie.
 - Nie dotyczy, tylko Windows: SEH i vectored handlers, raporty CRT i obsługa jego nieprawidłowych parametrów, `SetErrorMode`, low-fragmentation heap, `RegisterApplicationRestart`, `SetConsoleKeyShortcuts`.
 - `exception.cpp` używa dziennika i śladów stosu. W Linuksie błędy systemowe pochodzą z `errno`. `new_handler` obsługuje nieudane alokacje C++ przez `std::set_new_handler`. Na terminalu Enter ponawia próbę, Esc odmawia (w trybie kanonicznym wymaga Enter). Bez terminala zgłaszane jest `std::bad_alloc`. Nie obejmuje `malloc`.
@@ -287,7 +325,7 @@ Uruchamianie (`main.cpp`) w Linuksie:
 
 ### Dziennik (`log`) w Linuksie
 
-- Far zachowuje poziomy dziennika, filtrowanie, tryby `sync` i `async` oraz możliwość łączenia kilku wyjść. Nazwy zmiennych środowiskowych zawierają kropki, dlatego w Bashu użyj `env` zamiast `export`. Poniższe polecenie będzie można uruchomić po zakończeniu portu i zbudowaniu programu `./Far`.
+- Far zachowuje poziomy dziennika, filtrowanie, tryby `sync` i `async` oraz możliwość łączenia kilku wyjść. Nazwy zmiennych środowiskowych zawierają kropki, dlatego w Bashu użyj `env` zamiast `export`. Poniższe polecenie uruchom w katalogu z programem `Far`.
 
   ```sh
   env far.log.sink=file far.log.level=debug far.log.sink.file.path=/tmp ./Far
@@ -307,6 +345,7 @@ Uruchamianie (`main.cpp`) w Linuksie:
 ### Powiadomienia systemowe i zmiany w katalogach w Linuksie
 
 - Oryginalna kolejka komunikatów wybudza pętlę obsługi wejścia. Zmiany w `/proc/self/mountinfo` sygnalizują potrzebę ponownego odczytu listy montowań. Zmiany w `/etc/localtime` i `/etc/locale.conf` wykrywane przez inotify unieważniają pamięć podręczną ustawień regionalnych Fara. Proces zachowuje bieżące ustawienia regionalne i odziedziczone środowisko.
+- Panel informacji pokazuje nazwę komputera, użytkownika według efektywnego UID, bieżący punkt montowania i pamięć fizyczną z `/proc/meminfo` (MemTotal i MemAvailable). Po włączeniu informacji o zasilaniu odczytuje `/sys/class/power_supply` i pokazuje osobno każdą baterię systemową. Pozostały czas pracy pojawia się tylko wtedy, gdy podaje go sterownik.
 - Powiadomienia o zasilaniu trafiają do aktywnych odbiorców po zdarzeniach `power_supply` z jądra. Far nie odpytuje okresowo baterii. Jeśli kontener blokuje jedno ze źródeł, pozostałe nadal działają.
 - `FileSystemWatcher` obserwuje przez inotify jeden katalog i jego bezpośrednią zawartość. Łączy zwykłe zmiany w najwyżej jedno żądanie odświeżenia na sekundę. Przeniesienie, usunięcie lub odmontowanie katalogu albo przepełnienie kolejki przerywa obserwację i od razu wywołuje żądanie odświeżenia. Podczas odświeżania `restart_if_needed()` ponawia próbę obserwacji pod pierwotną ścieżką.
 

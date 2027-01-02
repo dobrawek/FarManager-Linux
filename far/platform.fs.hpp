@@ -690,6 +690,14 @@ namespace os::fs
 	[[nodiscard]]
 	bool copy_file(string_view ExistingFileName, string_view NewFileName, progress_routine ProgressRoutine, DWORD CopyFlags);
 
+#ifndef _WIN32
+	// Panel operations never follow a destination symlink. The original
+	// four-argument overload retains its follow-target semantics.
+	enum class copy_disposition { follow_target, create, replace, append };
+	[[nodiscard]]
+	bool copy_file(string_view ExistingFileName, string_view NewFileName, progress_routine ProgressRoutine, copy_disposition Disposition);
+#endif
+
 	[[nodiscard]]
 	bool move_file(string_view ExistingFileName, string_view NewFileName, DWORD Flags = 0);
 

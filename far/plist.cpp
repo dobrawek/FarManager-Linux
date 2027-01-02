@@ -53,13 +53,27 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // Platform:
 #include "platform.hpp"
 #include "platform.imports.hpp"
+#ifdef _WIN32
 #include "platform.process.hpp"
+#endif
 
 // Common:
 #include "common/scope_exit.hpp"
 
 // External:
 #include "format.hpp"
+#ifndef _WIN32
+#include "platform.fs.hpp"
+#include <charconv>
+#include <filesystem>
+#include <fstream>
+#include <poll.h>
+extern "C"
+{
+#include <sys/pidfd.h>
+}
+#include <signal.h>
+#endif
 
 //----------------------------------------------------------------------------
 
@@ -67,9 +81,14 @@ struct menu_data
 {
 	string Title;
 	DWORD Pid;
+#ifdef _WIN32
 	HWND Hwnd;
+#else
+	std::shared_ptr<os::fs::detail::file_descriptor> Process;
+#endif
 };
 
+#ifdef _WIN32
 struct ProcInfo
 {
 	struct proc_item
@@ -169,6 +188,106 @@ static void AddMenuItem(HWND const Window, DWORD const Pid, size_t const PidWidt
 	Menu->AddItem(NewItem);
 }
 
+#else
+static std::optional<pid_t> process_id(std::string_view Name)
+{
+	pid_t Pid{};
+	const auto End = Name.data() + Name.size();
+	const auto Result = std::from_chars(Name.data(), End, Pid);
+	if (Result.ec != std::errc{} || Result.ptr != End || Pid <= 0)
+		return {};
+
+	return Pid;
+}
+
+static string process_title(const std::filesystem::path& Directory, bool ShowImage)
+{
+	std::string Name;
+	if (ShowImage)
+	{
+		std::error_code Error;
+		Name = std::filesystem::read_symlink(Directory / "exe", Error).native();
+	}
+
+	if (Name.empty())
+	{
+		std::ifstream Comm(Directory / "comm", std::ios::binary);
+		Name.assign(std::istreambuf_iterator<char>(Comm), {});
+		if (Name.ends_with('\n'))
+			Name.pop_back();
+	}
+
+	// Process names can contain control characters, including ESC.
+	for (auto& Char: Name)
+	{
+		if (static_cast<unsigned char>(Char) < 32 || Char == 127)
+			Char = '?';
+	}
+	auto Title = os::fs::from_native(Name);
+	for (auto& Char: Title)
+	{
+		if (Char >= 0x80 && Char <= 0x9f)
+			Char = L'?';
+	}
+	return Title;
+}
+
+static bool process_alive(int Descriptor)
+{
+	pollfd Poll{ Descriptor, POLLIN, 0 };
+	const auto Result = poll(&Poll, 1, 0);
+	if (Result > 0)
+		errno = ESRCH;
+	return Result == 0;
+}
+
+static bool enumerate_processes(std::vector<menu_data>& Items, bool ShowImage)
+{
+	std::error_code Error;
+	for (std::filesystem::directory_iterator i("/proc", Error), End; !Error && i != End; i.increment(Error))
+	{
+		const auto Pid = process_id(i->path().filename().native());
+		if (!Pid)
+			continue;
+
+		// Pin the identity before reading the title. Never signal a numeric PID:
+		// it could be reused while the confirmation dialog is open.
+		auto Process = std::make_shared<os::fs::detail::file_descriptor>(pidfd_open(*Pid, 0));
+		if (!*Process && errno == ESRCH)
+			continue;
+
+		auto Title = process_title(i->path(), ShowImage);
+		if (Title.empty() || (*Process && !process_alive(Process->native_handle())))
+			continue;
+
+		Items.emplace_back(std::move(Title), static_cast<DWORD>(*Pid), std::move(Process));
+	}
+	if (Error)
+		return false;
+
+	std::ranges::sort(Items, {}, &menu_data::Pid);
+	return true;
+}
+
+static bool terminate_process(menu_data const& Item)
+{
+	if (Item.Pid == os::get_current_process_id() || Item.Pid == 1)
+	{
+		errno = EPERM;
+		return false;
+	}
+
+	if (!Item.Process || !*Item.Process)
+	{
+		errno = ENOTSUP;
+		return false;
+	}
+
+	const auto Descriptor = Item.Process->native_handle();
+	return process_alive(Descriptor) && pidfd_send_signal(Descriptor, SIGTERM, nullptr, 0) == 0;
+}
+#endif
+
 void ShowProcessList()
 {
 	static bool Active = false;
@@ -182,14 +301,17 @@ void ShowProcessList()
 	ProcList->SetPosition({ -1, -1, 0, 0 });
 	bool ShowImage = false;
 
+#ifdef _WIN32
 	ProcInfo Info;
 	Info.Windows.reserve(128);
+#endif
 
 	const auto FillProcList = [&]
 	{
 		SCOPED_ACTION(Dialog::suppress_redraw)(ProcList.get());
 
 		ProcList->clear();
+#ifdef _WIN32
 		Info.Windows.clear();
 
 		if (!EnumWindows(EnumWindowsProc, std::bit_cast<LPARAM>(&Info)))
@@ -206,6 +328,20 @@ void ShowProcessList()
 			AddMenuItem(i.Window, i.Pid, PidWidth, ShowImage, ProcList);
 		}
 
+#else
+		std::vector<menu_data> Items;
+		if (!enumerate_processes(Items, ShowImage))
+			return false;
+
+		const auto PidWidth = Items.empty()? 1uz : str(Items.back().Pid).size();
+		for (auto& Item: Items)
+		{
+			const auto Self = Item.Pid == os::get_current_process_id();
+			menu_item_ex NewItem{ far::format(L"{:{}} {} {}"sv, Item.Pid, PidWidth, BoxSymbols[BS_V1], Item.Title), Self? MIF_CHECKED : MIF_NONE };
+			NewItem.ComplexUserData = std::move(Item);
+			ProcList->AddItem(NewItem);
+		}
+#endif
 		return true;
 	};
 
@@ -234,12 +370,20 @@ void ShowProcessList()
 						msg(lng::MKillProcessTitle),
 						{
 							msg(lng::MAskKillProcess),
+#ifdef _WIN32
 							MenuData->Title,
+#else
+							far::format(L"{}: {}"sv, MenuData->Pid, MenuData->Title),
+#endif
 							msg(lng::MKillProcessWarning)
 						},
 						{ lng::MKillProcessKill, lng::MCancel }) == message_result::first_button)
 					{
+#ifdef _WIN32
 						if (!os::process::terminate_other(MenuData->Pid))
+#else
+						if (!terminate_process(*MenuData))
+#endif
 						{
 							const auto ErrorState = os::last_error();
 
@@ -285,6 +429,7 @@ void ShowProcessList()
 		return KeyProcessed;
 	});
 
+#ifdef _WIN32
 	if (ProcList->GetExitCode() < 0)
 		return;
 
@@ -293,8 +438,10 @@ void ShowProcessList()
 		return;
 
 	SwitchToWindow(MenuData->Hwnd);
+#endif
 }
 
+#ifdef _WIN32
 void SwitchToWindow(HWND Window)
 {
 	SetForegroundWindow(Window);
@@ -302,3 +449,40 @@ void SwitchToWindow(HWND Window)
 	if (IsIconic(Window))
 		ShowWindowAsync(Window, SW_RESTORE);
 }
+
+#endif
+
+#if defined(ENABLE_TESTS) && !defined(_WIN32)
+#include "testing.hpp"
+
+TEST_CASE("plist.posix.pid")
+{
+	REQUIRE(process_id("123"sv) == 123);
+	for (const auto Invalid: { ""sv, "0"sv, "-1"sv, "1x"sv, "999999999999999999"sv })
+		REQUIRE_FALSE(process_id(Invalid));
+}
+
+TEST_CASE("plist.posix.title")
+{
+	string Temp;
+	REQUIRE(os::fs::GetTempPath(Temp));
+	auto Directory = os::fs::to_native(Temp + L"far-plist-XXXXXX");
+	REQUIRE(mkdtemp(Directory.data()));
+	SCOPE_EXIT{ std::filesystem::remove_all(Directory); };
+	std::ofstream(Directory + "/comm") << "test\x1b\nname\n";
+	REQUIRE(process_title(Directory, false) == L"test??name");
+	REQUIRE(process_title(Directory, true) == L"test??name");
+	std::filesystem::create_symlink("/bin/example", Directory + "/exe");
+	REQUIRE(process_title(Directory, true) == L"/bin/example");
+}
+
+TEST_CASE("plist.posix.stale")
+{
+	int Pipe[2];
+	REQUIRE(pipe(Pipe) == 0);
+	os::fs::detail::file_descriptor Read(Pipe[0]);
+	REQUIRE(close(Pipe[1]) == 0);
+	REQUIRE_FALSE(process_alive(Read.native_handle()));
+	REQUIRE(errno == ESRCH);
+}
+#endif

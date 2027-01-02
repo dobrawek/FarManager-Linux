@@ -67,9 +67,18 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // External:
 #include "format.hpp"
+#ifndef _WIN32
+#include "cvtname.hpp"
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 //----------------------------------------------------------------------------
 
+#ifdef _WIN32
 static void AddToPrintersMenu(VMenu2 *PrinterList, std::span<PRINTER_INFO_4 const> const Printers)
 {
 	string strDefaultPrinter;
@@ -99,6 +108,179 @@ static void AddToPrintersMenu(VMenu2 *PrinterList, std::span<PRINTER_INFO_4 cons
 		PrinterList->SetSelectPos(0, 1);
 }
 
+#else
+
+static bool run_print_command(char* const* Args, int Input, std::string* Output)
+{
+	posix_spawn_file_actions_t Actions;
+	if (const auto Error = posix_spawn_file_actions_init(&Actions))
+	{
+		errno = Error;
+		return false;
+	}
+	SCOPE_EXIT{ posix_spawn_file_actions_destroy(&Actions); };
+
+	int Pipe[2]{ -1, -1 };
+	if (Output && pipe2(Pipe, O_CLOEXEC))
+		return false;
+
+	os::fs::detail::file_descriptor Read(Pipe[0]), Write(Pipe[1]);
+	const auto Redirect = [&](int Destination, int Source)
+	{
+		return Source == -1?
+			posix_spawn_file_actions_addopen(&Actions, Destination, "/dev/null", Destination == STDIN_FILENO? O_RDONLY : O_WRONLY, 0) :
+			posix_spawn_file_actions_adddup2(&Actions, Source, Destination);
+	};
+
+	for (const auto& [Destination, Source]: { std::pair{ STDIN_FILENO, Input }, std::pair{ STDOUT_FILENO, Pipe[1] }, std::pair{ STDERR_FILENO, -1 } })
+	{
+		if (const auto Error = Redirect(Destination, Source))
+		{
+			errno = Error;
+			return false;
+		}
+	}
+
+	if (const auto Error = posix_spawn_file_actions_addclosefrom_np(&Actions, 3))
+	{
+		errno = Error;
+		return false;
+	}
+
+	pid_t Child;
+	if (const auto Error = posix_spawnp(&Child, Args[0], &Actions, nullptr, Args, environ))
+	{
+		errno = Error;
+		return false;
+	}
+	Write.close();
+
+	int Status{};
+	const auto Wait = [&]
+	{
+		Read.close();
+		int Result;
+		do
+			Result = waitpid(Child, &Status, 0);
+		while (Result < 0 && errno == EINTR);
+
+		return Result == Child;
+	};
+	SCOPE_FAIL{ Wait(); };
+
+	int ReadError{};
+	if (Output)
+	{
+		char Buffer[4096];
+		for (;;)
+		{
+			const auto Size = read(Read.native_handle(), Buffer, sizeof(Buffer));
+			if (!Size)
+				break;
+			if (Size < 0)
+			{
+				if (errno == EINTR)
+					continue;
+				ReadError = errno;
+				break;
+			}
+			if (Output->size() + static_cast<size_t>(Size) > 1024 * 1024)
+			{
+				ReadError = EOVERFLOW;
+				break;
+			}
+			Output->append(Buffer, static_cast<size_t>(Size));
+		}
+	}
+
+	if (!Wait())
+		return false;
+
+	if (ReadError || !WIFEXITED(Status) || WEXITSTATUS(Status))
+	{
+		errno = ReadError? ReadError : EIO;
+		return false;
+	}
+	return true;
+}
+
+static std::vector<string> parse_printers(std::string_view Output)
+{
+	std::vector<string> Result;
+	while (!Output.empty())
+	{
+		const auto End = Output.find('\n');
+		auto Name = Output.substr(0, End);
+		if (Name.ends_with('\r'))
+			Name.remove_suffix(1);
+
+		if (!Name.empty() && !Name.starts_with('-') && !Name.contains('/') &&
+			std::ranges::none_of(Name, [](unsigned char Char){ return Char <= 32 || Char == 127; }))
+		{
+			const auto Value = os::fs::from_native(Name);
+			if (!std::ranges::contains(Result, Value))
+				Result.emplace_back(Value);
+		}
+
+		if (End == Output.npos)
+			break;
+		Output.remove_prefix(End + 1);
+	}
+	return Result;
+}
+
+static void AddToPrintersMenu(VMenu2* PrinterList, std::span<const string> Printers)
+{
+	char Command[] = "lpstat", Option[] = "-d";
+	char* Args[]{ Command, Option, nullptr };
+	std::string Output;
+	string Default;
+	if (run_print_command(Args, -1, &Output))
+	{
+		if (const auto Pos = Output.find(": "); Pos != Output.npos)
+		{
+			const auto Names = parse_printers(std::string_view(Output).substr(Pos + 2));
+			if (!Names.empty())
+				Default = Names.front();
+		}
+	}
+
+	for (const auto& Printer: Printers)
+	{
+		menu_item_ex Item{ Printer };
+		Item.set_check(Printer == Default);
+		Item.set_select(Printer == Default);
+		Item.ComplexUserData = Printer;
+		PrinterList->AddItem(Item);
+	}
+	if (!std::ranges::contains(Printers, Default))
+		PrinterList->SetSelectPos(0, 1);
+}
+
+static bool print_file(string_view Name, string_view Printer)
+{
+	const auto Path = os::fs::to_native(ConvertNameToFull(Name));
+	os::fs::detail::file_descriptor File(open(Path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK));
+	if (!File)
+		return false;
+
+	struct stat Status;
+	if (fstat(File.native_handle(), &Status))
+		return false;
+
+	if (!S_ISREG(Status.st_mode))
+	{
+		errno = EINVAL;
+		return false;
+	}
+
+	auto Destination = os::fs::to_native(Printer);
+	char Command[] = "lp", Silent[] = "-s", Option[] = "-d";
+	char* Args[]{ Command, Silent, Option, Destination.data(), nullptr };
+	return run_print_command(Args, File.native_handle(), nullptr);
+}
+#endif
+
 void PrintFiles(FileList* SrcPanel)
 {
 	try
@@ -116,6 +298,7 @@ void PrintFiles(FileList* SrcPanel)
 		if (DirsCount == SelCount)
 			return;
 
+#ifdef _WIN32
 #define PRINTER_INFO_LEVEL 4
 #define PRINTER_INFO(n) CONCATENATE(PRINTER_INFO_, n)
 
@@ -145,6 +328,18 @@ void PrintFiles(FileList* SrcPanel)
 		if (!PrintersCount)
 			return;
 
+#else
+		char Command[] = "lpstat", Option[] = "-e";
+		char* Args[]{ Command, Option, nullptr };
+		std::string Output;
+		if (!run_print_command(Args, -1, &Output))
+			throw far_exception(msg(lng::MCannotEnumeratePrinters));
+
+		const auto Printers = parse_printers(Output);
+		if (Printers.empty())
+			return;
+#endif
+
 		string strPrinterName;
 
 		{
@@ -165,7 +360,11 @@ void PrintFiles(FileList* SrcPanel)
 			const auto PrinterList = VMenu2::create(strTitle, {}, ScrY - 4);
 			PrinterList->SetMenuFlags(VMENU_WRAPMODE | VMENU_SHOWAMPERSAND);
 			PrinterList->SetPosition({ -1, -1, 0, 0 });
+#ifdef _WIN32
 			AddToPrintersMenu(PrinterList.get(), { pi.data(), PrintersCount });
+#else
+			AddToPrintersMenu(PrinterList.get(), Printers);
+#endif
 
 			if (PrinterList->Run() < 0)
 				return;
@@ -173,11 +372,13 @@ void PrintFiles(FileList* SrcPanel)
 			strPrinterName = *PrinterList->GetComplexUserDataPtr<string>();
 		}
 
+#ifdef _WIN32
 		os::printer_handle Printer;
 
 		if (!OpenPrinter(UNSAFE_CSTR(strPrinterName), std::out_ptr(Printer), nullptr))
 			throw far_exception(msg(lng::MCannotOpenPrinter));
 
+#endif
 		SCOPED_ACTION(SaveScreen);
 
 		single_progress const Progress(msg(lng::MPrintTitle), {}, 0);
@@ -251,6 +452,7 @@ void PrintFiles(FileList* SrcPanel)
 
 			try
 			{
+#ifdef _WIN32
 				const os::fs::file SrcFile(FileName, FILE_READ_DATA, os::fs::file_share_all, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN);
 				if (!SrcFile)
 					throw far_exception(L"Cannot open the file"sv);
@@ -278,6 +480,10 @@ void PrintFiles(FileList* SrcPanel)
 						throw far_exception(L"WritePrinter error"sv);
 				}
 
+#else
+				if (!print_file(FileName, strPrinterName))
+					throw far_exception(msg(lng::MCannotPrint));
+#endif
 				SrcPanel->ClearLastGetSelection();
 			}
 			catch (std::exception const& e)
@@ -303,3 +509,15 @@ void PrintFiles(FileList* SrcPanel)
 
 	SrcPanel->Redraw();
 }
+
+#if defined(ENABLE_TESTS) && !defined(_WIN32)
+#include "testing.hpp"
+
+TEST_CASE("print.posix.printers")
+{
+	const auto Names = parse_printers("laser\nphoto\r\nlaser\n\n-bad\ninvalid name\nbad/queue\nlast"sv);
+	REQUIRE(Names == std::vector<string>{ L"laser", L"photo", L"last" });
+	REQUIRE(parse_printers({}).empty());
+	REQUIRE(parse_printers("invalid\0name\n"sv).empty());
+}
+#endif

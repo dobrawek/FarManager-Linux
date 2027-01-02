@@ -46,6 +46,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 //----------------------------------------------------------------------------
 
 void ShowProcessList();
+#ifdef _WIN32
 void SwitchToWindow(HWND Window);
+#endif
 
 #endif // PLIST_HPP_BBF31143_FD8F_4358_9884_8909B050A576

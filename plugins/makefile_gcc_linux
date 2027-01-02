@@ -11,7 +11,7 @@ native:
 
 # Command line variables win over the makefiles and are inherited from the parent make.
 # Most of them would silently redirect the output or drop the required flags, so only the known ones are accepted.
-ALLOWED_ARGS := CC CXX GCC_PREFIX DEBUG USERC USERCPP
+ALLOWED_ARGS := CC CXX GCC_PREFIX DEBUG USERC USERCPP INSTALL_DIR
 UNKNOWN_ARGS := $(filter-out $(ALLOWED_ARGS),$(foreach i,$(.VARIABLES),$(if $(filter command,$(firstword $(origin $(i)))),$(i))))
 ifneq (,$(strip $(UNKNOWN_ARGS)))
 $(error Unsupported command line variables: $(strip $(UNKNOWN_ARGS)). Supported: $(ALLOWED_ARGS))
@@ -130,6 +130,15 @@ $(SO): $(OBJS) $(VERSION_SCRIPT)
 $(DSTDOCS): | $(SO)
 
 native: $(SO) $(DSTDOCS)
+
+# Copy the plugin with its docs to INSTALL_DIR/<name>.
+# "install" replaces the files instead of rewriting them: a running Far can have the old library loaded.
+.PHONY: install
+install: native
+	$(if $(and $(filter command,$(origin INSTALL_DIR)),$(filter /%,$(INSTALL_DIR))),,$(error "install" requires INSTALL_DIR=<absolute path>))
+	install -d "$(INSTALL_DIR)/$(NAME)"
+	install -m 755 $(SO) "$(INSTALL_DIR)/$(NAME)"
+	$(if $(DSTDOCS),install -m 644 $(DSTDOCS) "$(INSTALL_DIR)/$(NAME)")
 
 # The expected metadata comes from version.hpp and guid.hpp in the current directory.
 # Only after the plugin itself is linked: errors in the test must not obscure the errors in the plugin.

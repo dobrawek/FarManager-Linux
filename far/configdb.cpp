@@ -217,6 +217,7 @@ private:
 };
 
 
+#ifdef _WIN32
 class async_delete_impl: virtual public async_delete
 {
 protected:
@@ -246,6 +247,7 @@ protected:
 private:
 	os::event m_AsyncDone;
 };
+#endif
 
 
 namespace
@@ -552,14 +554,29 @@ private:
 	const char* GetKeyName() const override {return "localconfig";}
 };
 
-class HierarchicalConfigDb: public async_delete_impl, public HierarchicalConfig, public sqlite_boilerplate
+class HierarchicalConfigDb:
+#ifdef _WIN32
+	public async_delete_impl,
+#endif
+	public HierarchicalConfig, public sqlite_boilerplate
 {
 public:
 	explicit HierarchicalConfigDb(string_view const DbName):
+#ifdef _WIN32
 		async_delete_impl(os::make_name<os::event>(DbName, PointToName(DbName))),
+#endif
 		sqlite_boilerplate(&HierarchicalConfigDb::Initialise, DbName)
 	{
 	}
+
+#ifndef _WIN32
+	// Close the connection before returning to the caller. There is no
+	// background deletion to wait for when the same database is reopened.
+	void finish() override
+	{
+		delete this;
+	}
+#endif
 
 protected:
 	virtual void SerializeBlob(std::string_view /*Name*/, bytes_view const Blob, tinyxml::XMLElement& e) const
@@ -2773,6 +2790,13 @@ template<class T>
 HierarchicalConfigUniquePtr config_provider::CreateHierarchicalConfig(dbcheck DbId, string_view const DbName, const char* ImportNodeName, bool Local, bool IsPlugin, bool UseFallback)
 {
 	const auto FullName = GetDatabasePath(DbName, Local);
+
+#ifndef _WIN32
+	// Like CreateDatabase, serialize initialisation and import across Far
+	// instances. SQLite handles concurrent operations on open connections.
+	os::mutex m(os::make_name<os::mutex>(Local? Global->Opt->LocalProfilePath : Global->Opt->ProfilePath, DbName));
+	SCOPED_ACTION(std::scoped_lock)(m);
+#endif
 
 	auto Database = UseFallback? CreateWithFallback<T>(FullName) : std::make_unique<T>(FullName);
 

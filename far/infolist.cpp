@@ -80,6 +80,119 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 //----------------------------------------------------------------------------
 
+#ifndef _WIN32
+#include <charconv>
+#include <filesystem>
+#include <fstream>
+#include <pwd.h>
+#include <unistd.h>
+
+namespace
+{
+	string effective_user()
+	{
+		const auto Id = geteuid();
+		passwd Data{}, *User{};
+		for (std::vector<char> Buffer(1024);; Buffer.resize(Buffer.size() * 2))
+		{
+			const auto Error = getpwuid_r(Id, &Data, Buffer.data(), Buffer.size(), &User);
+			if (Error != ERANGE)
+				return !Error && User? os::fs::from_native(User->pw_name) : str(Id);
+		}
+	}
+
+	struct memory_info
+	{
+		uint64_t Total, Available;
+	};
+
+	std::optional<memory_info> read_memory(std::istream& Input)
+	{
+		memory_info Result{ 0, UINT64_MAX };
+		for (std::string Line; std::getline(Input, Line);)
+		{
+			const auto Total = Line.starts_with("MemTotal:");
+			if (!Total && !Line.starts_with("MemAvailable:"))
+				continue;
+
+			const auto Start = Line.find_first_not_of(" \t", Line.find(':') + 1);
+			if (Start == Line.npos)
+				return {};
+			uint64_t Value;
+			const auto End = Line.data() + Line.size();
+			const auto [Ptr, Error] = std::from_chars(Line.data() + Start, End, Value);
+			if (Error != std::errc{} || std::string_view(Ptr, End) != " kB"sv || Value > UINT64_MAX / 1024)
+				return {};
+			(Total? Result.Total : Result.Available) = Value * 1024;
+			if (Result.Total && Result.Available <= Result.Total)
+				return Result;
+		}
+		return {};
+	}
+
+	struct battery
+	{
+		string Name;
+		std::optional<unsigned> Capacity, Seconds;
+		bool Charging;
+	};
+
+	struct power_info
+	{
+		std::optional<bool> Online;
+		std::vector<battery> Batteries;
+		bool Complete{};
+	};
+
+	power_info read_power(std::filesystem::path const& Root)
+	{
+		power_info Result;
+		std::error_code Error;
+		bool Unknown = false;
+		for (std::filesystem::directory_iterator i(Root, Error); !Error && i != std::filesystem::directory_iterator{}; i.increment(Error))
+		{
+			const auto Read = [&](const char* Name)
+			{
+				std::ifstream Input(i->path() / Name);
+				std::string Value;
+				std::getline(Input, Value);
+				return Value;
+			};
+			const auto Number = [&](const char* Name) -> std::optional<unsigned>
+			{
+				const auto Text = Read(Name);
+				unsigned Value;
+				const auto End = Text.data() + Text.size();
+				const auto [Ptr, Err] = std::from_chars(Text.data(), End, Value);
+				if (Err != std::errc{} || Ptr != End)
+					return {};
+				return Value;
+			};
+
+			if (Read("scope") == "Device")
+				continue;
+
+			const auto Type = Read("type");
+			if (Type == "Battery")
+			{
+				if (Read("present") == "0")
+					continue;
+				auto Capacity = Number("capacity");
+				if (Capacity && *Capacity > 100)
+					Capacity.reset();
+				Result.Batteries.push_back({ os::fs::from_native(i->path().filename().native()), Capacity, Number("time_to_empty_now"), Read("status") == "Charging" });
+			}
+			else if (Type.empty())
+				Unknown = true;
+			else if (const auto Online = Number("online"); Online && *Online <= 1)
+				Result.Online = Result.Online.value_or(false) || *Online;
+		}
+		Result.Complete = !Error && !Unknown;
+		return Result;
+	}
+}
+#endif
+
 static bool LastMode = false;
 static bool LastDizWrapMode = false;
 static bool LastDizWrapType = false;
@@ -188,8 +301,10 @@ void InfoList::DisplayObject()
 
 	const auto AnotherPanel = Parent()->GetAnotherPanel(this);
 	string strVolumeName, strFileSystemName;
+#ifdef _WIN32
 	DWORD MaxNameLength,FileSystemFlags,VolumeNumber;
 	string strDiskNumber;
+#endif
 	CloseFile();
 
 	Box(m_Where, colors::PaletteColorToFarColor(COL_PANELBOX), DOUBLE_BOX);
@@ -209,15 +324,22 @@ void InfoList::DisplayObject()
 	/* #1 - computer name/user name */
 	{
 		string strComputerName;
+#ifdef _WIN32
 		if (!os::GetComputerNameEx(static_cast<COMPUTER_NAME_FORMAT>(Global->Opt->InfoPanel.ComputerNameFormat.Get()), strComputerName) && !os::GetComputerName(strComputerName))
 		{
 			// TODO: fallback?
 		}
+#else
+		char Host[HOST_NAME_MAX + 1]{};
+		if (!gethostname(Host, std::size(Host)))
+			strComputerName = os::fs::from_native(Host);
+#endif
 
 		GotoXY(m_Where.left + 2, CurY++);
 		PrintText(lng::MInfoCompName);
 		PrintInfo(strComputerName);
 
+#ifdef _WIN32
 		os::netapi::ptr<SERVER_INFO_101> ServerInfo;
 		if (NetServerGetInfo(nullptr, 101, std::bit_cast<BYTE**>(&std::out_ptr(ServerInfo))) == NERR_Success)
 		{
@@ -239,11 +361,15 @@ void InfoList::DisplayObject()
 		{
 			DisplayName = UserExtendedName;
 		}
+#else
+		const auto DisplayName = effective_user();
+#endif
 
 		GotoXY(m_Where.left + 2, CurY++);
 		PrintText(lng::MInfoUserName);
 		PrintInfo(DisplayName);
 
+#ifdef _WIN32
 		os::netapi::ptr<USER_INFO_1> UserInfo;
 		if (UserNameRead && NetUserGetInfo(nullptr, UserLogonName.c_str(), 1, std::bit_cast<BYTE**>(&std::out_ptr(UserInfo))) == NERR_Success)
 		{
@@ -277,17 +403,22 @@ void InfoList::DisplayObject()
 			PrintText(lng::MInfoUserAccessLevel);
 			PrintInfo(LabelId);
 		}
+#endif
 
 		GotoXY(m_Where.left + 2, CurY++);
 		PrintText(lng::MInfoUserAccessElevated);
 
 		const auto IsElevated = os::security::is_admin();
+#ifdef _WIN32
 		const auto ElevationType = os::security::elevation_type();
+#endif
 		const auto IsElevatedId = IsElevated? lng::MYes : lng::MNo;
 
+#ifdef _WIN32
 		if (any_of(ElevationType, TokenElevationTypeLimited, TokenElevationTypeFull))
 			PrintInfo(far::format(L"{} ({})"sv, msg(IsElevatedId), msg(ElevationType == TokenElevationTypeLimited? lng::MInfoUserAccessElevationTypeLimited : lng::MInfoUserAccessElevationTypeFull)));
 		else
+#endif
 			PrintInfo(IsElevatedId);
 	}
 
@@ -301,6 +432,7 @@ void InfoList::DisplayObject()
 		if (m_CurDir.empty())
 			m_CurDir = os::fs::get_current_directory();
 
+#ifdef _WIN32
 		/*
 			Корректно отображать инфу при заходе в Juction каталог
 			Рут-диск может быть другим
@@ -327,6 +459,10 @@ void InfoList::DisplayObject()
 		if (os::fs::GetVolumeInformation(strDriveRoot,&strVolumeName,
 		                            &VolumeNumber,&MaxNameLength,&FileSystemFlags,
 		                            &strFileSystemName))
+#else
+		const auto strDriveRoot = GetPathRoot(m_CurDir);
+		if (os::fs::GetVolumeInformation(strDriveRoot, &strVolumeName, {}, {}, {}, &strFileSystemName))
+#endif
 		{
 			auto DiskTypeId = lng::MInfoUnknown;
 			const auto DriveType = os::fs::drive::get_type(strDriveRoot);
@@ -346,11 +482,24 @@ void InfoList::DisplayObject()
 				case DRIVE_REMOTE:
 					{
 						DiskTypeId = lng::MInfoNetwork;
+#ifdef _WIN32
 						UseAssocPath = DriveLocalToRemoteName(false, strDriveRoot, strAssocPath);
+#else
+						std::vector<os::fs::mount> Mounts;
+						if (os::fs::get_mounts(Mounts))
+						{
+							if (const auto Mount = os::fs::find_mount(Mounts, strDriveRoot))
+							{
+								strAssocPath = Mount->Source;
+								UseAssocPath = !strAssocPath.empty();
+							}
+						}
+#endif
 					}
 					break;
 
 				case DRIVE_CDROM:
+#ifdef _WIN32
 					if (Global->Opt->InfoPanel.ShowCDInfo)
 					{
 						static_assert(std::to_underlying(lng::MInfoHDDVDRAM) - std::to_underlying(lng::MInfoCDROM) == std::to_underlying(cd_type::hddvdram) - std::to_underlying(cd_type::cdrom));
@@ -358,6 +507,7 @@ void InfoList::DisplayObject()
 						DiskTypeId = lng::MInfoCDROM + (std::to_underlying(get_cdrom_type(strDriveRoot)) - std::to_underlying(cd_type::cdrom));
 					}
 					else
+#endif
 					{
 						DiskTypeId = lng::MInfoCDROM;
 					}
@@ -371,6 +521,7 @@ void InfoList::DisplayObject()
 					break;
 			}
 
+#ifdef _WIN32
 			if (GetSubstName(DriveType,strDriveRoot,strAssocPath))
 			{
 				DiskTypeId = lng::MInfoSUBST;
@@ -381,17 +532,20 @@ void InfoList::DisplayObject()
 				DiskTypeId = lng::MInfoVirtual;
 				UseAssocPath = true;
 			}
+#endif
 
 			SectionTitle = concat(msg(DiskTypeId), L' ', msg(lng::MInfoDisk), L' ', strDriveRoot, L" ("sv, strFileSystemName, L')');
 
 			if (UseAssocPath)
 				append(SectionTitle, L' ', strAssocPath);
 
+#ifdef _WIN32
 			strDiskNumber = far::format(
 				L"{:04X}-{:04X}"sv,
 				extract_integer<WORD, 1>(VolumeNumber),
 				extract_integer<WORD, 0>(VolumeNumber)
 			);
+#endif
 		}
 		else // Error!
 			SectionTitle = strDriveRoot;
@@ -453,9 +607,11 @@ void InfoList::DisplayObject()
 		PrintText(lng::MInfoDiskLabel);
 		PrintInfo(strVolumeName);
 
+#ifdef _WIN32
 		GotoXY(m_Where.left + 2, CurY++);
 		PrintText(lng::MInfoDiskNumber);
 		PrintInfo(strDiskNumber);
+#endif
 	}
 
 	/* #3 - memory info */
@@ -463,6 +619,7 @@ void InfoList::DisplayObject()
 
 	if (SectionState[ILSS_MEMORYINFO].Show)
 	{
+#ifdef _WIN32
 		if (MEMORYSTATUSEX ms{ sizeof(ms) }; GlobalMemoryStatusEx(&ms))
 		{
 			PrintMetric(lng::MInfoMemoryCommittable, ms.ullTotalPageFile, ms.ullAvailPageFile);
@@ -476,6 +633,11 @@ void InfoList::DisplayObject()
 				PrintInfo(size2str(TotalMemoryInKilobytes * 1024));
 			}
 		}
+#else
+		std::ifstream Input("/proc/meminfo");
+		if (const auto Memory = read_memory(Input))
+			PrintMetric(lng::MInfoMemoryPhysical, Memory->Total, Memory->Available);
+#endif
 	}
 
 	/* #4 - power status */
@@ -485,6 +647,7 @@ void InfoList::DisplayObject()
 
 		if (SectionState[ILSS_POWERSTATUS].Show)
 		{
+#ifdef _WIN32
 			lng MsgID;
 			SYSTEM_POWER_STATUS PowerStatus{};
 			if (!GetSystemPowerStatus(&PowerStatus))
@@ -559,6 +722,36 @@ void InfoList::DisplayObject()
 			GotoXY(m_Where.left + 2, CurY++);
 			PrintText(lng::MInfoPowerStatusBCFullTimeRem);
 			PrintInfo(GetBatteryTime(PowerStatus.BatteryFullLifeTime));
+#else
+			const auto Power = read_power("/sys/class/power_supply");
+			GotoXY(m_Where.left + 2, CurY++);
+			PrintText(lng::MInfoPowerStatusAC);
+			PrintInfo(!Power.Online? lng::MInfoPowerStatusACUnknown : *Power.Online? lng::MInfoPowerStatusACOnline : lng::MInfoPowerStatusACOffline);
+
+			if (Power.Batteries.empty())
+			{
+				GotoXY(m_Where.left + 2, CurY++);
+				PrintText(lng::MInfoPowerStatusBC);
+				PrintInfo(Power.Complete? lng::MInfoPowerStatusBCNoSysBat : lng::MInfoPowerStatusBCUnknown);
+			}
+
+			for (const auto& Battery: Power.Batteries)
+			{
+				GotoXY(m_Where.left + 2, CurY++);
+				PrintText(concat(msg(lng::MInfoPowerStatusBC), L' ', Battery.Name));
+				string Charge = Battery.Capacity? str(*Battery.Capacity) + L'%' : msg(lng::MInfoPowerStatusBCLifePercentUnknown);
+				if (Battery.Charging)
+					append(Charge, L", "sv, msg(lng::MInfoPowerStatusBCCharging));
+				PrintInfo(Charge);
+
+				if (Battery.Seconds)
+				{
+					GotoXY(m_Where.left + 2, CurY++);
+					PrintText(lng::MInfoPowerStatusBCTimeRem);
+					PrintInfo(duration_to_string_hms(std::chrono::seconds{ *Battery.Seconds }));
+				}
+			}
+#endif
 		}
 	}
 
@@ -1132,3 +1325,67 @@ Viewer* InfoList::GetById(int ID)
 {
 	return DizView && ID==DizView->GetId()?GetViewer():nullptr;
 }
+
+#if defined(ENABLE_TESTS) && !defined(_WIN32)
+#include "testing.hpp"
+#include "common/scope_exit.hpp"
+#include <sstream>
+
+TEST_CASE("infolist.posix.memory")
+{
+	std::istringstream Input("MemTotal:  4096 kB\nMemFree: 64 kB\nMemAvailable:  512 kB\n");
+	const auto Memory = read_memory(Input);
+	REQUIRE(Memory);
+	REQUIRE(Memory->Total == 4096 * 1024);
+	REQUIRE(Memory->Available == 512 * 1024);
+	for (const auto Invalid: { "0 kB", "15 MB", "12", "9 kB", "-3 kB", "18014398509481984 kB" })
+	{
+		std::istringstream Bad(std::string("MemAvailable: 10 kB\nMemTotal: ") + Invalid);
+		REQUIRE_FALSE(read_memory(Bad));
+	}
+}
+
+TEST_CASE("infolist.posix.power")
+{
+	string Temp;
+	REQUIRE(os::fs::GetTempPath(Temp));
+	auto Dir = os::fs::to_native(Temp + L"far_power_test_XXXXXX"sv);
+	REQUIRE(mkdtemp(Dir.data()));
+	SCOPE_EXIT
+	{
+		std::error_code Error;
+		std::filesystem::remove_all(Dir, Error);
+	};
+
+	REQUIRE_FALSE(read_power(Dir + "/missing").Complete);
+	REQUIRE(read_power(Dir).Complete);
+	for (const auto Name: { "/AC", "/BAT0", "/BAT1", "/mouse" })
+		REQUIRE(std::filesystem::create_directory(Dir + Name));
+	std::ofstream(Dir + "/AC/type") << "Mains\n";
+	std::ofstream(Dir + "/AC/online") << "0\n";
+	std::ofstream(Dir + "/BAT0/type") << "Battery\n";
+	std::ofstream(Dir + "/BAT0/capacity") << "30\n";
+	std::ofstream(Dir + "/BAT0/time_to_empty_now") << "7200\n";
+	std::ofstream(Dir + "/BAT1/type") << "Battery\n";
+	std::ofstream(Dir + "/BAT1/present") << "0\n";
+	std::ofstream(Dir + "/mouse/type") << "Battery\n";
+	std::ofstream(Dir + "/mouse/scope") << "Device\n";
+	auto Power = read_power(Dir);
+	REQUIRE(Power.Complete);
+	REQUIRE(Power.Online == false);
+	REQUIRE(Power.Batteries.size() == 1);
+	REQUIRE(Power.Batteries.front().Capacity == 30);
+	REQUIRE(Power.Batteries.front().Seconds == 7200);
+
+	std::ofstream(Dir + "/AC/online") << "1\n";
+	std::ofstream(Dir + "/BAT0/status") << "Charging\n";
+	std::ofstream(Dir + "/BAT0/capacity") << "101\n";
+	std::ofstream(Dir + "/BAT0/time_to_empty_now") << "42x\n";
+	Power = read_power(Dir);
+	REQUIRE(Power.Online == true);
+	REQUIRE(Power.Batteries.size() == 1);
+	REQUIRE(Power.Batteries.front().Charging);
+	REQUIRE_FALSE(Power.Batteries.front().Capacity);
+	REQUIRE_FALSE(Power.Batteries.front().Seconds);
+}
+#endif

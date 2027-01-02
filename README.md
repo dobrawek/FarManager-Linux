@@ -23,6 +23,16 @@ Far Manager has a multi-language, easily configurable interface. File system nav
 ### Your task — your way
 The functionality of Far Manager is greatly extended by external DLL modules — plugins (made possible by a special set of interfaces — the [Plugins API](https://api.farmanager.com/)). For example: archive support, FTP client, temporary panel and network browser are all implemented as plugins included in the standard distribution of Far.
 
+### Linux (experimental)
+The same Far sources can also be built as a native x86_64 Linux terminal program. The Windows build is unchanged.
+
+```sh
+make -C far -f makefile_gcc_linux ENABLE_TESTS=0 -j8 far
+./far/Release.64.linux.notests.gcc/Far
+```
+
+Not everything from Windows is available: for example, 10 of 16 plugins are ported. See [requirements, test status and limitations](far/README.linux.md).
+
 
 #### Support forum
 https://enforum.farmanager.com/<br/>

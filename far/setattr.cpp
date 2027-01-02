@@ -369,6 +369,7 @@ static void set_dates_and_times(Dialog* const Dlg, const time_map& TimeMapEntry,
 	set_date_or_time(Dlg, TimeMapEntry.TimeId, Time, false);
 }
 
+#ifdef _WIN32
 static void AdvancedAttributesDialog(SetAttrDlgParam& DlgParam)
 {
 	DialogBuilder Builder(lng::MSetAttrTitle);
@@ -411,6 +412,7 @@ static void AdvancedAttributesDialog(SetAttrDlgParam& DlgParam)
 			Attr.ChangedManually = true;
 	}
 }
+#endif
 
 static intptr_t SetAttrDlgProc(Dialog* Dlg,intptr_t Msg,intptr_t Param1,void* Param2)
 {
@@ -424,6 +426,7 @@ static intptr_t SetAttrDlgProc(Dialog* Dlg,intptr_t Msg,intptr_t Param1,void* Pa
 			DlgParam.Attributes[Param1 - SA_ATTR_FIRST].CurrentValue = static_cast<FARCHECKEDSTATE>(std::bit_cast<intptr_t>(Param2));
 			DlgParam.Attributes[Param1 - SA_ATTR_FIRST].ChangedManually = true;
 
+#ifdef _WIN32
 			// Compressed / Encrypted are mutually exclusive
 			if ((Param1 == SA_CHECKBOX_COMPRESSED || Param1 == SA_CHECKBOX_ENCRYPTED) &&
 				static_cast<FARCHECKEDSTATE>(std::bit_cast<intptr_t>(Param2)) == BSTATE_CHECKED)
@@ -436,12 +439,16 @@ static intptr_t SetAttrDlgProc(Dialog* Dlg,intptr_t Msg,intptr_t Param1,void* Pa
 					Dlg->SendMessage(DM_SETCHECK, OtherId, ToPtr(BSTATE_UNCHECKED));
 				}
 			}
+#endif
 		}
+#ifdef _WIN32
 		else if (Param1 == SA_BUTTON_ADVANCED)
 		{
 			AdvancedAttributesDialog(DlgParam);
 			return true;
 		}
+#endif
+
 		else if (Param1 == SA_CHECKBOX_UTC)
 		{
 			SCOPED_ACTION(Dialog::suppress_redraw)(Dlg);
@@ -583,6 +590,11 @@ static intptr_t SetAttrDlgProc(Dialog* Dlg,intptr_t Msg,intptr_t Param1,void* Pa
 			for (const auto& i: TimeMap)
 			{
 				set_dates_and_times(Dlg, i, Time);
+#ifndef _WIN32
+				auto& State = DlgParam.Times[control_to_time_map_index(i.TimeId)];
+				State.Date.ChangedManually = Time.has_value();
+				State.Time.ChangedManually = Time.has_value();
+#endif
 			}
 
 			Dlg->SendMessage(DM_SETFOCUS, SA_EDIT_WDATE, nullptr);
@@ -756,6 +768,17 @@ namespace
 	};
 }
 
+#ifndef _WIN32
+static os::fs::attributes apply_readonly(os::fs::attributes Current, os::fs::attributes Set, os::fs::attributes Clear)
+{
+	// A symlink has no independent mode bits. Never chmod its target.
+	if (Current & FILE_ATTRIBUTE_REPARSE_POINT)
+		return Current;
+
+	return (Current | (Set & FILE_ATTRIBUTE_READONLY)) & ~(Clear & FILE_ATTRIBUTE_READONLY);
+}
+#endif
+
 static bool process_single_file(
 	const string& Computer,
 	string const& Name,
@@ -765,13 +788,18 @@ static bool process_single_file(
 	bool const IsUTC,
 	bool& SkipErrors)
 {
+#ifdef _WIN32
 	if (!New.Owner.empty() && !equal_icase(Current.Owner, New.Owner))
+#else
+	if (!New.Owner.empty() && Current.Owner != New.Owner)
+#endif
 	{
 		ESetFileOwner(Computer, Name, New.Owner, SkipErrors);
 	}
 
 	if (New.FindData.Attributes != Current.FindData.Attributes)
 	{
+#ifdef _WIN32
 		ESetFileCompression(Name, (New.FindData.Attributes & FILE_ATTRIBUTE_COMPRESSED) != 0, Current.FindData.Attributes, SkipErrors);
 
 		ESetFileEncryption(Name, (New.FindData.Attributes & FILE_ATTRIBUTE_ENCRYPTED) != 0, Current.FindData.Attributes, SkipErrors);
@@ -787,8 +815,19 @@ static bool process_single_file(
 		{
 			EDeleteReparsePoint(Name, Current.FindData.Attributes, SkipErrors);
 		}
+#endif
 
+#ifndef _WIN32
+		const auto IsChanged = [&](os::fs::attributes Attributes)
+		{
+			return (New.FindData.Attributes & Attributes) != (Current.FindData.Attributes & Attributes);
+		};
+#endif
+#ifdef _WIN32
 		const auto OtherAttributes = ~(FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_REPARSE_POINT);
+#else
+		const auto OtherAttributes = FILE_ATTRIBUTE_READONLY;
+#endif
 		if (IsChanged(OtherAttributes))
 		{
 			ESetFileAttributes(Name, New.FindData.Attributes & OtherAttributes, SkipErrors);
@@ -799,6 +838,10 @@ static bool process_single_file(
 		os::chrono::time_point Times[4]{};
 		for (const auto& [i, Time]: std::views::zip(TimeMap, Times))
 		{
+#ifndef _WIN32
+			if (DateTimeAccessor(i.DateId).empty() && DateTimeAccessor(i.TimeId).empty())
+				continue;
+#endif
 			const auto OriginalTime = std::invoke(i.Accessor, Current.FindData);
 			if (const auto Result = (IsUTC? construct_time_from_utc : construct_time_from_localtime)(OriginalTime, DateTimeAccessor(i.DateId), DateTimeAccessor(i.TimeId)); Result && *Result != OriginalTime)
 				Time = *Result;
@@ -829,6 +872,7 @@ static auto symlink_type(lng const Id, DWORD const ReparseTag)
 		case IO_REPARSE_TAG_SYMLINK:
 			return L""sv;
 
+#ifdef _WIN32
 		case IO_REPARSE_TAG_DFS:
 			return L" DFS"sv;
 
@@ -837,6 +881,7 @@ static auto symlink_type(lng const Id, DWORD const ReparseTag)
 
 		case IO_REPARSE_TAG_LX_SYMLINK:
 			return L" LX"sv;
+#endif
 
 		default:
 			return L" (?)"sv;
@@ -915,6 +960,15 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 		{ DI_TEXT,      {{C2-2,    TB+8  }, {DlgX-4,  TB+8  }}, DIF_SEPARATORUSER, },
 	});
 
+#ifndef _WIN32
+	// Only write access is a mutable file attribute. The name determines hidden status.
+	for (int Id = SA_CHECKBOX_ARCHIVE; Id <= SA_BUTTON_ADVANCED; ++Id)
+		AttrDlg[Id].Flags |= DIF_HIDDEN | DIF_DISABLE;
+
+	for (const auto Id: { SA_TEXT_CREATION, SA_EDIT_CDATE, SA_EDIT_CTIME, SA_TEXT_CHANGE, SA_EDIT_XDATE, SA_EDIT_XTIME, SA_BUTTON_SYSTEMDLG })
+		AttrDlg[Id].Flags |= DIF_HIDDEN | DIF_DISABLE;
+#endif
+
 	AttrDlg[SA_SEPARATOR_VERTICAL].strMask = { BoxSymbols[BS_T_H1V1], BoxSymbols[BS_V1], BoxSymbols[BS_B_H1V1] };
 	AttrDlg[SA_SEPARATOR_AFTER_TIME].strMask = { BoxSymbols[BS_L_H1V1], BoxSymbols[BS_H1], BoxSymbols[BS_R_H1V2] };
 
@@ -930,10 +984,12 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 		return false;
 	}
 
+#ifdef _WIN32
 	if(SelCount==1 && os::is_interactive_user_session())
 	{
 		AttrDlg[SA_BUTTON_SYSTEMDLG].Flags&=~DIF_DISABLE;
 	}
+#endif
 
 	if (SrcPanel && SrcPanel->GetMode() == panel_mode::PLUGIN_PANEL)
 	{
@@ -972,9 +1028,11 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 		}
 	}
 
+#ifdef _WIN32
 	FarList NameList{ sizeof(NameList) };
 	std::vector<string> Links;
 	std::vector<FarListItem> ListItems;
+#endif
 
 	{
 		string SingleSelFileName;
@@ -993,6 +1051,9 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 			if (!os::fs::get_find_data(*Object, SingleSelFindData))
 			{
 				LOGWARNING(L"get_find_data({}): {}"sv, *Object, os::last_error());
+#ifndef _WIN32
+				return false;
+#endif
 			}
 
 			SingleSelFileName = *Object;
@@ -1054,7 +1115,10 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 			DlgY += 2;
 		};
 
+#ifdef _WIN32
 		wchar_t DriveLetter{};
+#endif
+
 		string ComputerName;
 
 		if (SelCount == 1) // !SrcPanel goes here too
@@ -1070,7 +1134,11 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 				}
 			}
 
-			if (os::fs::is_directory(SingleSelFindData))
+			if (os::fs::is_directory(SingleSelFindData)
+#ifndef _WIN32
+				&& !(SingleSelFindData.Attributes & FILE_ATTRIBUTE_REPARSE_POINT)
+#endif
+			)
 				EnableSubfolders();
 
 			if (SingleSelFindData.Attributes != INVALID_FILE_ATTRIBUTES)
@@ -1090,6 +1158,7 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 				}
 			}
 
+#ifdef _WIN32
 			const auto IsDriveLetterPath = [&]
 			{
 				if (DlgParam.Plugin)
@@ -1306,6 +1375,29 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 					AttrDlg[SA_EDIT_DEVICE].strData = Device;
 				}
 			}
+#else
+			AttrDlg[SA_TEXT_NAME].strData = QuoteOuterSpace(SingleSelFileName);
+			if (SingleSelFindData.Attributes & FILE_ATTRIBUTE_REPARSE_POINT)
+				AttrDlg[SA_CHECKBOX_READONLY].Flags |= DIF_DISABLE;
+
+			if (!DlgParam.Plugin && (SingleSelFindData.Attributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+				GetReparsePointInfo(SingleSelFileName, strLinkName))
+			{
+				LinkPresent = true;
+				++AttrDlg[SA_DOUBLEBOX].Y2;
+				for (auto& i: AttrDlg | std::views::drop(SA_TEXT_REPARSE_POINT))
+				{
+					++i.Y1;
+					++i.Y2;
+				}
+
+				AttrDlg[SA_TEXT_REPARSE_POINT].Flags &= ~DIF_HIDDEN;
+				AttrDlg[SA_TEXT_REPARSE_POINT].strData = symlink_type(lng::MSetAttrSymlink, IO_REPARSE_TAG_SYMLINK);
+				AttrDlg[SA_EDIT_REPARSE_POINT].Flags &= ~DIF_HIDDEN;
+				AttrDlg[SA_EDIT_REPARSE_POINT].Flags |= DIF_READONLY;
+				AttrDlg[SA_EDIT_REPARSE_POINT].strData = strLinkName;
+			}
+#endif
 
 			if (!DlgParam.Plugin)
 			{
@@ -1341,7 +1433,11 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 
 			for (const auto& PanelItem: SrcPanel->enum_selected())
 			{
-				if (!FolderPresent && os::fs::is_directory(PanelItem))
+				if (!FolderPresent && os::fs::is_directory(PanelItem)
+#ifndef _WIN32
+					&& !(PanelItem.Attributes & FILE_ATTRIBUTE_REPARSE_POINT)
+#endif
+				)
 				{
 					FolderPresent = true;
 					EnableSubfolders();
@@ -1397,7 +1493,7 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 					i.Flags &= ~DIF_3STATE;
 
 				i.InitialValue = static_cast<size_t>(i.InitialValue) == SelCount?
-					BST_CHECKED :
+					BSTATE_CHECKED :
 					i.InitialValue?
 						BSTATE_3STATE :
 						BSTATE_UNCHECKED;
@@ -1421,7 +1517,11 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 			i.CurrentValue = i.InitialValue;
 		}
 
-		if (!Global->Opt->SetAttrFolderRules)
+		if (!Global->Opt->SetAttrFolderRules
+#ifndef _WIN32
+			&& !(AttrDlg[SA_CHECKBOX_SUBFOLDERS].Flags & DIF_HIDDEN)
+#endif
+		)
 		{
 			AttrDlg[SA_CHECKBOX_SUBFOLDERS].Selected = BSTATE_CHECKED;
 
@@ -1465,12 +1565,14 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 		{
 		case SA_BUTTON_SET:
 			{
+#ifdef _WIN32
 				//reparse point editor, can be used even if the attributes are invalid (e.g. a CD drive)
 				if (!equal_icase(AttrDlg[SA_EDIT_REPARSE_POINT].strData, strLinkName))
 				{
 					bool Dummy = false;
 					retryable_ui_operation([&]{ return ModifyReparsePoint(SingleSelFileName, os::env::expand(unquote(AttrDlg[SA_EDIT_REPARSE_POINT].strData))); }, SingleSelFileName, lng::MCopyCannotCreateLink, Dummy);
 				}
+#endif
 
 				if (SingleSelFindData.Attributes == INVALID_FILE_ATTRIBUTES)
 					return true;
@@ -1479,6 +1581,10 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 
 				for (const auto& [i, Attr]: std::views::zip(DlgParam.Attributes, AttributeMap))
 				{
+#ifndef _WIN32
+					if (Attr.Attribute != FILE_ATTRIBUTE_READONLY || !i.ChangedManually)
+						continue;
+#endif
 					switch (i.CurrentValue)
 					{
 					case BSTATE_CHECKED:
@@ -1495,7 +1601,18 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 
 				for (const auto& i: TimeMap)
 				{
-					AttrDlg[i.TimeId].strData[8] = locale.time_separator();
+#ifndef _WIN32
+					const auto& Time = DlgParam.Times[control_to_time_map_index(i.TimeId)];
+					if (i.TimeId == SA_EDIT_CTIME || i.TimeId == SA_EDIT_XTIME ||
+						(!Time.Date.ChangedManually && !Time.Time.ChangedManually))
+					{
+						AttrDlg[i.TimeId].strData.clear();
+						AttrDlg[i.DateId].strData.clear();
+						continue;
+					}
+#endif
+					if (AttrDlg[i.TimeId].strData.size() > 8)
+						AttrDlg[i.TimeId].strData[8] = locale.time_separator();
 				}
 
 				setarttr_progress const Progress;
@@ -1510,12 +1627,25 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 
 				auto SkipErrors = false;
 
+#ifndef _WIN32
+				if (!DlgParam.Owner.ChangedManually)
+					AttrDlg[SA_EDIT_OWNER].strData.clear();
+#endif
+				const auto UpdatedAttributes = [&](os::fs::attributes Current)
+				{
+#ifdef _WIN32
+					return (Current | SetAttr) & ~ClearAttr;
+#else
+					return apply_readonly(Current, SetAttr, ClearAttr);
+#endif
+				};
+
 				const auto AttrDlgAccessor = [&AttrDlg](int const Id) -> auto& { return AttrDlg[Id].strData; };
 
 				if (SelCount==1 && !(SingleSelFindData.Attributes & FILE_ATTRIBUTE_DIRECTORY))
 				{
 					os::fs::find_data NewFindData;
-					NewFindData.Attributes = (SingleSelFindData.Attributes | SetAttr) & ~ClearAttr;
+					NewFindData.Attributes = UpdatedAttributes(SingleSelFindData.Attributes);
 
 					const state
 						Current{ DlgParam.Owner.InitialValue, SingleSelFindData },
@@ -1553,7 +1683,7 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 
 						{
 							os::fs::find_data NewFindData;
-							NewFindData.Attributes = (SingleSelFindData.Attributes | SetAttr) & ~ClearAttr;
+							NewFindData.Attributes = UpdatedAttributes(SingleSelFindData.Attributes);
 
 							string Empty;
 
@@ -1567,9 +1697,17 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 							}
 						}
 
-						if ((SingleSelFindData.Attributes & FILE_ATTRIBUTE_DIRECTORY) && AttrDlg[SA_CHECKBOX_SUBFOLDERS].Selected)
+						if ((SingleSelFindData.Attributes & FILE_ATTRIBUTE_DIRECTORY) && AttrDlg[SA_CHECKBOX_SUBFOLDERS].Selected
+#ifndef _WIN32
+							&& !(SingleSelFindData.Attributes & FILE_ATTRIBUTE_REPARSE_POINT)
+#endif
+						)
 						{
+#ifdef _WIN32
 							ScanTree ScTree(false);
+#else
+							ScanTree ScTree(false, true, false);
+#endif
 							ScTree.SetFindPath(SingleSelFileName, L"*"sv);
 							const time_check TreeTimeCheck;
 							string strFullName;
@@ -1587,7 +1725,7 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 								}
 
 								os::fs::find_data NewFindData;
-								NewFindData.Attributes = (SingleSelFindData.Attributes | SetAttr) & ~ClearAttr;
+								NewFindData.Attributes = UpdatedAttributes(SingleSelFindData.Attributes);
 
 								string Empty;
 
@@ -1608,6 +1746,7 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 				}
 			}
 			break;
+#ifdef _WIN32
 		case SA_BUTTON_SYSTEMDLG:
 			{
 				if (!os::is_interactive_user_session())
@@ -1645,6 +1784,7 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 				ShellExecuteEx(&seInfo);
 			}
 			return false;
+#endif
 
 		default:
 			return false;
@@ -1673,3 +1813,18 @@ void ShellSetFileAttributes(Panel* SrcPanel, const string* Object)
 		// Nop
 	}
 }
+
+
+#if defined(ENABLE_TESTS) && !defined(_WIN32)
+#include "testing.hpp"
+
+TEST_CASE("setattr.posix.readonly")
+{
+	const auto File = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_NORMAL;
+	const auto Link = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY;
+	REQUIRE(apply_readonly(File, 0, 0) == File);
+	REQUIRE(apply_readonly(File, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_HIDDEN) == (File | FILE_ATTRIBUTE_READONLY));
+	REQUIRE(apply_readonly(File | FILE_ATTRIBUTE_READONLY, 0, FILE_ATTRIBUTE_READONLY) == File);
+	REQUIRE(apply_readonly(Link, FILE_ATTRIBUTE_READONLY, 0) == Link);
+}
+#endif

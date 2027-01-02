@@ -3874,6 +3874,15 @@ WARNING_POP()
 			return false;
 		}
 
+		return copy_file(ExistingFileName, NewFileName, ProgressRoutine, copy_disposition::follow_target);
+	}
+
+	bool copy_file(string_view const ExistingFileName, string_view const NewFileName, progress_routine const ProgressRoutine, copy_disposition const Disposition)
+	{
+		const auto Append = Disposition == copy_disposition::append;
+		const auto Follow = Disposition == copy_disposition::follow_target;
+		const auto Create = Disposition == copy_disposition::create;
+
 		const auto close_descriptor = [](int const Descriptor)
 		{
 			const auto Error = errno;
@@ -3882,7 +3891,22 @@ WARNING_POP()
 		};
 
 		// O_NONBLOCK: do not wait for the other side if it is a FIFO
-		const auto Source = open(native_path(ExistingFileName).c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+		const auto From = native_path(ExistingFileName);
+		auto To = native_path(NewFileName);
+		if (!Follow)
+		{
+			// Avoid opening device nodes. Verify the opened descriptors below too.
+			struct stat Status;
+			if (stat(From.c_str(), &Status))
+				return false;
+			if (!S_ISREG(Status.st_mode) || (!Create && !lstat(To.c_str(), &Status) && !S_ISREG(Status.st_mode)))
+			{
+				errno = ENOTSUP;
+				return false;
+			}
+		}
+
+		const auto Source = open(From.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 		if (Source == -1)
 			return false;
 
@@ -3898,12 +3922,10 @@ WARNING_POP()
 			return false;
 		}
 
-		auto To = native_path(NewFileName);
-
 		// Nothing is ever written to the existing file, this is to make sure that we are allowed to.
 		// It also stays open until the end: otherwise its inode number could be reused and same_object would be wrong.
-		const auto Previous = open(To.c_str(), O_WRONLY | O_CLOEXEC | O_NONBLOCK);
-		if (Previous == -1 && errno != ENOENT)
+		const auto Previous = Create? -1 : open(To.c_str(), (Append? O_RDWR : O_WRONLY) | O_CLOEXEC | O_NONBLOCK | (Follow? 0 : O_NOFOLLOW));
+		if (!Create && Previous == -1 && (!Follow || errno != ENOENT))
 			return false;
 
 		const auto Replace = Previous != -1;
@@ -3927,6 +3949,15 @@ WARNING_POP()
 				return false;
 			}
 
+			if (!Follow && !(PreviousStatus.st_mode & 0222))
+			{
+				errno = EACCES;
+				return false;
+			}
+		}
+
+		if (Replace && Follow)
+		{
 			// The target must be replaced, not the link to it
 			const auto RealPath = realpath(To.c_str(), nullptr);
 			if (!RealPath)
@@ -4033,7 +4064,7 @@ WARNING_POP()
 					return true;
 
 				case PROGRESS_STOP:
-					Stopped = true;
+					Stopped = Follow;
 					[[fallthrough]];
 				case PROGRESS_CANCEL:
 				default:
@@ -4046,6 +4077,25 @@ WARNING_POP()
 				return false;
 
 			std::vector<char> Buffer(1024 * 1024);
+
+			// Build old + new in the private output. Never truncate the destination
+			// to roll back an interrupted append.
+			if (Append)
+			{
+				for (auto Remaining = PreviousStatus.st_size; Remaining > 0;)
+				{
+					const auto Size = read(Previous, Buffer.data(), std::min<off_t>(Remaining, Buffer.size()));
+					if (Size == -1 && errno == EINTR)
+						continue;
+					if (!Size)
+						errno = EIO;
+					if (Size <= 0 || !write_all(Output, { Buffer.data(), static_cast<size_t>(Size) }, write))
+						return false;
+					Remaining -= Size;
+					if (!report(CALLBACK_CHUNK_FINISHED))
+						return false;
+				}
+			}
 
 			for (;;)
 			{
@@ -4075,12 +4125,13 @@ WARNING_POP()
 			return futimens(Output, Times) == 0 || errno == EPERM;
 		};
 
-		// PROGRESS_STOP is an explicit request to keep the incomplete copy
+		// Only the legacy API keeps a partial copy on PROGRESS_STOP. A panel
+		// append may still be copying the prefix from the previous file.
 		if (!transfer() && !Stopped)
 			return false;
 
 		// Otherwise a system crash could leave neither the old data nor the new
-		if (Replace && fsync(Output) != 0)
+		if ((Replace || !Follow) && fsync(Output) != 0)
 			return false;
 
 		// Some file systems report write errors only here
@@ -4089,6 +4140,23 @@ WARNING_POP()
 
 		// Something else has taken the place, and nobody asked to overwrite that
 		if (!is_still(OutputName, OutputStatus) || (Replace && !is_still(Name, PreviousStatus)))
+		{
+			errno = EBUSY;
+			return false;
+		}
+
+		// During a panel copy the callback can pause for user input. Do
+		// not commit stale data if either file changed in the meantime.
+		const auto unchanged = [](int const Fd, struct stat const& Before)
+		{
+			struct stat Current;
+			if (fstat(Fd, &Current))
+				return false;
+			return Current.st_size == Before.st_size &&
+				Current.st_ctim.tv_sec == Before.st_ctim.tv_sec &&
+				Current.st_ctim.tv_nsec == Before.st_ctim.tv_nsec;
+		};
+		if (!Follow && (!unchanged(Source, SourceStatus) || (Replace && !unchanged(Previous, PreviousStatus))))
 		{
 			errno = EBUSY;
 			return false;
@@ -5468,6 +5536,68 @@ TEST_CASE("fs.posix.copy_file")
 	REQUIRE(!os::fs::copy_file(Source, Dir / L"new"sv, nullptr, 1));
 	REQUIRE(errno == ENOTSUP);
 	REQUIRE(!os::fs::exists(Dir / L"new"sv));
+}
+
+TEST_CASE("fs.posix.copy_disposition")
+{
+	using enum os::fs::copy_disposition;
+	temp_directory const Dir;
+	const auto From = Dir / L"ż:src"sv, To = Dir / L"dst"sv;
+	REQUIRE(::create(From, "source"sv));
+	const auto Large = Dir / L"prefix"sv;
+	const std::string Prefix(1024 * 1024 + 1, 'p');
+	REQUIRE(::create(Large, Prefix));
+	for (const DWORD StopAt: { CALLBACK_STREAM_SWITCH, CALLBACK_CHUNK_FINISHED })
+	{
+		const auto Stop = [=](uint64_t, uint64_t, uint64_t, uint64_t, DWORD, DWORD const Reason){ return Reason == StopAt? PROGRESS_STOP : PROGRESS_CONTINUE; };
+		REQUIRE_FALSE(os::fs::copy_file(From, Large, Stop, append));
+		REQUIRE(errno == ECANCELED);
+		REQUIRE(contents(Large) == Prefix);
+	}
+	REQUIRE(!mkfifo(Dir.native("fifo").c_str(), 0600));
+	REQUIRE_FALSE(os::fs::copy_file(From, Dir / L"fifo"sv, nullptr, replace));
+	REQUIRE_FALSE(os::fs::copy_file(Dir / L"fifo"sv, To, nullptr, create));
+
+	REQUIRE(os::fs::copy_file(From, To, nullptr, create));
+	REQUIRE_FALSE(os::fs::copy_file(From, To, nullptr, create));
+	REQUIRE(errno == EEXIST);
+	REQUIRE(os::fs::copy_file(From, To, nullptr, append));
+	REQUIRE(contents(To) == "sourcesource"sv);
+
+	for (const auto Mode: { replace, append })
+	{
+		const auto Cancel = [](uint64_t, uint64_t const Copied, uint64_t, uint64_t, DWORD, DWORD){ return Copied? PROGRESS_CANCEL : PROGRESS_CONTINUE; };
+		REQUIRE_FALSE(os::fs::copy_file(From, To, Cancel, Mode));
+		REQUIRE(errno == ECANCELED);
+		REQUIRE(contents(To) == "sourcesource"sv);
+		REQUIRE_FALSE(os::fs::copy_file(From, From, nullptr, Mode));
+		REQUIRE_FALSE(os::fs::copy_file(From, Dir / L"missing"sv, nullptr, Mode));
+	}
+
+	REQUIRE(!symlink("dst", Dir.native("link").c_str()));
+	for (const auto Mode: { create, replace, append })
+		REQUIRE_FALSE(os::fs::copy_file(From, Dir / L"link"sv, nullptr, Mode));
+	REQUIRE(contents(To) == "sourcesource"sv);
+
+	REQUIRE(os::fs::copy_file(From, To, nullptr, replace));
+	REQUIRE(contents(To) == "source"sv);
+
+	REQUIRE(!chmod(Dir.native("dst").c_str(), 0444));
+	for (const auto Mode: { replace, append })
+		REQUIRE_FALSE(os::fs::copy_file(From, To, nullptr, Mode));
+	REQUIRE(contents(To) == "source"sv);
+	REQUIRE(!chmod(Dir.native("dst").c_str(), 0600));
+
+	const auto Change = [&](uint64_t, uint64_t const Copied, uint64_t, uint64_t, DWORD, DWORD)
+	{
+		if (Copied)
+			REQUIRE(!truncate(Dir.native("dst").c_str(), 3));
+		return PROGRESS_CONTINUE;
+	};
+	REQUIRE_FALSE(os::fs::copy_file(From, To, Change, append));
+	REQUIRE(errno == EBUSY);
+	REQUIRE(contents(To) == "sou"sv);
+	REQUIRE(contents(From) == "source"sv);
 }
 
 TEST_CASE("fs.posix.write_all")

@@ -1,29 +1,60 @@
-# Native Linux build (work in progress)
+# Native Linux build (experimental)
 
 [Polski](README.linux-PL.md)
 
-**There is no runnable Far Manager for Linux yet.** This build compiles the original sources
-from `SRCS` in `makefile_gcc` with the native GCC, file by file, to drive the port.
-It does not link Far. The Windows build is not affected.
+**Experimental.** This build compiles the original sources from `SRCS` in `makefile_gcc` with the native GCC
+and links them into the original Far. It runs, but not everything from Windows is available. The Windows build is not affected.
+
+Build and run, from the root of the repository:
+
+```sh
+make -C far -f makefile_gcc_linux ENABLE_TESTS=0 -j8 far
+far/Release.64.linux.notests.gcc/Far
+```
+
+- The directory also gets the language files, the help and the 10 ported plugins (`Plugins/<name>`). Far looks for them next to itself, so move the directory as a whole.
+- SQLite is the bundled original, linked into `Far`. The other libraries are taken from the system.
+- 10 Windows-only units are not linked, see `WINDOWS_ONLY_SRCS`. Any other missing function is a linker error.
+- `DEBUG=1` makes a debug build in `Debug.64.linux.notests.gcc`.
 
 Requirements: x86_64 Linux, glibc with `statx`, `renameat2` and `fchmodat` without following links, mounted `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config, libsystemd, libelf (elfutils), ICU (icu-i18n), GTK 3 with X11 support and libX11 1.7+ with their development files (e.g. `libsystemd-dev`, `libelf-dev`, `libicu-dev`, `libgtk-3-dev`, `libx11-dev`). The tests also need `xvfb-run` (e.g. `xvfb`, `xauth`), but not a graphical session.
 
-Tested only with glibc 2.43 and GCC 15.2.0: compilation of the ported units and their unit tests, not Far itself. The minimum glibc version is not known, other C libraries have not been tested.
+Tested only on x86_64 with glibc 2.43 and GCC 15.2.0. The minimum glibc version is not known, other C libraries have not been tested.
+
+Tested in the running Far, in an isolated VTE terminal:
+- the panels, Tab and the window title;
+- on temporary files: copying with F5, including the contents, moving between the panels with F6, creating a directory with F7;
+- viewing a UTF-8 file containing `Łódź` with F3, editing it with F4 and saving with F2, including the saved bytes;
+- the arrows and the mouse wheel after running `ls -l` three times;
+- switching the panels with a mouse click;
+- Alt+F1 and Alt+F2 on the correct sides, Alt+L search in the panel;
+- opening the Advanced compare dialog from the F11 menu, but not the comparison itself;
+- a clean exit with F10.
+
+The key bar follows Ctrl, Alt and Shift only in terminals that report their press and release through the kitty keyboard protocol. Not every VTE-based terminal does, and the Linux virtual console does not. This was tested with injected key sequences.
+
+Main limitations:
+- 10 of 16 plugins are ported. Archives (`arclite`), `luamacro`, `network`, `proclist`, `farcmds` and `emenu` are not available.
+- Far does not mount, unmount or eject anything.
+- Printing through `lp` has not been tested.
+- There are no Windows access control lists (DACL), NTFS compression, encryption or streams, no elevation and no registry.
+- Anything not listed as tested here or below can have bugs.
 
 Run in the `far` directory:
 
 | Command | Action |
 | --- | --- |
+| `make -f makefile_gcc_linux ENABLE_TESTS=0 -j8 far` | Build Far with the language files, help and plugins. Without `ENABLE_TESTS=0` the unit tests are compiled in and the output goes to `Release.64.linux.gcc`. |
+| `make -f makefile_gcc_linux ENABLE_TESTS=0 -j8 plugins` | Only build the ported plugins and copy them to `Plugins`. |
 | `make -f makefile_gcc_linux -j8 check` | Compile the units that are already ported and verify that they are non-empty ELF objects, then run `test`. Must succeed. |
-| `make -f makefile_gcc_linux -j8 test` | Link the original units from `TEST_SRCS` with the original `testing.cpp` (Catch2) and run their unit tests. `testing_native.cpp` has only `main()`, because `main.cpp` cannot be linked yet. So `/service:test` of Far is compiled, but not run. Also builds the ported plugins, because the tests load them. Must succeed. |
+| `make -f makefile_gcc_linux -j8 test` | Link the original units from `TEST_SRCS` with the original `testing.cpp` (Catch2) and run their unit tests. `testing_native.cpp` has only `main()`, so these tests do not need the whole Far. `-service:test` of Far is not run. Also builds the ported plugins, because the tests load them. Must succeed. |
 | `make -f makefile_gcc_linux test_clipboard` | Only the tests of the system clipboard, in a temporary Xvfb. Also a part of `test`. Must succeed. |
 | `make -f makefile_gcc_linux -j8 status` | Try all the units, print a summary and the first error of each failed one. |
 | `make -f makefile_gcc_linux main` | Compile the original `main.cpp`. Must succeed. |
 | `make -f makefile_gcc_linux -j8 -k` | Compile everything. |
-| `make -f makefile_gcc_linux clean` | Clean. |
+| `make -f makefile_gcc_linux clean` | Clean. `Plugins` is kept, because it can contain your own plugins. Use the same `ENABLE_TESTS` and `DEBUG` as for the build. |
 
-Everything except `check`, `test`, `main` and `clean` currently **fails, and that is expected**: the exit code is non-zero
-until every unit compiles. The output goes to `Release.64.linux.gcc`.
+`status` and the build without a target **fail, and that is expected**: they also try the Windows-only units.
 
 Rules:
 - Do not add stubs to make a file compile. A missing implementation must remain an error.
@@ -39,11 +70,16 @@ Rules:
 - Invalid UTF-8 bytes in names are mapped to U+DC80 - U+DCFF and back.
 - `FILE_ATTRIBUTE_READONLY` means no write permissions, `FILE_ATTRIBUTE_HIDDEN` - a leading dot, `FILE_ATTRIBUTE_REPARSE_POINT` - a symlink.
 - `fileattr` changes write permissions, ownership and access and modification times. The owner can be an account name or a numeric UID. Ownership and timestamp changes apply to the link itself and preserve its group. NTFS compression, encryption and sparse flags are Windows-only.
+- Printing requires the CUPS commands `lpstat` and `lp` in `PATH`. Far reads the printer list and sends each regular file to `lp` through standard input without invoking a shell. Only the parsing of the printer list is tested, not printing.
+- The hotplug list shows active mounts of removable media and optical drives. Ctrl+R refreshes it. Delete reports `ENOTSUP` without unmounting or ejecting the device.
+- The attributes dialog changes write permissions, ownership and access and modification times. It applies only edited fields. The symlink target is read-only and recursive changes do not follow links.
 - Creation time can be read, but not set.
 - `copy_file` copies the contents, permissions (subject to `umask`, new files only) and the access and modification times of regular files. Holes are written as zeros. Flags are not supported.
   - An existing file is replaced with a complete copy, never rewritten: after an error, cancellation or exception it is intact. Links to it stay links. Its other hard links keep the old contents. Only `PROGRESS_STOP` replaces it with an incomplete copy.
   - The replacement keeps the owner, permissions, ACL and `user.*` attributes of the existing file. If that is not possible, or if files cannot be created in its directory, it is an error.
   - If the destination is moved or replaced during the copying, it is `EBUSY` and nothing is overwritten. A killed process can leave `.far-*.tmp` next to an existing file, or an incomplete new one.
+- The panel copy and move dialogs (F5 and F6) support progress, cancellation and appending. Appending needs read and write access and room for a complete combined file. Both stop and cancel discard the incomplete panel copy. The panel refuses to replace a symbolic link or a read-only file. NTFS security, encryption and junction options are unavailable.
+- Moves use rename where possible. After copying between filesystems, Far checks the source identity before deletion. A directory move is a sequence of operations and cancellation can leave completed files at the destination.
 
 Paths (`pathmix`, `cvtname`) on Linux:
 - The only separator is `/`. `\` and `:` are ordinary characters, there are no drives, UNC paths or `\\?\` prefixes. An absolute path is `root_type::posix`.
@@ -67,7 +103,7 @@ Directories (`dirmix`) on Linux:
 - The tests cover `TestFolder`, `CutToExistingParent` and the code that `FarChDir` and `CreatePath` call (`change_directory`, `create_path`). Console notification and the call to `TreeList::AddTreeName` still need integration tests.
 
 Drive menu (`diskmenu`, `drivemix`) and file panel (`filelist`) on Linux:
-- These are the original Alt+F1 / Alt+F2 menu and file panel. They compile, but cannot be linked or run until the units they need are ported. The tests cover the list of locations, the initial position, the text and hotkeys of the items and the key codes, but not the menu on the screen, switching the panel or Alt+letter search in it.
+- These are the original Alt+F1 / Alt+F2 menu and file panel. The unit tests cover the list of locations, the initial position, the text and hotkeys of the items and the key codes. The menu, switching the panels and Alt+letter search were tested in the running Far.
 - There are no drive letters. The menu shows `/`, the home directory, `/media`, `/mnt`, `/run/media` (if they exist), and then the mounted file systems by path. The hotkeys are `/` for the root and `1` - `9`, `0` for the next ten.
 - Ctrl+H also shows the mounts in `/boot`, `/dev`, `/etc`, `/proc`, `/run`, `/snap`, `/sys`, `/usr` and `/var`. Kernel interfaces (`proc`, `sysfs`, `cgroup2` etc.), mounted files and mounts hidden by others are never shown.
 - The initial position is the longest location that contains the current directory: `/mnt/a` is not a parent of `/mnt/ab`. The path is compared as is, links are not resolved.
@@ -76,7 +112,7 @@ Drive menu (`diskmenu`, `drivemix`) and file panel (`filelist`) on Linux:
 - The label is from `/dev/disk/by-label`. All optical discs are "CD-ROM", `tmpfs` is a RAM disk.
 - Windows only, not in the menu: disconnecting and ejecting (Del, Shift+Del), closing the tray (Ins), renaming the volume (Shift+F6), names from the shell, virtual disks. Far does not mount or unmount anything.
 - In the panel: hard links are considered supported everywhere except FAT and exFAT, there are no streams. If reading a directory fails, the message shows the system error.
-- After a deletion or renaming the cursor and the selection are restored by the exact name: if `readme` is gone, `README` is not touched. The same applies to all other searches by full name, including macros and plugin panels, and on case-insensitive file systems too. Alt+letter search still ignores the case. The rule (`find_file_name`) is tested, the panel itself is not.
+- After a deletion or renaming the cursor and the selection are restored by the exact name: if `readme` is gone, `README` is not touched. The same applies to all other searches by full name, including macros and plugin panels, and on case-insensitive file systems too. Alt+letter search still ignores the case. The rule (`find_file_name`) is tested, restoring the cursor and the selection in the panel is not.
 - `GetPathRoot` resolves links and returns the mount point with a slash at the end: `/`, `/home/`, `/mnt/server/` (a mounted file is returned without it). It is what the drive is in Windows, so plugins and `!:` get it too. Without `/proc` it is always `/`.
 - `ExtractComputerName` is always empty: there are no network paths, and the source of a mount (`server:/export`) is not used instead.
 - `flink` creates hard links and symbolic links. Copying a symlink preserves its target, including relative or dangling targets. `HoldTarget` preserves the supplied target text. Junctions and volume mounts fail with `ENOTSUP`. Linux has no NTFS streams. The panel reports one stream with the file size.
@@ -87,7 +123,7 @@ Drive menu (`diskmenu`, `drivemix`) and file panel (`filelist`) on Linux:
 - UTF-16LE and UTF-16BE searches handle both byte alignments and surrogate pairs across block boundaries. The search worker passes C++ exceptions to the UI thread on completion.
 
 Editor, viewer, quick view, tree and deletion on Linux:
-- `editor`, `fileedit`, `viewer`, `qview`, `treelist`, `dirinfo`, `delete`, `file_io`, `editcontrol`, `stddlg`, `mix`, `copy_progress` and `codepage_selection` are the original units. They compile, but interaction through the full user interface still needs testing. The functions of `os::fs`, `codepage`, `encoding`, `filestr` and `flink` they use are tested.
+- `editor`, `fileedit`, `viewer`, `qview`, `treelist`, `dirinfo`, `delete`, `file_io`, `editcontrol`, `stddlg`, `mix`, `copy_progress` and `codepage_selection` are the original units. In the running Far only basic viewing, editing and saving of a UTF-8 file has been tested, see the list at the beginning. Quick view, the tree, deletion, other code pages and backups have not. The functions of `os::fs`, `codepage`, `encoding`, `filestr` and `flink` they use are tested.
 - Code pages are converted by `iconv`. Only those known to both Windows and `iconv` are available. ANSI and OEM are chosen by the language of the user, e.g. 1250 and 852 for Polish, 1252 and 850 if it is unknown.
 - Characters above U+FFFF are one `wchar_t`. UTF-16 files are read and written losslessly, including unpaired surrogates, and the positions in them are still counted in UTF-16 units.
 - Automatic detection: the BOM, UTF-8, UTF-16 by the content (own heuristics, the results can differ from `IsTextUnicode`), `uchardet`. There is no second opinion from MLang.
@@ -137,7 +173,7 @@ Terminal (`console`, `platform.terminal`) on Linux:
 - `TERM=dumb`: no sequences, only the keys, drawing is `ENOTSUP`. `TERM=linux`: no keyboard protocols or cursor shapes.
 - Terminals do not expose the keyboard layout: virtual key codes are from the US one, and characters that are not there, e.g. Alt+ą, have the code 0 and the right `UnicodeChar`. Combinations with Win are ignored.
 - Control characters in titles are replaced, directories (`OSC 7`) are percent-encoded, so neither can inject a sequence.
-- The tests use real pseudoterminals, but not real terminal emulators: the output is checked by a minimal one in `platform.terminal.cpp`. The original `console.vt_*` tests run too. `ScreenBuf` is tested without `Flush`, which needs the macros and the window manager and cannot be linked yet.
+- The unit tests use real pseudoterminals, but not real terminal emulators: the output is checked by a minimal one in `platform.terminal.cpp`. The original `console.vt_*` tests run too. `ScreenBuf` is tested without `Flush`, which needs the macros and the window manager.
 - `SetPalette` changes the colours only if the terminal tells the current ones first (`OSC 4`), because they are restored on leave, suspend and fatal signals. Otherwise it fails and changes nothing. `TERM=linux` and `TERM=dumb` are `ENOTSUP`.
 - The palette and grapheme cluster (mode 2027) queries wait for 1 second. After one timeout there are no more of them until the next enter. An unknown state of grapheme clusters is considered off.
 - `SetSize` and `SetScreenBufferSize` are the same: they ask the terminal to change its window, at least 20x10. Many terminals ignore that, and it is `ENOTSUP` if the size is not the requested one in 500 ms. Maximizing is only a request too, its result is unknown.
@@ -164,12 +200,12 @@ Keyboard (`keyboard`) on Linux:
 - Key calculations and conversions are the original ones: `InputRecordToKey`, `KeyToInputRecord`, `TranslateKeyToVK`, `FarKeyToInputRecord`, `KeyNameToKey`, `KeyToText`, `KeyToKeyLayout`.
 - `Xlat` converts characters in both directions using `XLat.Table1` and `XLat.Table2` and applies `XLat.Rules1`–`XLat.Rules3`. The terminal cannot report or switch the current keyboard layout, so Far ignores `XLat.Layouts` and layout-specific rules.
 - `GetInputRecord` waits for the console and the event of `main_loop_process_messages` at the same time, without polling. The event can be set from any thread, before or during the wait, including in the middle of a sequence. Several signals before the wait are one. If there is also input, it is first, and the event remains. Only one thread should read the input.
-- `GetInputRecord`, `PeekInputRecord` and `WaitKey` compile, but cannot be linked yet: they need the macros, plugins and window manager. The tests cover what they use: the wait and the calculations.
+- `GetInputRecord`, `PeekInputRecord` and `WaitKey` have no unit tests: they need the macros, plugins and window manager. The unit tests cover what they use: the wait and the calculations.
 - If the terminal is gone and `SIGHUP` is ignored (otherwise it ends the process), Far is told to exit as if its window was closed in Windows. Whatever is still waiting for a key gets Esc, at most 5 times per second. This part is not tested.
 - A character above U+FFFF, e.g. an emoji, has no key code: the key is `KEY_NONE`, and the character is only in the `INPUT_RECORD`. So it cannot be typed yet.
 - The layout is always US: no national layouts, dead keys or AltGr detection. Alt+ą is `KEY_ALT` + U+0105, not Alt+A. `KeyToKeyLayout` finds the US equivalent only if it is in the XLat tables.
 - Terminals do not expose system settings, so these are the defaults: the wheel scrolls 3 lines or characters, the repeat is 500 ms and about 16 per second.
-- `InitConsole`, `CloseConsole` and `SetVideoMode` of `interf` compile and need integration tests with the window manager. Tests cover the `console` functions they call.
+- The startup and exit of Far use `InitConsole` and `CloseConsole` of `interf`. `SetVideoMode` has not been tested in the running Far. The unit tests cover the `console` functions they call.
   - `InitConsole` fails with a message if there is no terminal, it does not support control sequences or its size or mode is not available.
   - Ctrl+C is an ordinary key, there is no Ctrl+Break. Signals restore the terminal and end the process immediately, without the usual exit of Far.
   - The initial title is unknown, the terminal restores it itself if it can. Icons cannot be changed, so `consoleicons` and the options `Interface.SetIcon`, `IconIndex` and `SetAdminIcon` are Windows only. `IsConsoleFullscreen` is always false: it is about the hardware text mode.
@@ -184,7 +220,7 @@ Text, time and waiting on Linux:
 - Far supports threads, mutexes, unnamed events, `wait_any`, `wait_all` and ordinal comparison. Thread, mutex, event and wait failures raise `std::system_error`.
 - `os::thread` can be waited for together with events. It is signaled when its function has returned and its `thread_local` objects are destroyed, `join` waits for the thread itself. `get_id` is the system id, the same as in `/proc/self/task`. A running thread needs two descriptors.
 - `wait_all` resets automatic events only when everything is signaled at the same time. If another thread takes one of them at that very moment, the rest are set again, so for an instant they can look reset. The same handle twice is `EINVAL`.
-- `os::mutex` is recursive, also through different instances with the same name. Named ones work between processes of the same user: `configdb` opens the databases under them.
+- `os::mutex` is recursive, also through different instances with the same name. Named ones work between processes of the same user: `configdb` initialises the databases under them.
   - They are `flock` locks on `<name>.lock` in `/run/user/<uid>/far-manager-locks`, or in `/tmp/far-manager-locks-<uid>` if there is no `/run/user/<uid>`. The system releases them when the process ends, even after `SIGKILL`. There is no `WAIT_ABANDONED`.
   - The environment (`HOME`, `XDG_*`, `TMPDIR`) is not used, so all processes of the user find the same files. The exceptions are processes that see another `/run/user` or `/tmp`, e.g. in containers, and the moment when `/run/user/<uid>` appears or disappears (the first login, the last logout) while a mutex is in use.
   - The directories and files must belong to the user and be inaccessible to others, links are not followed. Anything else is an error, mostly `EPERM`, there is no fallback to another path. So another user can prevent the locking by creating that directory in `/tmp` first, but cannot interfere with it in any other way.
@@ -210,15 +246,17 @@ Regular expressions (`RegExp`) on Linux:
 - Thread names fit in 15 UTF-8 bytes. Debug output goes to standard error. Debugger detection reads `TracerPid` from `/proc/thread-self/status`.
 
 User interface and settings on Linux:
-- Dialogs, menus, edit controls, filters, highlighting, history, macros, the plugin manager and the databases compile, but some of the units they need are not ported yet, so none of them can be run.
+- Dialogs, menus, edit controls, filters, highlighting, history, macros, the plugin manager and the databases are the original ones and are linked into Far. Only what is listed at the beginning has been tested in the running Far.
+- Plugin and other hierarchical settings (`configdb`): the database is closed synchronously before the call returns. Windows closes it in the background and uses a named event to wait for that. Creating, checking and importing a database is protected by a mutex between the Far processes of the user. After that SQLite handles concurrent access.
 - For dialog lists and macro results, `os::memory::is_pointer` rejects small integers and checks whether the address lies in a readable mapping in `/proc/self/maps`. It returns false if the map is unavailable. The caller still needs a live object of the expected type.
 - `KeyMacro::CallFar` handles POSIX paths and the terminal bell. `kbdLayout` returns 0 because the terminal does not expose its keyboard layout. `Window.Scroll` returns false because the terminal owns the scrollback.
-- The tests cover the edit controls, `use_forward_slashes`, `open_stream`, `copy_file` and the hotkey reservation in menus. `configdb`, `fnparse`, `hilight`, `map_file`, `plugins` and `sqlitedb` are covered by compilation checks.
+- The task list reads PIDs and names from `/proc`. F2 shows the executable path when available and Ctrl+R refreshes the list. After confirmation Delete sends `SIGTERM` through a `pidfd`, avoiding PID reuse. Far excludes itself and PID 1. Entries without a process descriptor are view-only. A terminal cannot switch windows.
+- The unit tests cover the edit controls, `use_forward_slashes`, `open_stream`, `copy_file` and the hotkey reservation in menus. `configdb`, `fnparse`, `hilight`, `map_file`, `plugins` and `sqlitedb` are not in the native unit tests.
 - The double click time is 500 ms, the default one in Windows: terminals do not expose it.
 - Key codes have only 16 bits for a character, so characters above U+FFFF cannot be keys yet. In the highlighting settings they are stored in `Mark`, and the legacy `MarkChar` is 0.
 - The `S` modifier of list files (`!@S!`) does not change `\`: it is a part of the name.
 - Plugin adapters are `Adapters/*.so`.
-- `config` is only compiled: the options cannot be loaded or saved yet. The defaults that differ from Windows:
+- Far loads the options (`config`) at startup. Changing and saving them has not been tested separately. The defaults that differ from Windows:
   - `System.Executor`: `~` is `%HOME%`, `Comspec` is `%SHELL%`, `ComspecArguments` is `-c {0}`.
   - `System.QuotedSymbols` also has `$*?|<>#~"\`, tab and newline. Names are still only enclosed in `"`, which does not disable `$`, `` ` ``, `"` and `\` in the shell.
   - The `exec` mask group is `*.sh,*.run,*.appimage`. The executable permission is not considered.
@@ -235,21 +273,21 @@ Plugins on Linux. Run in the `plugins` directory:
 | `make -f makefile_all_gcc_linux clean` | Remove the files made by this build. Anything else in the output directories is kept. |
 
 - The names, sources, `.def` files and docs come from the original `makefile_gcc` of each plugin. One plugin: `make -C align -f ../makefile_gcc_linux`. The output goes to `<plugin>/Release.64.linux.gcc`.
-- Built, 10 of 16: `align`, `autowrap`, `brackets`, `compare`, `drawline`, `editcase`, `filecase`, `hlfviewer`, `samefolder`, `tmppanel`. There is no Linux Far to run them in yet. `compare`, `filecase`, `hlfviewer` and `tmppanel` are tested on real files through their exported functions, but with a test host (`common/posix/plugin_test_host.hpp`). For the rest nothing beyond loading and the metadata has been tested.
+- Built, 10 of 16: `align`, `autowrap`, `brackets`, `compare`, `drawline`, `editcase`, `filecase`, `hlfviewer`, `samefolder`, `tmppanel`. `compare`, `filecase`, `hlfviewer` and `tmppanel` are tested on real files through their exported functions, but with a test host (`common/posix/plugin_test_host.hpp`). For the rest nothing beyond loading and the metadata has been tested. In the running Far only opening the `compare` dialog has been tested.
 - `compare` treats names as case-sensitive. Content comparison reads symbolic link targets literally and skips recursion through links. Devices and pipes produce an open error. If panel names change order, the plugin skips selection. It leaves the terminal title unchanged.
-- On Linux, `AdvControl(ACTL_CHECKESCAPE)` calls Far’s `CheckForEscSilent()`. It checks one input event and reports Esc, Break or shutdown. The plugin test simulates the host response. End-to-end testing requires a running Far.
+- On Linux, `AdvControl(ACTL_CHECKESCAPE)` calls Far’s `CheckForEscSilent()`. It checks one input event and reports Esc, Break or shutdown. The plugin test simulates the host response. Interrupting an operation with Esc has not been tested in the running Far.
 - `plugapi.cpp` compiles on Linux. `os::fs::create_file` ignores Windows sharing flags. Linux currently omits logging of regular expression errors in `RegExpControl`.
 - `filecase`: nothing is ever overwritten. If the new name already exists, or the file system does not support `RENAME_NOREPLACE`, the item silently keeps its name. This most likely includes any change of case on case-insensitive file systems, e.g. FAT (not tested). Links are renamed, but not followed. `\` and the dot at the end are parts of the name.
 - `hlfviewer`: `%NAME%` in the command line is case-sensitive. The temporary file for unsaved text is UTF-8 and readable only by the user.
 - `tmppanel`: lists use UTF-8 or UTF-16 with a byte order mark. Without a mark the bytes are interpreted as native file names, including invalid UTF-8. Saving uses UTF-8 or UTF-16LE with a mark. A list cannot represent a name containing CR or LF. The `<` command runs through `/bin/sh` and captures standard output and errors. Opening a file from a menu requires `xdg-open`.
-- The output directory is fixed. Accepted command line variables: `CC`, `CXX`, `GCC_PREFIX`, `DEBUG`, `USERC`, `USERCPP`. All others are errors, as well as `-e`, `-i` and `-t`.
+- The output directory is fixed. Accepted command line variables: `CC`, `CXX`, `GCC_PREFIX`, `DEBUG`, `USERC`, `USERCPP`, `INSTALL_DIR` (an absolute path, only for the `install` target). All others are errors, as well as `-e`, `-i` and `-t`.
 - Not ported, 6 of 16: `arclite`, `emenu`, `farcmds`, `luamacro`, `network`, `proclist`.
 - `plugins/common/posix/windows.h` has only the types and string functions used by the ported plugins. The no stubs rule applies there too. Comparison is ordinal, not linguistic.
 - File names must be converted with `plugins/common/posix/native_name.hpp`: the rules are the same as in `os::fs`, including the names that are not UTF-8.
 - Link with `-z defs`: an API that is not ported is a build error.
 
 Plugin loader (`plclass`, `os::rtdl`) on Linux:
-- This is the original `native_plugin_factory`. It compiles, but cannot be linked or run until the user interface is ported. The tests cover what it calls: on the 10 plugins above they find the exports, load the original `native_plugin_module`, look up the functions, call `GetGlobalInfoW` and unload it. `SetStartupInfoW` and everything after it has not been tested in Far.
+- This is the original `native_plugin_factory`. The tests cover what it calls: on the 10 plugins above they find the exports, load the original `native_plugin_module`, look up the functions, call `GetGlobalInfoW` and unload it. What follows, from `SetStartupInfoW` on, has been tested in the running Far only by opening the `compare` dialog.
 - Linux does not load OEM plugins from Far 1.x. The `-u` option for their registry settings is available only on Windows.
 - A plugin is a `*.so` file (the case matters) that exports `GetGlobalInfoW`. As in Windows, the search only reads the file (`os::rtdl::find_export`, libelf): nothing is loaded or executed. Executables, libraries for other architectures, libraries without section headers, pipes and devices are not plugins. The reason is in the log.
 - Modules are loaded with `RTLD_NOW | RTLD_LOCAL`: a missing dependency or symbol is an error with the text from `dlerror`. The directory of the plugin is not searched for its dependencies, use `RUNPATH` with `$ORIGIN`.
@@ -271,10 +309,10 @@ Exceptions and crashes (`exception_handler`) on Linux:
 - The tests run every crash in a child process with core dumps disabled. The exception dialog is not tested. `exception_handler_test.cpp` is only compiled: its test needs the original `Plugin` class and `unhandled_exception_filter`, and these need the whole user interface.
 
 Startup (`main.cpp`) on Linux:
-- It compiles, but cannot be linked or run yet: much of what it calls is in the units that are not ported, e.g. `interf`.
+- This is the original entry point of `Far`. Startup with the panels and the exit with F10 were tested in the running Far.
 - The arguments are read from `/proc/self/cmdline`: they can be needed before `main()`.
 - Only `-` starts a switch: `/` starts a path. Use `./-name` for names that start with `-`.
-- Default profile: `$XDG_CONFIG_HOME/Far Manager/Profile` (`~/.config`), local profile: `$XDG_STATE_HOME/Far Manager/Profile` (`~/.local/state`). Missing directories are created with the default permissions (`umask`), not with 0700 recommended by the XDG specification. The tests create them in the same way as `InitProfile`, but `InitProfile` itself cannot be run yet.
+- Default profile: `$XDG_CONFIG_HOME/Far Manager/Profile` (`~/.config`), local profile: `$XDG_STATE_HOME/Far Manager/Profile` (`~/.local/state`). Missing directories are created with the default permissions (`umask`), not with 0700 recommended by the XDG specification. The unit tests create them in the same way as `InitProfile`, but do not run `InitProfile` itself.
 - `%NAME%` is expanded in the same way as in Windows, but the names are case-sensitive.
 - Not applicable, Windows only: SEH and vectored handlers, CRT reports and the invalid parameter handler, `SetErrorMode`, the low-fragmentation heap, `RegisterApplicationRestart`, `SetConsoleKeyShortcuts`.
 - `exception.cpp` uses logging and stack traces. Linux system errors come from `errno`. `new_handler` handles failed C++ allocations through `std::set_new_handler`. On a terminal Enter retries and Esc declines (followed by Enter in canonical mode). Without a terminal it throws `std::bad_alloc`. This does not cover `malloc`.
@@ -287,7 +325,7 @@ Startup (`main.cpp`) on Linux:
 
 ### Logging (`log`) on Linux
 
-- Far retains its log levels, filtering, `sync` and `async` modes and support for multiple sinks. The environment variable names contain dots, so use `env` in Bash instead of `export`. The example below will work once the port is complete and the `./Far` executable is built.
+- Far retains its log levels, filtering, `sync` and `async` modes and support for multiple sinks. The environment variable names contain dots, so use `env` in Bash instead of `export`. Run the example below in the directory with `Far`.
 
   ```sh
   env far.log.sink=file far.log.level=debug far.log.sink.file.path=/tmp ./Far
@@ -307,6 +345,7 @@ Startup (`main.cpp`) on Linux:
 ### System and directory notifications on Linux
 
 - The original message queue wakes the input loop. Changes to `/proc/self/mountinfo` request a fresh mount list. The listener also watches `/etc/localtime` and `/etc/locale.conf` with inotify to invalidate Far’s locale cache. The process keeps its current locale and inherited environment.
+- The information panel shows the host name, effective user, current mount and physical memory from `/proc/meminfo` (MemTotal and MemAvailable). With power status enabled, it reads `/sys/class/power_supply` and lists each system battery separately. Remaining time is shown only when the driver reports it.
 - Power notifications depend on kernel `power_supply` events while a subscriber is active. There is no periodic battery check. If a container blocks a source, the other sources still work.
 - `FileSystemWatcher` uses inotify for one directory and its immediate entries. It groups ordinary changes into at most one refresh request per second. Moving or removing the directory, unmounting it or overflowing the queue invalidates the watch and requests a refresh immediately. On refresh, `restart_if_needed()` retries the original path.
 

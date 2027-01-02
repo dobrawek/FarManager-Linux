@@ -37,6 +37,11 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // Self:
 #include "copy.hpp"
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 // Internal:
 #include "keys.hpp"
 #include "flink.hpp"
@@ -131,26 +136,32 @@ private:
 	// called by copy_selected_items 4 times
 	COPY_CODES ShellCopyOneFile(string_view Src, const os::fs::find_data& SrcData, string& strDest, int KeepPathPos, bool Rename, std::optional<error_state_ex>& ErrorState);
 
+#ifdef _WIN32
 	void CheckStreams(string_view Src, string_view DestPath);
+#endif
 
 	// called by ShellCopyOneFile
-	bool ShellCopyFile(string_view SrcName, const os::fs::find_data& SrcData, string& strDestName, bool Append, std::optional<error_state_ex>& ErrorState);
+	bool ShellCopyFile(string_view SrcName, const os::fs::find_data& SrcData, string& strDestName, bool Append, const os::fs::find_data& DestData, std::optional<error_state_ex>& ErrorState);
 
 	// called by ShellCopyFile
-	bool ShellSystemCopy(string_view SrcName, string_view DestName, const os::fs::find_data& SrcData);
+	bool ShellSystemCopy(string_view SrcName, string_view DestName, const os::fs::find_data& SrcData, bool Append = false, bool Replace = false);
 
-	bool DeleteAfterMove(string_view Name, os::fs::attributes Attr);
+	bool DeleteAfterMove(string_view Name, os::fs::find_data const& Data);
 
 	// called by ShellCopyOneFile
 	bool AskOverwrite(const os::fs::find_data& SrcData, string_view SrcName, string_view DestName, os::fs::attributes DestAttr, bool SameName, bool Rename, bool AskAppend, bool& Append, string& strNewName, bool& Retry);
 
+#ifdef _WIN32
 	os::security::descriptor GetSecurity(string_view FileName);
 	void SetSecurity(string_view FileName, const os::security::descriptor& sd);
 	void ResetSecurity(string_view FileName);
+#endif
 
 	std::pair<unsigned long long, unsigned long long> CalcTotalSize() const;
 
+#ifdef _WIN32
 	void ShellSetAttr(string_view Dest, os::fs::attributes Attr);
+#endif
 	void SetDestDizPath(string_view DestPath);
 	static intptr_t WarnDlgProc(Dialog* Dlg, intptr_t Msg, intptr_t Param1, void* Param2);
 	intptr_t CopyDlgProc(Dialog* Dlg, intptr_t Msg, intptr_t Param1, void* Param2);
@@ -178,8 +189,10 @@ private:
 	string strDestFSName;
 	DizList DestDiz;
 	string strDestDizPath;
+#ifdef _WIN32
 	char_ptr CopyBuffer;
 	const size_t CopyBufferSize;
+#endif
 	string strCopiedName;
 	string strRenamedName;
 	string strRenamedFilesPath;
@@ -246,14 +259,19 @@ static bool set_file_time(const os::fs::file& File, const auto& Times, bool cons
 		return All? Time : os::chrono::time_point{};
 	};
 
+#ifndef _WIN32
+	return File.SetTime({}, opt_time(Times.LastAccessTime), Times.LastWriteTime, {});
+#else
 	return File.SetTime(
 		opt_time(Times.CreationTime),
 		opt_time(Times.LastAccessTime),
 		Times.LastWriteTime,
 		opt_time(Times.ChangeTime)
 	);
+#endif
 }
 
+#ifdef _WIN32
 static const struct
 {
 	int CopyFlag;    // по умолчанию выставлять опцию "Copy access rights"?
@@ -277,6 +295,7 @@ SecurityCopy
 static bool ZoomedState, IconicState;
 
 static const size_t default_copy_buffer_size = 32 * 1024;
+#endif
 
 enum enumShellCopy
 {
@@ -345,9 +364,10 @@ static bool CmpFullNames(string_view const Src, string_view const Dest)
 		return out;
 	};
 
-	return equal_icase(ToFull(Src), ToFull(Dest));
+	return equal_paths(ToFull(Src), ToFull(Dest));
 }
 
+#ifdef _WIN32
 static bool CheckNulOrCon(string_view Src)
 {
 	if (HasPathPrefix(Src))
@@ -355,6 +375,7 @@ static bool CheckNulOrCon(string_view Src)
 
 	return (starts_with_icase(Src, L"nul"sv) || starts_with_icase(Src, L"con"sv)) && (Src.size() == 3 || (Src.size() > 3 && path::get_is_separator(Src)(Src[3])));
 }
+#endif
 
 static string GenerateName(string_view const Name, string_view const Path)
 {
@@ -375,12 +396,18 @@ static string GenerateName(string_view const Name, string_view const Path)
 
 static void CheckAndUpdateConsole()
 {
+#ifdef _WIN32
 	const auto hWnd = console.GetWindow();
 	if (ZoomedState != (IsZoomed(hWnd) != FALSE) && IconicState == (IsIconic(hWnd) != FALSE))
 	{
 		ZoomedState = !ZoomedState;
 		ChangeVideoMode(ZoomedState != FALSE);
 	}
+#else
+	point Size;
+	if (console.GetSize(Size) && (Size.x != ScrX + 1 || Size.y != ScrY + 1))
+		ChangeVideoMode(Size.y, Size.x);
+#endif
 }
 
 enum
@@ -608,7 +635,9 @@ ShellCopy::ShellCopy(
 	DestPanel(Global->CtrlObject->Cp()->GetAnotherPanel(SrcPanel)),
 	SrcPanelMode(SrcPanel->GetMode()),
 	DestPanelMode(ToPlugin? DestPanel->GetMode() : panel_mode::NORMAL_PANEL),
+#ifdef _WIN32
 	CopyBufferSize(!Global->Opt->CMOpt.BufferSize.Get()? default_copy_buffer_size : Global->Opt->CMOpt.BufferSize.Get()),
+#endif
 	SelCount(SrcPanel->GetSelCount())
 {
 	if (!SelCount)
@@ -632,11 +661,13 @@ ShellCopy::ShellCopy(
 		SingleSelectedFileSize = Data.FileSize;
 	}
 
+#ifdef _WIN32
 	{
 		const auto hWnd = console.GetWindow();
 		ZoomedState = IsZoomed(hWnd) != FALSE;
 		IconicState = IsIconic(hWnd) != FALSE;
 	}
+#endif
 
 	bool ShowTotalCopySize = Global->Opt->CMOpt.CopyShowTotal;
 	auto DestPlugin = ToPlugin;
@@ -709,6 +740,7 @@ ShellCopy::ShellCopy(
 			CopyDlg[ID_SC_MULTITARGET].Flags |= DIF_DISABLE;
 		}
 
+#ifdef _WIN32
 		auto& CurrentState = Move? SecurityMove : SecurityCopy;
 
 		// ставить опцию "Inherit access rights"?
@@ -723,8 +755,10 @@ ShellCopy::ShellCopy(
 			m_CopySecurity = *CurrentState.SavedState;
 		else
 			CurrentState.SavedState = m_CopySecurity;
+#endif
 	}
 
+#ifdef _WIN32
 	// вот теперь выставляем
 	switch (m_CopySecurity)
 	{
@@ -740,6 +774,21 @@ ShellCopy::ShellCopy(
 		CopyDlg[ID_SC_SECURITY_INHERIT].Selected = 1;
 		break;
 	}
+#else
+	if (!Link)
+	{
+		// POSIX modes and umask replace the Windows DACL choices.
+		for (auto i = ID_SC_SECURITY_TITLE + 0; i <= ID_SC_SEPARATOR2; ++i)
+			CopyDlg[i].Flags |= DIF_HIDDEN | DIF_DISABLE;
+		for (auto i = ID_SC_COMBOTEXT + 0; i < ID_SC_COUNT; ++i)
+		{
+			CopyDlg[i].Y1 -= 2;
+			CopyDlg[i].Y2 -= 2;
+		}
+		CopyDlg[ID_SC_TITLE].Y2 -= 2;
+		DlgH -= 2;
+	}
+#endif
 
 	string strCopyStr;
 
@@ -838,7 +887,7 @@ ShellCopy::ShellCopy(
 		{
 		case panel_mode::NORMAL_PANEL:
 			{
-				if ((strDestDir.empty() || !DestPanel->IsVisible() || equal_icase(strSrcDir, strDestDir)) && SelCount==1)
+				if ((strDestDir.empty() || !DestPanel->IsVisible() || equal_paths(strSrcDir, strDestDir)) && SelCount==1)
 					CopyDlg[ID_SC_TARGETEDIT].strData = SingleSelName;
 				else
 				{
@@ -943,11 +992,18 @@ ShellCopy::ShellCopy(
 			ComboList.Items[2].Text = msg(lng::MLinkTypeSymlink).c_str();
 			ComboList.Items[3].Text = msg(lng::MLinkTypeSymlinkFile).c_str();
 			ComboList.Items[4].Text = msg(lng::MLinkTypeSymlinkDirectory).c_str();
-
+#ifdef _WIN32
 			if (FilesPresent)
 				ComboList.Items[0].Flags|=LIF_SELECTED;
 			else
 				ComboList.Items[1].Flags|=LIF_SELECTED;
+#else
+			ComboList.Items[1].Flags |= LIF_DISABLE;
+			ComboList.ItemsNumber = 3;
+			if (FolderPresent)
+				ComboList.Items[0].Flags |= LIF_DISABLE;
+			ComboList.Items[FolderPresent? 2 : 0].Flags |= LIF_SELECTED;
+#endif
 		}
 		else
 		{
@@ -1005,6 +1061,16 @@ ShellCopy::ShellCopy(
 					Global->Opt->CMOpt.MultiCopy=CopyDlg[ID_SC_MULTITARGET].Selected == BSTATE_CHECKED;
 				}
 
+#ifndef _WIN32
+				// The panel supplied a literal name. Quotes, percent signs
+				// and wildcards can all occur in a POSIX path.
+				if (CopyDlg[ID_SC_TARGETEDIT].strData == strInitDestDir && DestPanelMode == panel_mode::NORMAL_PANEL)
+				{
+					m_DestList = { CurrentOnly || (SelCount == 1 && (strDestDir.empty() || !DestPanel->IsVisible() || equal_paths(strSrcDir, strDestDir)))?
+						SingleSelName : AddEndSlash(string_view(strDestDir)) };
+				}
+				else
+#endif
 				if (!CopyDlg[ID_SC_MULTITARGET].Selected)
 				{
 					m_DestList = { unquote(strCopyDlgValue) };
@@ -1059,6 +1125,7 @@ ShellCopy::ShellCopy(
 	// ***********************************************************************
 	// *** Стадия подготовки данных после диалога
 	// ***********************************************************************
+#ifdef _WIN32
 	if (CopyDlg[ID_SC_SECURITY_COPY].Selected)
 	{
 		m_CopySecurity = security::copy;
@@ -1082,6 +1149,7 @@ ShellCopy::ShellCopy(
 	{
 		(Move? SecurityMove : SecurityCopy).SavedState = m_CopySecurity;
 	}
+#endif
 
 	if (Link)
 	{
@@ -1166,7 +1234,9 @@ ShellCopy::ShellCopy(
 		Global->CtrlObject->Cp()->RightPanel()->ReadDiz();
 	}
 
+#ifdef _WIN32
 	CopyBuffer.reset(CopyBufferSize);
+#endif
 	DestPanel->CloseFile();
 	strDestDizPath.clear();
 	SrcPanel->SaveSelection();
@@ -1264,6 +1334,7 @@ ShellCopy::ShellCopy(
 
 		strNameTmp = i;
 
+#ifdef _WIN32
 		if ((strNameTmp.size() == 2) && is_alpha(strNameTmp[0]) && (strNameTmp[1] == L':'))
 			PrepareDiskPath(strNameTmp);
 
@@ -1280,6 +1351,7 @@ ShellCopy::ShellCopy(
 			Flags&=~FCOPY_MOVE;
 			Move = false;
 		}
+#endif
 		bool ShowCopyTime=(Global->Opt->CMOpt.CopyTimeRule&((Flags&FCOPY_COPYTONUL)?COPY_RULE_NUL:COPY_RULE_FILES))!=0;
 
 		if (SelCount==1 || (Flags&FCOPY_COPYTONUL))
@@ -1313,6 +1385,7 @@ ShellCopy::ShellCopy(
 		}
 
 		const auto OldCopySymlinkContents = (Flags & FCOPY_COPYSYMLINKCONTENTS) != 0;
+#ifdef _WIN32
 		// собственно - один проход копирования
 		// Mantis#45: Необходимо привести копирование ссылок на папки с NTFS на FAT к более логичному виду
 		{
@@ -1320,6 +1393,7 @@ ShellCopy::ShellCopy(
 			if (os::fs::GetVolumeInformation(GetPathRoot(strNameTmp), {}, {}, {}, &FilesystemFlags, {}) && !(FilesystemFlags & FILE_SUPPORTS_REPARSE_POINTS))
 				Flags |= FCOPY_COPYSYMLINKCONTENTS;
 		}
+#endif
 
 		auto& CurrentTotalInfo = Flags & FCOPY_COPYSYMLINKCONTENTS? TotalInfoWithCopySymlink : TotalInfo;
 		if (!CurrentTotalInfo)
@@ -1393,7 +1467,11 @@ void ShellCopy::copy_selected_items(const string_view Dest, std::optional<error_
 	DWORD Flags0 = Flags;
 
 	bool first = true;
+#ifdef _WIN32
 	const auto UseWildCards = Dest.find_first_of(L"*?"sv) != string::npos;
+#else
+	const auto UseWildCards = PointToName(Dest).find_first_of(L"*?"sv) != string::npos && !os::fs::exists(Dest);
+#endif
 	const auto copy_to_null = (0 != (Flags & FCOPY_COPYTONUL));
 	const auto move_rename = (0 != (Flags & FCOPY_MOVE));
 	bool SameDisk = false;
@@ -1408,11 +1486,13 @@ void ShellCopy::copy_selected_items(const string_view Dest, std::optional<error_
 		bool src_abspath = IsAbsolutePath(i.FileName);
 
 		bool dst_abspath = copy_to_null || IsAbsolutePath(strDest);
+#ifdef _WIN32
 		if (!dst_abspath && ((strDest.size() > 2 && strDest[1] == L':') || path::is_separator(strDest[0])))
 		{
 			strDest = ConvertNameToFull(strDest);
 			dst_abspath = true;
 		}
+#endif
 
 		if (UseWildCards)
 			strDest = ConvertWildcards(i.FileName, strDest);
@@ -1440,13 +1520,13 @@ void ShellCopy::copy_selected_items(const string_view Dest, std::optional<error_
 		}
 
 		bool check_samedisk = false, dest_changed = false;
-		if (first || strSrcDriveRoot.empty() || (src_abspath && !starts_with_icase(i.FileName, strSrcDriveRoot)))
+		if (first || strSrcDriveRoot.empty() || (src_abspath && !PathStartsWith(i.FileName, strSrcDriveRoot)))
 		{
 			strSrcDriveRoot = GetPathRoot(src_abspath? i.FileName : SrcPanel->GetCurDir());
 			SrcDriveType = os::fs::drive::get_type(strSrcDriveRoot);
 			check_samedisk = true;
 		}
-		if (!copy_to_null && (first || strDestDriveRoot.empty() || !starts_with_icase(strDest, strDestDriveRoot)))
+		if (!copy_to_null && (first || strDestDriveRoot.empty() || !PathStartsWith(strDest, strDestDriveRoot)))
 		{
 			strDestDriveRoot = GetPathRoot(strDest);
 			DestDriveType = os::fs::drive::get_type(strDestDriveRoot);
@@ -1516,7 +1596,7 @@ void ShellCopy::copy_selected_items(const string_view Dest, std::optional<error_
 		const auto pos = FindLastSlash(strDest);
 		if (!copy_to_null && pos != string::npos)
 		{
-			const auto strNewPath = strDest.substr(0, pos);
+			const auto strNewPath = strDest.substr(0, std::max(pos, 1uz));
 			const os::fs::file_status NewPathStatus(strNewPath);
 			if (!os::fs::exists(NewPathStatus))
 			{
@@ -1541,8 +1621,10 @@ void ShellCopy::copy_selected_items(const string_view Dest, std::optional<error_
 		}
 
 		// копируем полный контент, независимо от опции (но не для случая переименования линка по сети)
+#ifdef _WIN32
 		if ((DestDriveType == DRIVE_REMOTE || SrcDriveType == DRIVE_REMOTE) && !equal_icase(strSrcDriveRoot, strDestDriveRoot))
 			Flags |= FCOPY_COPYSYMLINKCONTENTS;
+#endif
 
 		first = false;
 		string strDestPath = strDest;
@@ -1713,9 +1795,13 @@ void ShellCopy::copy_selected_items(const string_view Dest, std::optional<error_
 						}
 					}
 
-					int AttemptToMove=FALSE;
+					[[maybe_unused]] int AttemptToMove=FALSE;
 
-					if ((Flags&FCOPY_MOVE) && SameDisk && !IsDirectory)
+					if ((Flags&FCOPY_MOVE) && SameDisk && !IsDirectory
+#ifndef _WIN32
+						&& !ScTree.InsideReparsePoint()
+#endif
+					)
 					{
 						AttemptToMove=TRUE;
 						int Ret;
@@ -1759,11 +1845,12 @@ void ShellCopy::copy_selected_items(const string_view Dest, std::optional<error_
 						}
 					}
 
+#ifdef _WIN32
 					auto SaveOvrMode = OvrMode;
 
 					if (AttemptToMove)
 						OvrMode = overwrite::yes_all;
-
+#endif
 					string strCopyDest=strDest;
 
 					do
@@ -1772,8 +1859,10 @@ void ShellCopy::copy_selected_items(const string_view Dest, std::optional<error_
 					}
 					while (SubCopyCode==COPY_RETRY);
 
+#ifdef _WIN32
 					if (AttemptToMove)
 						OvrMode=SaveOvrMode;
+#endif
 
 					switch (SubCopyCode)
 					{
@@ -1790,6 +1879,10 @@ void ShellCopy::copy_selected_items(const string_view Dest, std::optional<error_
 
 					case COPY_SKIPPED:
 					case COPY_FAILURE:
+#ifndef _WIN32
+						if (IsDirectory && !os::fs::is_directory_symbolic_link(SrcData))
+							ScTree.SkipDir();
+#endif
 						CP->skip(SrcData.FileSize);
 						break;
 
@@ -1804,19 +1897,25 @@ void ShellCopy::copy_selected_items(const string_view Dest, std::optional<error_
 
 				// здесь нужны проверка на InsideReparsePoint, иначе
 				// при мувинге будет удаление файла, что крайне неправильно!
-				if (SubCopyCode == COPY_SUCCESS && Flags & FCOPY_MOVE && !ScTree.InsideReparsePoint())
+				if (SubCopyCode == COPY_SUCCESS && Flags & FCOPY_MOVE && !ScTree.InsideReparsePoint()
+#ifndef _WIN32
+					// A trailing slash on the traversal root dereferences a directory
+					// symlink before ScanTree can identify it as a link.
+					&& NeedRename
+#endif
+				)
 				{
 					if (IsDirectory)
 					{
 						if (ScTree.IsDirSearchDone() || (os::fs::is_directory_symbolic_link(SrcData) && !(Flags & FCOPY_COPYSYMLINKCONTENTS)))
 						{
-							if (DeleteAfterMove(strFullName, SrcData.Attributes))
+							if (DeleteAfterMove(strFullName, SrcData))
 								TreeList::DelTreeName(strFullName);
 						}
 					}
 					else
 					{
-						DeleteAfterMove(strFullName, SrcData.Attributes);
+						DeleteAfterMove(strFullName, SrcData);
 					}
 				}
 			}
@@ -1824,7 +1923,7 @@ void ShellCopy::copy_selected_items(const string_view Dest, std::optional<error_
 
 		if ((Flags & FCOPY_MOVE) && CopyCode == COPY_SUCCESS)
 		{
-			if (DeleteAfterMove(i.FileName, i.Attributes))
+			if (DeleteAfterMove(i.FileName, i))
 			{
 				if ((i.Attributes & FILE_ATTRIBUTE_DIRECTORY))
 					TreeList::DelTreeName(i.FileName);
@@ -1844,6 +1943,21 @@ void ShellCopy::copy_selected_items(const string_view Dest, std::optional<error_
 
 
 // абсолютно невменяемая функция. функция таких размеров вменяема быть не может. переписать ASAP
+
+#ifndef _WIN32
+static bool same_copy_source(string_view const Name, os::fs::find_data const& Expected, bool const RequireRegular = false)
+{
+	struct stat Status;
+	if (lstat(os::fs::to_native(ConvertNameToFull(Name)).c_str(), &Status) ||
+		(RequireRegular && !S_ISREG(Status.st_mode)) || Status.st_ino != Expected.FileId || Status.st_dev != Expected.DeviceId)
+		return false;
+
+	os::fs::find_data Current;
+	return os::fs::get_find_data(Name, Current) &&
+		Current.FileId == Expected.FileId && Current.DeviceId == Expected.DeviceId &&
+		(os::fs::is_directory(Expected) || (Current.FileSize == Expected.FileSize && Current.LastWriteTime == Expected.LastWriteTime));
+}
+#endif
 
 COPY_CODES ShellCopy::ShellCopyOneFile(
 	const string_view Src,
@@ -1934,7 +2048,27 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 			AbortCopyToItself(DestAttr);
 	}
 
+#ifdef _WIN32
 	if (!(Flags&FCOPY_COPYTONUL) && !equal_icase(strDestPath, L"prn"sv))
+#else
+	ErrorState.reset();
+	if (SameName)
+		return COPY_SKIPPED;
+
+	if (os::fs::is_directory_reparse_point(DestAttr))
+	{
+		errno = ELOOP;
+		ErrorState = os::last_error();
+		Message(MSG_WARNING, *ErrorState, msg(lng::MError), { msg(lng::MCannotCopyTo), strDestPath }, { lng::MOk });
+		return COPY_SKIPPED;
+	}
+
+	if ((SrcData.Attributes & FILE_ATTRIBUTE_DIRECTORY) &&
+		PathStartsWith(ConvertNameToReal(strDestPath), ConvertNameToReal(Src)))
+		AbortCopyToItself(SrcData.Attributes);
+
+	if (!(Flags & FCOPY_COPYTONUL))
+#endif
 		SetDestDizPath(strDestPath);
 
 	CP->SetNames(Src, strDestPath);
@@ -1943,6 +2077,7 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 	const auto IsReparsePoint = (SrcData.Attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 
 	bool CopySymlinkContents = (Flags & FCOPY_COPYSYMLINKCONTENTS) != 0;
+#ifdef _WIN32
 	if (!IsDirectory && IsReparsePoint && RPT == RP_EXACTCOPY && !CopySymlinkContents)
 	{
 		if (SrcData.Attributes & FILE_ATTRIBUTE_SPARSE_FILE)
@@ -1971,6 +2106,17 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 	{
 		CheckStreams(Src, strDestPath);
 	}
+#else
+	// A symlink to a directory is itself a link. mkdir must not
+	// replace it with an empty directory on a shallow copy.
+	if (!Rename && IsReparsePoint && !CopySymlinkContents && RPT == RP_EXACTCOPY)
+	{
+		if (!MkSymLink(Src, strDestPath, RPT, ErrorState))
+			return COPY_FAILURE;
+		strCopiedName = PointToName(strDestPath);
+		return COPY_SUCCESS;
+	}
+#endif
 
 		if (IsDirectory || (IsReparsePoint && RPT == RP_EXACTCOPY && !CopySymlinkContents))
 		{
@@ -1990,6 +2136,7 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 					if (Global->Opt->CMOpt.PreserveTimestamps)
 						m_CreatedFolders.emplace_back(strDestPath, SrcData);
 
+#ifdef _WIN32
 					auto SetAttr = SrcData.Attributes;
 
 					if (SrcDriveType == DRIVE_CDROM && (SetAttr & FILE_ATTRIBUTE_READONLY))
@@ -1997,6 +2144,7 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 
 					if (SetAttr!=DestAttr)
 						ShellSetAttr(strDestPath,SetAttr);
+#endif
 
 					return COPY_SKIPPED_DIRECTORY;
 				}
@@ -2010,6 +2158,10 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 				while (!os::fs::move_file(Src, strDestPath))
 				{
 					ErrorState = os::last_error();
+#ifndef _WIN32
+					if (ErrorState->Win32Error == EXDEV)
+						return COPY_FAILURE;
+#endif
 					switch (OperationFailed(*ErrorState, Src, lng::MError, msg(lng::MCopyCannotRenameFolder), true, false))
 					{
 					case operation::retry:
@@ -2017,6 +2169,7 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 
 					case operation::skip:
 					{
+#ifdef _WIN32
 						const auto tmpsd = GetSecurity(Src);
 
 						SECURITY_ATTRIBUTES TmpSecAttr{ sizeof(TmpSecAttr), tmpsd? tmpsd.get() : nullptr };
@@ -2045,6 +2198,9 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 
 						TreeList::AddTreeName(strDestPath);
 						return COPY_SUCCESS;
+#else
+						return COPY_SKIPPED;
+#endif
 					}
 
 					default:
@@ -2053,8 +2209,10 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 				}
 
 
+#ifdef _WIN32
 				if (m_CopySecurity == security::inherit)
 					ResetSecurity(strDestPath);
+#endif
 
 				const auto NamePart = PointToName(strDestPath);
 				if (NamePart.size() == strDestPath.size())
@@ -2066,17 +2224,23 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 				return SameName? COPY_SKIPPED : COPY_SUCCESS_MOVE;
 			}
 
+#ifdef _WIN32
 			const auto sd = GetSecurity(Src);
 
 			SECURITY_ATTRIBUTES SecAttr{ sizeof(SecAttr), sd? sd.get() : nullptr };
+#endif
 			if (RPT!=RP_SYMLINKFILE && SrcData.Attributes&FILE_ATTRIBUTE_DIRECTORY)
 			{
+#ifdef _WIN32
 				while (!os::fs::create_directory(
 					// CreateDirectoryEx preserves reparse points,
 					// so we shouldn't use template when copying with content
 					os::fs::is_directory_symbolic_link(SrcData) && (Flags & FCOPY_COPYSYMLINKCONTENTS)? L""sv : Src,
 					strDestPath,
 					sd? &SecAttr : nullptr))
+#else
+				while (!os::fs::create_directory(Src, strDestPath))
+#endif
 				{
 					ErrorState = os::last_error();
 					const auto MsgCode = Message(MSG_WARNING, *ErrorState,
@@ -2104,14 +2268,17 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 				if (Global->Opt->CMOpt.PreserveTimestamps)
 					m_CreatedFolders.emplace_back(strDestPath, SrcData);
 
+#ifdef _WIN32
 				auto SetAttr = SrcData.Attributes;
 
 				if (SrcDriveType == DRIVE_CDROM && (SetAttr & FILE_ATTRIBUTE_READONLY))
 					SetAttr&=~FILE_ATTRIBUTE_READONLY;
 
 				ShellSetAttr(strDestPath, SetAttr);
+#endif
 			}
 
+#ifdef _WIN32
 			// [ ] Copy contents of symbolic links
 			// For file symbolic links only!!!
 			// Directory symbolic links and junction points are handled by CreateDirectoryEx.
@@ -2120,6 +2287,7 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 				if (!MkSymLink(Src, strDestPath, RPT, ErrorState))
 					return COPY_FAILURE;
 			}
+#endif
 
 			TreeList::AddTreeName(strDestPath);
 			return COPY_SUCCESS;
@@ -2146,7 +2314,9 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 			}
 		}
 
+#ifdef _WIN32
 	const auto NWFS_Attr = Global->Opt->Nowell.MoveRO && strDestFSName == L"NWFS"sv;
+#endif
 
 		for (;;)
 		{
@@ -2154,6 +2324,7 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 			{
 				int AskDelete;
 
+#ifdef _WIN32
 				if (strDestFSName == L"NWFS"sv && !Append && DestAttr!=INVALID_FILE_ATTRIBUTES && !SameName)
 				{
 					if (!os::fs::delete_file(strDestPath)) // BUGBUG
@@ -2161,6 +2332,7 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 						LOGWARNING(L"delete_file({}): {}"sv, strDestPath, os::last_error());
 					}
 				}
+#endif
 
 				bool FileMoved = false;
 
@@ -2168,6 +2340,7 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 				{
 					const auto strSrcFullName = ConvertNameToFull(Src);
 
+#ifdef _WIN32
 					if (NWFS_Attr && !os::fs::set_file_attributes(strSrcFullName,SrcData.Attributes&(~FILE_ATTRIBUTE_READONLY))) // BUGBUG
 					{
 						LOGWARNING(L"set_file_attributes({}): {}"sv, strDestPath, os::last_error());
@@ -2205,12 +2378,27 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 					{
 						LOGWARNING(L"set_file_attributes({}): {}"sv, strDestPath, os::last_error());
 					}
+#else
+					if (DestAttr != INVALID_FILE_ATTRIBUTES && (DestAttr & FILE_ATTRIBUTE_READONLY))
+						errno = EACCES;
+					else if (!same_copy_source(strSrcFullName, SrcData) ||
+						(DestAttr != INVALID_FILE_ATTRIBUTES && !same_copy_source(strDestPath, DestData, true)))
+						errno = EBUSY;
+					else
+						FileMoved = os::fs::move_file(strSrcFullName, strDestPath, DestAttr == INVALID_FILE_ATTRIBUTES? 0 : MOVEFILE_REPLACE_EXISTING);
+					if (!FileMoved)
+					{
+						ErrorState = os::last_error();
+						if (ErrorState->Win32Error == EXDEV)
+							return COPY_FAILURE;
+					}
+#endif
 
 					AskDelete=0;
 				}
 				else
 				{
-					FileMoved = ShellCopyFile(Src, SrcData, strDestPath, Append, ErrorState);
+					FileMoved = ShellCopyFile(Src, SrcData, strDestPath, Append, DestData, ErrorState);
 					AskDelete=1;
 				}
 
@@ -2225,17 +2413,20 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 							strCopiedName = NamePart;
 					}
 
+#ifdef _WIN32
 					if (SrcDriveType == DRIVE_CDROM && (SrcData.Attributes & FILE_ATTRIBUTE_READONLY))
 						ShellSetAttr(strDestPath,SrcData.Attributes & (~FILE_ATTRIBUTE_READONLY));
+#endif
 
 					if (AskDelete)
-						DeleteAfterMove(Src, SrcData.Attributes);
+						DeleteAfterMove(Src, SrcData);
 
 					return COPY_SUCCESS_MOVE;
 				}
 			}
 			else
 			{
+#ifdef _WIN32
 				SCOPE_EXIT
 				{
 					if (DestAttr != INVALID_FILE_ATTRIBUTES && Append && !os::fs::set_file_attributes(strDestPath, DestAttr)) // BUGBUG
@@ -2243,11 +2434,13 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 						LOGWARNING(L"set_file_attributes({}): {}"sv, strDestPath, os::last_error());
 					}
 				};
+#endif
 
-				if (ShellCopyFile(Src, SrcData, strDestPath, Append, ErrorState))
+				if (ShellCopyFile(Src, SrcData, strDestPath, Append, DestData, ErrorState))
 				{
 					strCopiedName = PointToName(strDestPath);
 
+#ifdef _WIN32
 					if (!(Flags&FCOPY_COPYTONUL))
 					{
 						if (SrcDriveType == DRIVE_CDROM && (SrcData.Attributes & FILE_ATTRIBUTE_READONLY))
@@ -2263,6 +2456,7 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 							LOGWARNING(L"move_file({}, {}): {}"sv, strDestPath, strDestPath, os::last_error());
 						}
 					}
+#endif
 
 					return COPY_SUCCESS;
 				}
@@ -2272,6 +2466,7 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 			const auto strMsg1 = quote_unconditional(Src);
 			const auto strMsg2 = quote_unconditional(strDestPath);
 			message_result MsgCode;
+#ifdef _WIN32
 			if (SrcData.Attributes&FILE_ATTRIBUTE_ENCRYPTED)
 			{
 				if (m_AllowDecrypt)
@@ -2320,6 +2515,7 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 				}
 			}
 			else
+#endif
 			{
 				if (!SkipErrors)
 				{
@@ -2358,6 +2554,7 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 				}
 			}
 
+#ifdef _WIN32
 			bool Retry = false;
 			string strNewName;
 
@@ -2375,9 +2572,11 @@ COPY_CODES ShellCopy::ShellCopyOneFile(
 
 				return COPY_RETRY;
 			}
+#endif
 		}
 }
 
+#ifdef _WIN32
 // TODO: Copy them?
 void ShellCopy::CheckStreams(const string_view Src, const string_view DestPath)
 {
@@ -2413,9 +2612,11 @@ void ShellCopy::CheckStreams(const string_view Src, const string_view DestPath)
 		cancel_operation();
 	}
 }
+#endif
 
-bool ShellCopy::DeleteAfterMove(const string_view Name, os::fs::attributes Attr)
+bool ShellCopy::DeleteAfterMove(const string_view Name, os::fs::find_data const& Data)
 {
+	const auto Attr = Data.Attributes;
 	const auto FullName = ConvertNameToFull(Name);
 	if (Attr & FILE_ATTRIBUTE_READONLY)
 	{
@@ -2452,25 +2653,44 @@ bool ShellCopy::DeleteAfterMove(const string_view Name, os::fs::attributes Attr)
 			m_DeleteReadOnly = false;
 			[[fallthrough]];
 		case message_result::third_button:
+#ifdef _WIN32
 			return COPY_SKIPPED;
+#else
+			return false;
+#endif
 
 		default:
 			cancel_operation();
 		}
 
+#ifdef _WIN32
 		if (!os::fs::set_file_attributes(FullName, FILE_ATTRIBUTE_NORMAL)) //BUGBUG
 		{
 			LOGWARNING(L"set_file_attributes({}): {}"sv, FullName, os::last_error());
 		}
+#endif
 	}
 
 	auto SkipDueToFilter = false;
 	const auto DeleteAction = [&]
 	{
+#ifndef _WIN32
+		// Copy progress and the read-only prompt can both take a long time.
+		// A replacement at the old name is not ours to delete.
+		if (!same_copy_source(FullName, Data))
+		{
+			errno = EBUSY;
+			return false;
+		}
+#endif
 		if (((Attr & FILE_ATTRIBUTE_DIRECTORY)? os::fs::remove_directory : os::fs::delete_file)(FullName))
 			return true;
 
+#ifdef _WIN32
 		if (m_UseFilter && (Attr & FILE_ATTRIBUTE_DIRECTORY) && os::last_error().Win32Error == ERROR_DIR_NOT_EMPTY)
+#else
+		if (m_UseFilter && (Attr & FILE_ATTRIBUTE_DIRECTORY) && errno == ENOTEMPTY)
+#endif
 		{
 			SkipDueToFilter = true;
 			return true;
@@ -2487,6 +2707,7 @@ bool ShellCopy::ShellCopyFile(
 	os::fs::find_data const& SrcData,
 	string& strDestName,
 	bool Append,
+	[[maybe_unused]] os::fs::find_data const& DestData,
 	std::optional<error_state_ex>& ErrorState
 )
 {
@@ -2494,10 +2715,12 @@ bool ShellCopy::ShellCopyFile(
 	{
 		if (RPT==RP_HARDLINK)
 		{
+#ifdef _WIN32
 			if (!os::fs::delete_file(strDestName)) //BUGBUG
 			{
 				LOGWARNING(L"delete_file({}): {}"sv, strDestName, os::last_error());
 			}
+#endif
 
 			return MkHardLink(SrcName,strDestName, ErrorState, true);
 		}
@@ -2507,6 +2730,7 @@ bool ShellCopy::ShellCopyFile(
 		}
 	}
 
+#ifdef _WIN32
 	DWORD FilesystemFlags;
 	if ((SrcData.Attributes&FILE_ATTRIBUTE_ENCRYPTED) &&
 		os::fs::GetVolumeInformation(GetPathRoot(strDestName), nullptr, nullptr, nullptr, &FilesystemFlags, nullptr) &&
@@ -2822,6 +3046,16 @@ bool ShellCopy::ShellCopyFile(
 	}
 
 	return true;
+#else
+	const auto Replace = DestData.Attributes != INVALID_FILE_ATTRIBUTES;
+	if (!same_copy_source(SrcName, SrcData) || (Replace && !same_copy_source(strDestName, DestData, true)))
+	{
+		errno = EBUSY;
+		ErrorState = os::last_error();
+		return false;
+	}
+	return ShellSystemCopy(SrcName, strDestName, SrcData, Append, Replace);
+#endif
 }
 
 void ShellCopy::SetDestDizPath(const string_view DestPath)
@@ -3239,16 +3473,19 @@ bool ShellCopy::AskOverwrite(
 			}
 		}
 
+#ifdef _WIN32
 		if (!SameName && (DestAttr & (FILE_ATTRIBUTE_READONLY|FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM)) && !os::fs::set_file_attributes(DestName, FILE_ATTRIBUTE_NORMAL)) //BUGBUG
 		{
 			LOGWARNING(L"set_file_attributes({}): {}"sv, DestName, os::last_error());
 		}
+#endif
 
 	return true;
 }
 
 
 
+#ifdef _WIN32
 os::security::descriptor ShellCopy::GetSecurity(const string_view FileName)
 {
 	if (m_CopySecurity != security::copy)
@@ -3341,8 +3578,9 @@ void ShellCopy::ResetSecurity(const string_view FileName)
 		}
 	}
 }
+#endif
 
-bool ShellCopy::ShellSystemCopy(const string_view SrcName, const string_view DestName, const os::fs::find_data &SrcData)
+bool ShellCopy::ShellSystemCopy(const string_view SrcName, const string_view DestName, [[maybe_unused]] const os::fs::find_data &SrcData, [[maybe_unused]] bool const Append, [[maybe_unused]] bool const Replace)
 {
 	std::exception_ptr ExceptionPtr;
 
@@ -3385,18 +3623,28 @@ bool ShellCopy::ShellSystemCopy(const string_view SrcName, const string_view Des
 		);
 	};
 
+#ifdef _WIN32
 	const auto sd = GetSecurity(SrcName);
 
 	if (!os::fs::copy_file(SrcName, DestName, callback, Flags & FCOPY_DECRYPTED_DESTINATION? COPY_FILE_ALLOW_DECRYPTED_DESTINATION : 0))
+#else
+	using enum os::fs::copy_disposition;
+	if (!os::fs::copy_file(SrcName, DestName, callback, Append? append : Replace? replace : create))
+#endif
 	{
 		rethrow_if(ExceptionPtr);
+#ifdef _WIN32
 		Flags&=~FCOPY_DECRYPTED_DESTINATION;
 		if (GetLastError() == ERROR_REQUEST_ABORTED)
+#else
+		if (errno == ECANCELED)
+#endif
 			cancel_operation();
 
 		return false;
 	}
 
+#ifdef _WIN32
 	Flags&=~FCOPY_DECRYPTED_DESTINATION;
 
 	SetSecurity(DestName, sd);
@@ -3409,6 +3657,7 @@ bool ShellCopy::ShellSystemCopy(const string_view SrcName, const string_view Des
 		}
 		// TODO: else retry message
 	}
+#endif
 
 	return true;
 }
@@ -3466,6 +3715,7 @@ std::pair<unsigned long long, unsigned long long> ShellCopy::CalcTotalSize() con
 	};
 }
 
+#ifdef _WIN32
 /*
   Оболочка вокруг SetFileAttributes() для
   корректного выставления атрибутов
@@ -3499,6 +3749,7 @@ void ShellCopy::ShellSetAttr(const string_view Dest, os::fs::attributes Attr)
 		ESetFileEncryption(Dest, true, Attr & ~FILE_ATTRIBUTE_ENCRYPTED, SkipErrors);
 	}
 }
+#endif
 
 ShellCopy::created_folders::created_folders(const string_view FullName, const os::fs::find_data& FindData):
 	FullName(FullName),
@@ -3520,3 +3771,39 @@ void Copy(panel_ptr SrcPanel, bool Move, bool Link, bool CurrentOnly, bool Ask, 
 		// Nop
 	}
 }
+
+#if defined(ENABLE_TESTS) && !defined(_WIN32)
+#include "testing.hpp"
+#include <filesystem>
+
+TEST_CASE("copy.posix.source_identity")
+{
+	string Temp;
+	REQUIRE(os::fs::GetTempPath(Temp));
+	auto Dir = os::fs::to_native(Temp + L"far_copy_test_XXXXXX"sv);
+	REQUIRE(mkdtemp(Dir.data()));
+	SCOPE_EXIT
+	{
+		std::error_code Error;
+		std::filesystem::remove_all(Dir, Error);
+	};
+
+	auto File = Dir + "/fileXXXXXX";
+	const auto Fd = mkstemp(File.data());
+	REQUIRE(Fd >= 0);
+	SCOPE_EXIT{ close(Fd); };
+	const auto Name = os::fs::from_native(File);
+	os::fs::find_data Data;
+	REQUIRE(os::fs::get_find_data(Name, Data));
+	REQUIRE(same_copy_source(Name, Data, true));
+	REQUIRE(write(Fd, "x", 1) == 1);
+	REQUIRE_FALSE(same_copy_source(Name, Data));
+	REQUIRE(os::fs::get_find_data(Name, Data));
+	REQUIRE(!rename(File.c_str(), (Dir + "/other").c_str()));
+	REQUIRE(!symlink("other", File.c_str()));
+	REQUIRE_FALSE(same_copy_source(Name, Data));
+	REQUIRE(os::fs::get_find_data(Name, Data));
+	REQUIRE(same_copy_source(Name, Data));
+	REQUIRE_FALSE(same_copy_source(Name, Data, true));
+}
+#endif
