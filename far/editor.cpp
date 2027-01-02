@@ -5108,6 +5108,16 @@ bool Editor::IsModified() const
 	return m_Flags.Check(FEDITOR_MODIFIED);
 }
 
+// The number of characters or, if it is UTF-16, its code units: in POSIX one wchar_t can be two of them
+static size_t get_units_count(string_view const Str, [[maybe_unused]] uintptr_t const Codepage)
+{
+#ifndef _WIN32
+	if (IsUtf16CodePage(Codepage))
+		return encoding::get_bytes_count(Codepage, Str) / sizeof(char16_t);
+#endif
+	return Str.size();
+}
+
 // используется в FileEditor
 long long Editor::GetCurPos(bool file_pos, bool add_bom) const
 {
@@ -5142,7 +5152,7 @@ long long Editor::GetCurPos(bool file_pos, bool add_bom) const
 	const auto TotalSize = std::ranges::fold_left(Lines.cbegin(), m_it_TopScreen.cbase(), bom, [&](auto Value, const auto& line)
 	{
 		const auto& Str = line.GetString();
-		return Value + (Multiplier != UnknownMultiplier? Str.size() : encoding::get_bytes_count(Codepage, Str)) + line.GetEOL().str().size();
+		return Value + (Multiplier != UnknownMultiplier? get_units_count(Str, Codepage) : encoding::get_bytes_count(Codepage, Str)) + line.GetEOL().str().size();
 	});
 
 	return Multiplier != UnknownMultiplier? TotalSize * Multiplier : TotalSize;
@@ -6955,7 +6965,7 @@ void Editor::SetCacheParams(EditorPosCache &pc, bool count_bom)
 			}
 			else
 			{
-				TotalSize += CurPtr->GetString().size();
+				TotalSize += get_units_count(CurPtr->GetString(), Codepage);
 			}
 
 			TotalSize += CurPtr->GetEOL().str().size();

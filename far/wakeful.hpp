@@ -37,6 +37,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // Internal:
 
 // Platform:
+#ifndef _WIN32
+#include "platform.hpp"
+#endif
 
 // Common:
 #include "common/noncopyable.hpp"
@@ -47,6 +50,14 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 class wakeful: noncopyable
 {
+#ifndef _WIN32
+public:
+	wakeful() = default;
+	~wakeful() = default;
+
+private:
+	os::handle m_Inhibitor{ os::inhibit_sleep() };
+#else
 public:
 	wakeful():PreviousState(SetThreadExecutionState(ES_SYSTEM_REQUIRED|ES_CONTINUOUS))
 	{
@@ -59,6 +70,7 @@ public:
 
 private:
 	EXECUTION_STATE PreviousState;
+#endif
 };
 
 #endif // WAKEFUL_HPP_31CAF435_8064_4F9A_8F28_FD16436E949A

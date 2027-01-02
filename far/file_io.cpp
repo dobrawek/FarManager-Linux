@@ -49,6 +49,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "platform.fs.hpp"
 
 // Common:
+#include "common/scope_exit.hpp"
 #include "common/smart_ptr.hpp"
 #include "common/string_utils.hpp"
 
@@ -65,9 +66,15 @@ void save_file_with_replace(string_view const FileName, os::fs::attributes const
 		if (!Global->Opt->EdOpt.SaveSafely)
 			return false;
 
+#ifdef _WIN32
 		// ReplaceFileW doesn't work with streams
 		if (PointToName(FileName).contains(L':'))
 			return false;
+#else
+		// E.g. it belongs to someone else, but we are allowed to write to it
+		if (!os::fs::can_replace_file(FileName))
+			return false;
+#endif
 
 		// ReplaceFileW doesn't work with symlinks
 		if (FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
@@ -81,6 +88,7 @@ void save_file_with_replace(string_view const FileName, os::fs::attributes const
 	}();
 
 	const auto OutFileName = UseTemporaryFile? MakeTempInSameDir(FileName) : string(FileName);
+#ifdef _WIN32
 	const auto NewAttributes = (IsFileExists? FileAttributes : 0) | FILE_ATTRIBUTE_ARCHIVE | ExtraAttributes;
 
 	os::security::descriptor SecurityDescriptor;
@@ -93,8 +101,51 @@ void save_file_with_replace(string_view const FileName, os::fs::attributes const
 		if (SecurityDescriptor)
 			SecurityAttributes.lpSecurityDescriptor = SecurityDescriptor.get();
 	}
+#else
+	// There is no FILE_ATTRIBUTE_ARCHIVE
+	const auto NewAttributes = (IsFileExists? FileAttributes : 0) | ExtraAttributes;
+
+	auto RemoveTemporaryFile = false;
+	os::fs::find_data TemporaryFileData;
+	SCOPE_EXIT
+	{
+		if (!RemoveTemporaryFile)
+			return;
+
+		SCOPED_ACTION(os::last_error_guard);
+
+		// If replace_file failed halfway, this name can belong to the only copy of the old data
+		if (
+			os::fs::find_data CurrentData;
+			!os::fs::get_find_data(OutFileName, CurrentData) ||
+			CurrentData.DeviceId != TemporaryFileData.DeviceId ||
+			CurrentData.FileId != TemporaryFileData.FileId
+		)
+		{
+			LOGWARNING(L"{} is not the same file anymore, skipping"sv, OutFileName);
+			return;
+		}
+
+		if (!os::fs::delete_file(OutFileName))
+			LOGWARNING(L"delete_file({}): {}"sv, OutFileName, os::last_error());
+	};
+#endif
 
 	{
+#ifndef _WIN32
+		// The temporary file is not accessible to others. Its final permissions are set by replace_file.
+		// There is no fallback to CREATE_ALWAYS for it: whatever has this name already is not ours.
+		auto OutFile = os::fs::file(
+			OutFileName,
+			GENERIC_WRITE,
+			os::fs::file_share_read,
+			nullptr,
+			UseTemporaryFile? CREATE_NEW : IsFileExists? TRUNCATE_EXISTING : CREATE_ALWAYS,
+			UseTemporaryFile? FILE_ATTRIBUTE_TEMPORARY : FILE_ATTRIBUTE_NORMAL
+		);
+
+		RemoveTemporaryFile = UseTemporaryFile && OutFile && os::fs::get_find_data(OutFileName, TemporaryFileData);
+#else
 		const auto create_file = [&](SECURITY_ATTRIBUTES* const Security, int const CreationDistribution)
 		{
 			return os::fs::file(
@@ -112,6 +163,7 @@ void save_file_with_replace(string_view const FileName, os::fs::attributes const
 		// M#3736, M#3860 Samba shares can be weird
 		if (!OutFile)
 			OutFile = create_file(nullptr, CREATE_ALWAYS);
+#endif
 
 		// TODO: lng?
 		if (!OutFile)
@@ -131,6 +183,7 @@ void save_file_with_replace(string_view const FileName, os::fs::attributes const
 		Stream.flush();
 		OutFile.SetEnd();
 
+#ifdef _WIN32
 		if (UseTemporaryFile)
 		{
 			if (os::chrono::time_point CreationTime; os::fs::GetFileTimeSimple(FileName, &CreationTime, {}, {}, {}))
@@ -138,12 +191,26 @@ void save_file_with_replace(string_view const FileName, os::fs::attributes const
 				OutFile.SetTime(CreationTime, {}, {}, {});
 			}
 		}
+#else
+		// Some file systems, e.g. network ones, report write errors only here. If it is a temporary file, replace_file does it.
+		// EINVAL: it is something that cannot be flushed, e.g. a device.
+		if (!UseTemporaryFile && !OutFile.FlushBuffers() && errno != EINVAL)
+			throw far_exception(L"Can't write the file"sv);
+#endif
 	}
 
 	if (UseTemporaryFile)
 	{
+#ifdef _WIN32
 		if (!os::fs::replace_file(FileName, OutFileName, CreateBackup? FileName + L".bak"sv : L""sv, REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS))
+#else
+		if (!os::fs::replace_file(FileName, OutFileName, CreateBackup? FileName + L".bak"sv : L""sv))
+#endif
 			throw far_exception(L"Can't replace the file"sv);
+
+#ifndef _WIN32
+		RemoveTemporaryFile = false;
+#endif
 	}
 
 	// OS inherits certain attributes from the parent directory, we need to preserve them

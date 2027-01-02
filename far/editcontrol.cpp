@@ -60,7 +60,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // Platform:
 #include "platform.env.hpp"
+#ifdef _WIN32
 #include "platform.reg.hpp"
+#endif
 #include "platform.fs.hpp"
 
 // Common:
@@ -276,6 +278,7 @@ static bool EnumFiles(VMenu2& Menu, const string_view strStart, const string_vie
 		}
 	}
 
+#ifdef _WIN32
 	if (HasPathPrefix(Token) && Token.substr(L"\\\\?\\"sv.size()).find_first_of(path::separators) == Token.npos)
 	{
 		for (const auto& Namespace: { L"\\??"sv, L"\\GLOBAL??"sv })
@@ -287,6 +290,7 @@ static bool EnumFiles(VMenu2& Menu, const string_view strStart, const string_vie
 			}
 		}
 	}
+#endif
 
 	return EnumWithQuoutes(Menu, strStart, Token, StartQuote, lng::MCompletionFilesTitle, ResultStrings);
 }
@@ -303,6 +307,25 @@ static bool EnumModules(VMenu2& Menu, const string_view strStart, const string_v
 		ResultStrings.insert(ALL_CONST_RANGE(Range));
 	}
 
+#ifndef _WIN32
+	// If there is a slash, PATH is not used, see EnumFiles
+	if (const auto strPathEnv = os::env::get(L"PATH"sv); !strPathEnv.empty() && !Token.contains(path::separator))
+	{
+		const auto Pattern = Token + L"*"sv;
+
+		for (const auto& Path: enum_tokens(strPathEnv, L":"sv))
+		{
+			if (Path.empty())
+				continue;
+
+			for (const auto& FindData: os::fs::enum_files(path::join(Path, Pattern)))
+			{
+				if (os::fs::is_file(FindData) && os::fs::is_executable(path::join(Path, FindData.FileName)))
+					ResultStrings.emplace(FindData.FileName);
+			}
+		}
+	}
+#else
 	if (const auto strPathEnv = os::env::get(L"PATH"sv); !strPathEnv.empty())
 	{
 		const auto PathExtList = enum_tokens(os::env::get_pathext(), L";"sv);
@@ -336,6 +359,7 @@ static bool EnumModules(VMenu2& Menu, const string_view strStart, const string_v
 		if (starts_with_icase(Name, Token))
 			ResultStrings.emplace(Name);
 	});
+#endif
 
 	return EnumWithQuoutes(Menu, strStart, Token, StartQuote, lng::MCompletionFilesTitle, ResultStrings);
 }
@@ -588,7 +612,7 @@ int EditControl::AutoCompleteProc(bool Manual,bool DelBlock,Manager::Key& BackKe
 							return 0;
 
 						// ввод
-						if(in_closed_range(L' ', MenuKey, std::numeric_limits<wchar_t>::max()) || any_of(MenuKey, KEY_BS, KEY_DEL, KEY_NUMDEL))
+						if(in_closed_range(0x20u, MenuKey, 0xFFFFu) || any_of(MenuKey, KEY_BS, KEY_DEL, KEY_NUMDEL))
 						{
 							DeleteBlock();
 							const auto strPrev = GetString();

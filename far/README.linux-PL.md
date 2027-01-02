@@ -6,7 +6,7 @@
 z listy `SRCS` w `makefile_gcc` natywnym GCC, plik po pliku, i służy do prowadzenia portu.
 Nie linkuje Fara. Kompilacja dla Windows pozostaje bez zmian.
 
-Wymagania: Linux x86_64, glibc z `statx`, `renameat2` i `fchmodat` bez podążania za dowiązaniami, zamontowany `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils.
+Wymagania: Linux x86_64, glibc z `statx`, `renameat2` i `fchmodat` bez podążania za dowiązaniami, zamontowany `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config i libsystemd z plikami deweloperskimi (np. `libsystemd-dev`).
 
 Testowano tylko z glibc 2.43 i GCC 15.2.0: kompilację przeniesionych plików i ich testy jednostkowe, nie samego Fara. Minimalna wersja glibc nie jest znana, inne biblioteki C nie były testowane.
 
@@ -48,7 +48,7 @@ Zasady:
 - `/` nigdy nie jest skracane do pustego napisu i jest zachowywane przez `path::join`.
 - Prefiks wtyczki to wszystko przed pierwszym `:`, o ile nie zawiera `/`: `far:config` ma prefiks, a `/tmp/a:b`, `katalog/a:b` i `./a:b` to ścieżki. `a:b` ma prefiks, plik o tej nazwie to `./a:b`.
 - `ConvertNameToFull` usuwa `katalog/..` tylko wtedy, gdy `katalog` jest prawdziwym katalogiem, a system potrafi w tym momencie odnaleźć `katalog/..`. `dowiązanie/..`, `brak/..` oraz `..` po katalogu bez prawa przeszukiwania pozostają bez zmian, więc ścieżka, której nie da się odnaleźć, nie staje się poprawna. To samo dotyczy `.` na końcu. Końcowy ukośnik jest zachowywany. Równoczesne lub późniejsze zmiany w systemie plików mogą sprawić, że wynik będzie się różnił od źródła.
-- `equal_paths` rozróżnia wielkość liter, `/tmp/A` i `/tmp/a` to różne katalogi. Na razie używają go tylko panele, menu dysków, katalog wiersza poleceń i ścieżki profili.
+- `equal_paths` rozróżnia wielkość liter, `/tmp/A` i `/tmp/a` to różne katalogi. Na razie używają go tylko panele (w tym drzewo), menu dysków, katalog wiersza poleceń, ścieżki profili, edytor i obliczanie rozmiaru katalogów.
 - `ConvertNameToReal` rozwija dowiązania. Nieistniejąca część jest dołączana bez zmian.
 - Nie ma krótkich nazw: `ConvertNameToShort` i `ConvertNameToLong` zwracają nazwę źródłową.
 - Nieprzeniesione: `ConvertNameToUNC` (błąd linkera), `kernel_path` i `get_volume_drive` (błędy kompilacji). `unique_name` jest przeniesione, ale nieprzetestowane.
@@ -61,7 +61,7 @@ Katalogi (`dirmix`) w Linuksie:
 - `CutToExistingParent` zwraca tylko katalogi lub dowiązania do nich, nigdy pliki.
 - `/` w ustawieniach panelu to katalog główny, a nie katalog Fara. Jeśli folder nie jest katalogiem, panel zaczyna w najbliższym istniejącym katalogu nadrzędnym.
 - `CreatePath` podąża za dowiązaniami do katalogów, ale niczego nie zastępuje: plik lub zerwane dowiązanie na drodze to błąd.
-- Testy obejmują `TestFolder`, `CutToExistingParent` oraz kod wywoływany przez `FarChDir` i `CreatePath` (`change_directory`, `create_path`). Powiadomienie konsoli i `TreeList::AddTreeName` kompilują się, ale nie da się ich zlinkować ani przetestować, dopóki nie zostaną przeniesione `treelist` i reszta `interf`.
+- Testy obejmują `TestFolder`, `CutToExistingParent` oraz kod wywoływany przez `FarChDir` i `CreatePath` (`change_directory`, `create_path`). Powiadomienie konsoli i `TreeList::AddTreeName` kompilują się, ale nie da się ich zlinkować ani przetestować, dopóki nie zostaną przeniesione `log`, `exception` i reszta `interf`.
 
 Menu dysków (`diskmenu`, `drivemix`) i panel plików (`filelist`) w Linuksie:
 - To oryginalne menu Alt+F1 / Alt+F2 i oryginalny panel plików. Kompilują się, ale nie da się ich zlinkować ani uruchomić, dopóki nie zostaną przeniesione potrzebne im pliki. Testy obejmują listę lokalizacji, pozycję początkową, tekst i skróty pozycji oraz kody klawiszy, ale nie menu na ekranie, przełączanie panelu ani wyszukiwanie w nim przez Alt+litera.
@@ -76,9 +76,30 @@ Menu dysków (`diskmenu`, `drivemix`) i panel plików (`filelist`) w Linuksie:
 - Po usunięciu lub zmianie nazwy kursor i zaznaczenie są przywracane według dokładnej nazwy: jeśli zniknie `readme`, `README` pozostaje nietknięte. To samo dotyczy wszystkich innych wyszukiwań po pełnej nazwie, także w makrach i na panelach wtyczek, również w systemach plików nierozróżniających wielkości liter. Wyszukiwanie Alt+litera nadal ignoruje wielkość liter. Przetestowana jest sama reguła (`find_file_name`), a nie panel.
 - `GetPathRoot` rozwija dowiązania i zwraca punkt montowania z ukośnikiem na końcu: `/`, `/home/`, `/mnt/server/` (zamontowany plik jest zwracany bez ukośnika). Odpowiada to dyskowi w Windows, więc dostają go także wtyczki i `!:`. Bez `/proc` wynikiem jest zawsze `/`.
 - `ExtractComputerName` zawsze zwraca pusty napis: nie ma ścieżek sieciowych, a źródło montowania (`server:/export`) nie jest używane zamiast nich.
-- Z `flink` i `network` przeniesione są tylko te funkcje, reszta to błąd linkera: dowiązania i ich cele, liczba twardych dowiązań, strumienie, połączenia sieciowe.
-- Nadal błędy linkera: obserwowanie systemu plików (automatyczne odświeżanie paneli), `os::last_error`, rozmiary w formacie użytkownika. `GroupDigits` jest przeniesione, ale jego testów nie da się jeszcze zlinkować.
+- `flink`: przeniesione są też odczyt celów dowiązań, liczba twardych dowiązań i ich tworzenie. Tworzenie i zmiana dowiązań symbolicznych, strumienie i `subst` to błędy linkera. Tak samo cała reszta `network`.
+- Nadal błędy linkera: obserwowanie systemu plików (automatyczne odświeżanie paneli), rozmiary w formacie użytkownika. `GroupDigits` jest przeniesione, ale jego testów nie da się jeszcze zlinkować.
 - Nieprzeniesione: `drives_set` i wszystko, co go wymaga, np. wyszukiwanie na wszystkich dyskach.
+
+Edytor, podgląd, szybki podgląd, drzewo i usuwanie w Linuksie:
+- `editor`, `fileedit`, `viewer`, `qview`, `treelist`, `dirinfo`, `delete`, `file_io`, `editcontrol`, `stddlg`, `mix`, `copy_progress` i `codepage_selection` to oryginalne pliki. **Są tylko kompilowane**: nic z tego nie było jeszcze uruchamiane, a ich własnych testów nie da się zlinkować, dopóki nie zostaną przeniesione `log`, `exception` i inne. Używane przez nie funkcje `os::fs`, `codepage`, `encoding`, `filestr` i `flink` są przetestowane.
+- Strony kodowe konwertuje `iconv`. Dostępne są tylko te, które znają i Windows, i `iconv`. ANSI i OEM są dobierane według języka użytkownika, np. 1250 i 852 dla polskiego, a 1252 i 850, gdy jest nieznany.
+- Znak powyżej U+FFFF to jeden `wchar_t`. Pliki UTF-16 są czytane i zapisywane bez strat, także z niesparowanymi surogatami, a pozycje w nich nadal są liczone w jednostkach UTF-16.
+- Automatyczne wykrywanie: BOM, UTF-8, UTF-16 na podstawie treści (własna heurystyka, wyniki mogą się różnić od `IsTextUnicode`), `uchardet`. Nie ma drugiej opinii z MLang.
+- Zapis istniejącego pliku (`save_file_with_replace`, używany także dla opisów i menu użytkownika) odbywa się na jeden z dwóch sposobów:
+  - **Zastąpienie**: tekst trafia do `FAR*.tmp` w tym samym katalogu, dostaje uprawnienia, właściciela, ACL i atrybuty `user.*` pliku, jest utrwalany (`fsync`) i przejmuje nazwę jednym `rename`. Kto otworzy plik, widzi albo cały stary tekst, albo cały nowy. Pozostałe atrybuty, np. etykiety bezpieczeństwa, capabilities i czas utworzenia, nie są zachowywane, a set-user-ID i set-group-ID są usuwane.
+  - **Bezpośrednie obcięcie**, jeśli bezpieczny zapis jest wyłączony albo plik należy do innego użytkownika lub grupy, jest dowiązaniem symbolicznym, punktem montowania lub ma inne twarde dowiązania, albo w jego katalogu nie można pisać. **Nie jest to operacja atomowa**: plik jest najpierw obcinany, więc po błędzie (np. pełnym dysku), awarii lub zaniku zasilania może być pusty albo niekompletny, a starego tekstu już nie ma. **`.bak` wtedy nie powstaje**, nawet przy włączonych kopiach, tak samo jak w Windows. Po błędzie tekst nadal jest w edytorze.
+  - Nie ma automatycznego przejścia z pierwszego sposobu na drugi: jeśli zastąpienie się nie uda, jest to błąd, a plik pozostaje bez zmian.
+- Kopie zapasowe (`<nazwa>.bak`), tylko przy zastępowaniu:
+  - Stary i nowy plik są atomowo zamieniane miejscami (`RENAME_EXCHANGE`), a potem stary staje się `.bak`. Gdzie nie jest to obsługiwane, np. w NFS, używane jest tymczasowe twarde dowiązanie. Jeśli nie ma też twardych dowiązań, pliku brakuje przez chwilę między dwiema zmianami nazwy z `RENAME_NOREPLACE`. Jeśli i to nie jest obsługiwane, wynikiem jest `ENOTSUP` i nic się nie zmienia: takie pliki można zapisać tylko bez kopii zapasowych lub bez bezpiecznego zapisu.
+  - Poprzedni `.bak` jest zastępowany na końcu, gdy nowy plik jest już na miejscu. Jeśli to się nie uda, wszystko wraca na miejsce. Jeśli nawet to się nie uda albo proces zostanie w tym czasie zabity, stary tekst pozostaje w `FAR*.tmp` lub `.far-*-backup-*.tmp`, który nie jest automatycznie usuwany.
+  - `.bak` nie może być samym plikiem ani nowym plikiem pod żadną nazwą, także przez dowiązania: jest to `EINVAL`, zanim cokolwiek się zmieni. Każde inne dowiązanie symboliczne o tej nazwie jest zastępowane, a jego cel pozostaje nietknięty. Katalogi, potoki i urządzenia są błędem.
+- Zmiany z zewnątrz: jeśli przed zastąpieniem nazwę przejmie inny plik, wynikiem jest `EBUSY` i nic nie jest nadpisywane. Bez kopii zapasowej między sprawdzeniem a `rename` jest bardzo krótkie okno, podobnie jak przy tymczasowym twardym dowiązaniu. Z `RENAME_EXCHANGE` sprawdzenie następuje po zamianie, a `RENAME_NOREPLACE` nigdy niczego nie zastępuje. Zmiany wprowadzone w tym samym pliku przez inny program w trakcie zapisu nie są wykrywane: są w `.bak` albo przepadają. Nie ma blokad. Programy, które mają plik otwarty, nadal używają starego.
+- Edytor i podgląd odmawiają otwarcia potoków i urządzeń znakowych błędem `ENOTSUP`: otwarcie może się zablokować, a danych nie da się odczytać dwa razy. `far -v -` czyta standardowe wejście.
+- Kosz jest zgodny z freedesktop.org: `~/.local/share/Trash`, a w innych systemach plików `.Trash/<uid>` lub `.Trash-<uid>` w punkcie montowania. Nic nie jest kopiowane między systemami plików: jeśli czegoś nie da się przenieść do kosza, jest to błąd z wyborem dla każdego obiektu: usunąć trwale, pominąć, pominąć wszystkie albo anulować. Pytanie pojawia się także przy wyłączonych potwierdzeniach usuwania. Inaczej niż w Windows, pierwszy obiekt nie decyduje o pozostałych. Przywracanie należy do środowiska graficznego.
+- Wymazywanie nie rusza danych, na które wskazują dowiązania, urządzenia, potoki i gniazda, usuwana jest tylko nazwa. Tak jak w Windows, niczego nie gwarantuje na SSD, przy copy-on-write i dla danych w dzienniku.
+- Drzewo dotyczy zamontowanego systemu plików, a nie całego `/`: to, co jest zamontowane wewnątrz, jest pokazywane, ale bez zawartości, więc `/proc` ani serwer sieciowy nie są skanowane. Pamięć podręczna jest rozpoznawana po punkcie montowania i identyfikatorze systemu plików. Jeśli nie jest on unikalny, np. inny pendrive z FAT w tym samym miejscu, drzewo może być nieaktualne do czasu Ctrl+R.
+- Podczas długich operacji `wakeful` prosi logind przez magistralę systemową, żeby nie usypiał komputera i nie uznawał sesji za bezczynną (`os::inhibit_sleep`). Jeśli zasady nie pozwalają blokować usypiania, prosi tylko o to drugie, bez żadnych pytań. Gdy nie ma magistrali lub logind albo odpowiedzi przez 1 sekundę, operacja trwa bez blokady. Blokada znika wraz z obiektem lub procesem. Test używa fałszywego logind, prawdziwy nie był testowany.
+- Niedostępne: lista procesów blokujących plik (nie ma obowiązkowych blokad), nazwy nieobsługiwanych znaków, opis typu pliku w szybkim podglądzie, ponowne wczytanie środowiska (błąd linkera).
 
 Terminal (`console`, `platform.terminal`) w Linuksie:
 - Działają wejście, wyświetlanie na ekranie, kursor, kolory, tryby, rozmiar, tytuł i integracja z powłoką oryginalnej klasy `console`. To, co nie działa, jest wymienione niżej.
@@ -111,7 +132,6 @@ Terminal (`console`, `platform.terminal`) w Linuksie:
 - Znaki sterujące w tytułach są zastępowane, a katalogi (`OSC 7`) kodowane procentowo, więc nie da się w nich przemycić sekwencji.
 - Testy używają prawdziwych pseudoterminali, ale nie prawdziwych emulatorów terminala: wyjście sprawdza minimalny emulator w `platform.terminal.cpp`. Działają też oryginalne testy `console.vt_*`. `ScreenBuf` jest testowany bez `Flush`, który wymaga makr i menedżera okien i nie da się go jeszcze zlinkować.
 - Nieprzeniesione, błędy linkera: paleta, zmiana rozmiaru okna, przewijanie, `unstash_output`, aliasy, strony kodowe, układy klawiatury, `SetControlHandler`, wykrywanie klastrów grafemów. `wAttributes` w `get_console_screen_buffer_info` ma zawsze wartość 0, bo wymaga palety: należy używać `GetTextAttributes`.
-- `encoding`: przeniesione są tylko surogaty i `swap_bytes`, reszta to błąd linkera.
 
 Klawiatura (`keyboard`) w Linuksie:
 - Obliczanie i konwersja klawiszy są oryginalne: `InputRecordToKey`, `KeyToInputRecord`, `TranslateKeyToVK`, `FarKeyToInputRecord`, `KeyNameToKey`, `KeyToText`, `KeyToKeyLayout`.
@@ -155,7 +175,7 @@ Wtyczki w Linuksie. Polecenia należy uruchamiać w katalogu `plugins`:
 - Linkowanie z `-z defs`: użycie nieprzeniesionego API jest błędem kompilacji lub linkowania.
 
 Uruchamianie (`main.cpp`) w Linuksie:
-- Kompiluje się, ale nie da się go jeszcze zlinkować ani uruchomić: duża część wywoływanego kodu jest w nieprzeniesionych plikach, np. `interf`, `treelist`, `exception_handler`.
+- Kompiluje się, ale nie da się go jeszcze zlinkować ani uruchomić: duża część wywoływanego kodu jest w nieprzeniesionych plikach, np. `interf`, `log`, `exception_handler`.
 - Argumenty są czytane z `/proc/self/cmdline`: mogą być potrzebne jeszcze przed `main()`.
 - Tylko `-` rozpoczyna przełącznik: `/` rozpoczyna ścieżkę. Nazwy zaczynające się od `-` należy podawać jako `./-nazwa`.
 - Domyślny profil: `$XDG_CONFIG_HOME/Far Manager/Profile` (`~/.config`), profil lokalny: `$XDG_STATE_HOME/Far Manager/Profile` (`~/.local/state`). Brakujące katalogi są tworzone z domyślnymi uprawnieniami (`umask`), a nie z zalecanymi przez specyfikację XDG 0700. Testy tworzą je tak samo jak `InitProfile`, ale samego `InitProfile` nie da się jeszcze uruchomić.

@@ -6,7 +6,7 @@
 from `SRCS` in `makefile_gcc` with the native GCC, file by file, to drive the port.
 It does not link Far. The Windows build is not affected.
 
-Requirements: x86_64 Linux, glibc with `statx`, `renameat2` and `fchmodat` without following links, mounted `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils.
+Requirements: x86_64 Linux, glibc with `statx`, `renameat2` and `fchmodat` without following links, mounted `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config and libsystemd with its development files (e.g. `libsystemd-dev`).
 
 Tested only with glibc 2.43 and GCC 15.2.0: compilation of the ported units and their unit tests, not Far itself. The minimum glibc version is not known, other C libraries have not been tested.
 
@@ -48,7 +48,7 @@ Paths (`pathmix`, `cvtname`) on Linux:
 - `/` is never cut to an empty string and is preserved by `path::join`.
 - A plugin prefix is everything before the first `:`, unless there is a `/` in it: `far:config` is a prefix, `/tmp/a:b`, `dir/a:b` and `./a:b` are paths. `a:b` is a prefix, use `./a:b` for a file.
 - `ConvertNameToFull` removes `dir/..` only if `dir` is a real directory and the system can look up `dir/..` at that moment. `link/..`, `missing/..` and `..` after a directory without the search permission are left as is, so a path that cannot be looked up does not become valid. The same applies to `.` at the end. The trailing slash is preserved. Concurrent or later changes in the file system can make the result differ from the source.
-- `equal_paths` compares the actual case, `/tmp/A` and `/tmp/a` are different directories. So far only the panels, the drive menu, the command line directory and the profile paths use it.
+- `equal_paths` compares the actual case, `/tmp/A` and `/tmp/a` are different directories. So far only the panels, including the tree, the drive menu, the command line directory, the profile paths, the editor and the directory size calculation use it.
 - `ConvertNameToReal` resolves links. The part that does not exist is appended as is.
 - There are no short names: `ConvertNameToShort` and `ConvertNameToLong` return the source name.
 - Not ported: `ConvertNameToUNC` (a linker error), `kernel_path` and `get_volume_drive` (compilation errors). `unique_name` is ported, but not tested.
@@ -61,7 +61,7 @@ Directories (`dirmix`) on Linux:
 - `CutToExistingParent` returns only directories or links to them, never files.
 - `/` in the panel settings is the root directory, not the directory of Far. If the folder is not a directory, the panel starts in the closest existing parent.
 - `CreatePath` follows links to directories, but never replaces anything: a file or a broken link in the way is an error.
-- The tests cover `TestFolder`, `CutToExistingParent` and the code that `FarChDir` and `CreatePath` call (`change_directory`, `create_path`). The console notification and `TreeList::AddTreeName` are compiled, but cannot be linked or tested until `treelist` and the rest of `interf` are ported.
+- The tests cover `TestFolder`, `CutToExistingParent` and the code that `FarChDir` and `CreatePath` call (`change_directory`, `create_path`). The console notification and `TreeList::AddTreeName` are compiled, but cannot be linked or tested until `log`, `exception` and the rest of `interf` are ported.
 
 Drive menu (`diskmenu`, `drivemix`) and file panel (`filelist`) on Linux:
 - These are the original Alt+F1 / Alt+F2 menu and file panel. They compile, but cannot be linked or run until the units they need are ported. The tests cover the list of locations, the initial position, the text and hotkeys of the items and the key codes, but not the menu on the screen, switching the panel or Alt+letter search in it.
@@ -76,9 +76,30 @@ Drive menu (`diskmenu`, `drivemix`) and file panel (`filelist`) on Linux:
 - After a deletion or renaming the cursor and the selection are restored by the exact name: if `readme` is gone, `README` is not touched. The same applies to all other searches by full name, including macros and plugin panels, and on case-insensitive file systems too. Alt+letter search still ignores the case. The rule (`find_file_name`) is tested, the panel itself is not.
 - `GetPathRoot` resolves links and returns the mount point with a slash at the end: `/`, `/home/`, `/mnt/server/` (a mounted file is returned without it). It is what the drive is in Windows, so plugins and `!:` get it too. Without `/proc` it is always `/`.
 - `ExtractComputerName` is always empty: there are no network paths, and the source of a mount (`server:/export`) is not used instead.
-- Only these functions of `flink` and `network` are ported, the rest is a linker error: links and their targets, the number of hard links, streams, network connections.
-- Still linker errors: the file system watcher (automatic panel updates), `os::last_error`, sizes in the format of the user. `GroupDigits` is ported, but its tests cannot be linked yet.
+- `flink`: also ported are reading the targets of links, the number of hard links and creating them. Creating and changing symlinks, streams and `subst` are linker errors. So is everything else in `network`.
+- Still linker errors: the file system watcher (automatic panel updates), sizes in the format of the user. `GroupDigits` is ported, but its tests cannot be linked yet.
 - Not ported: `drives_set` and everything that needs it, e.g. the search on all drives.
+
+Editor, viewer, quick view, tree and deletion on Linux:
+- `editor`, `fileedit`, `viewer`, `qview`, `treelist`, `dirinfo`, `delete`, `file_io`, `editcontrol`, `stddlg`, `mix`, `copy_progress` and `codepage_selection` are the original units. **They are only compiled**: nothing here has been run yet, and their own tests cannot be linked until `log`, `exception` and others are ported. The functions of `os::fs`, `codepage`, `encoding`, `filestr` and `flink` they use are tested.
+- Code pages are converted by `iconv`. Only those known to both Windows and `iconv` are available. ANSI and OEM are chosen by the language of the user, e.g. 1250 and 852 for Polish, 1252 and 850 if it is unknown.
+- Characters above U+FFFF are one `wchar_t`. UTF-16 files are read and written losslessly, including unpaired surrogates, and the positions in them are still counted in UTF-16 units.
+- Automatic detection: the BOM, UTF-8, UTF-16 by the content (own heuristics, the results can differ from `IsTextUnicode`), `uchardet`. There is no second opinion from MLang.
+- Saving an existing file (`save_file_with_replace`, also used for descriptions and user menus) works in one of two ways:
+  - **Replacement**: the text is written to `FAR*.tmp` in the same directory, gets the permissions, owner, ACL and `user.*` attributes of the file, is flushed (`fsync`) and takes its name with one `rename`. Anyone who opens the file sees either all of the old text or all of the new one. Other attributes, e.g. security labels, file capabilities and the creation time, are not preserved, and set-user-ID and set-group-ID are removed.
+  - **Direct truncation**, if safe saving is off, or the file belongs to another user or group, is a symlink, a mount point or has other hard links, or its directory is not writable. **This is not atomic**: the file is truncated first, so after an error (e.g. a full disk), a crash or a power failure it can be empty or incomplete, and the old text is gone. There is **no `.bak`** in this case, even if backups are on, same as in Windows. The text is still in the editor after an error.
+  - There is no automatic switch from the first way to the second: if the replacement fails, it is an error and the file stays as it was.
+- Backups (`<name>.bak`), only with the replacement:
+  - The old and new files are exchanged atomically (`RENAME_EXCHANGE`), then the old one becomes `.bak`. Where it is not supported, e.g. NFS, a temporary hard link is used. If there are no hard links either, the file is missing for a moment between two renames with `RENAME_NOREPLACE`. If that is not supported too, it is `ENOTSUP` and nothing is changed: such files can be saved only without backups or without safe saving.
+  - The previous `.bak` is replaced last, when the new file is already in place. If that fails, everything is returned. If even that fails, or the process is killed in between, the old text stays in `FAR*.tmp` or `.far-*-backup-*.tmp`, which is not deleted automatically.
+  - `.bak` cannot be the file itself or the new one under any name, including links to them: it is `EINVAL` before anything is changed. Any other symlink with this name is replaced, its target is not touched. Directories, pipes and devices are errors.
+- External modifications: if another file takes the name before the replacement, it is `EBUSY` and nothing is overwritten. Without a backup there is a tiny window between the check and `rename`, and so there is with a temporary hard link. With `RENAME_EXCHANGE` the check is after the exchange, and `RENAME_NOREPLACE` never replaces anything. Changes made to the same file by another program during saving are not detected: they are in `.bak` or lost. There are no locks. Programs that keep the file open continue to use the old one.
+- The editor and viewer refuse pipes and character devices with `ENOTSUP`: opening can block, and the data cannot be read twice. `far -v -` reads the standard input.
+- The recycle bin is the freedesktop.org one: `~/.local/share/Trash`, on other file systems `.Trash/<uid>` or `.Trash-<uid>` in the mount point. Nothing is copied between file systems: whatever cannot be moved to the bin is an error with a choice for each object: delete permanently, skip, skip all or cancel. It is asked even if the deletion confirmations are off. Unlike in Windows, the first object does not decide for the others. Restoring is up to the desktop.
+- Wiping does not touch the data behind links, devices, pipes and sockets, only the name is deleted. As in Windows, it cannot guarantee anything on SSD, copy-on-write and journaled data.
+- The tree belongs to a mounted file system, not to the whole `/`: whatever is mounted inside is shown, but not entered, so `/proc` or a network server are not scanned. The cache is identified by the mount point and the file system id. If the id is not unique, e.g. another FAT stick in the same place, the tree can be outdated until Ctrl+R.
+- During long operations `wakeful` asks logind through the system bus not to sleep or consider the session idle (`os::inhibit_sleep`). If sleep is not allowed by the policy, only idle is requested, without any questions. If there is no bus or logind, or no answer in 1 second, the operation continues without it. The lock is released when the object is destroyed or the process ends. The test uses a fake logind, the real one has not been tested.
+- Not available: the list of processes that lock a file (there are no mandatory locks), names of unsupported characters, the file type description in quick view, reloading the environment (a linker error).
 
 Terminal (`console`, `platform.terminal`) on Linux:
 - The input, screen output, cursor, colours, modes, size, title and shell integration of the original `console` class work. What does not is listed below.
@@ -111,7 +132,6 @@ Terminal (`console`, `platform.terminal`) on Linux:
 - Control characters in titles are replaced, directories (`OSC 7`) are percent-encoded, so neither can inject a sequence.
 - The tests use real pseudoterminals, but not real terminal emulators: the output is checked by a minimal one in `platform.terminal.cpp`. The original `console.vt_*` tests run too. `ScreenBuf` is tested without `Flush`, which needs the macros and the window manager and cannot be linked yet.
 - Not ported, linker errors: the palette, window size changes, scrolling, `unstash_output`, aliases, code pages, keyboard layouts, `SetControlHandler`, grapheme cluster detection. `wAttributes` in `get_console_screen_buffer_info` is always 0, because it needs the palette: use `GetTextAttributes`.
-- `encoding`: only the surrogates and `swap_bytes` are ported, the rest is a linker error.
 
 Keyboard (`keyboard`) on Linux:
 - Key calculations and conversions are the original ones: `InputRecordToKey`, `KeyToInputRecord`, `TranslateKeyToVK`, `FarKeyToInputRecord`, `KeyNameToKey`, `KeyToText`, `KeyToKeyLayout`.
@@ -155,7 +175,7 @@ Plugins on Linux. Run in the `plugins` directory:
 - Link with `-z defs`: an API that is not ported is a build error.
 
 Startup (`main.cpp`) on Linux:
-- It compiles, but cannot be linked or run yet: much of what it calls is in the units that are not ported, e.g. `interf`, `treelist`, `exception_handler`.
+- It compiles, but cannot be linked or run yet: much of what it calls is in the units that are not ported, e.g. `interf`, `log`, `exception_handler`.
 - The arguments are read from `/proc/self/cmdline`: they can be needed before `main()`.
 - Only `-` starts a switch: `/` starts a path. Use `./-name` for names that start with `-`.
 - Default profile: `$XDG_CONFIG_HOME/Far Manager/Profile` (`~/.config`), local profile: `$XDG_STATE_HOME/Far Manager/Profile` (`~/.local/state`). Missing directories are created with the default permissions (`umask`), not with 0700 recommended by the XDG specification. The tests create them in the same way as `InitProfile`, but `InitProfile` itself cannot be run yet.

@@ -62,8 +62,10 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // Platform:
 #include "platform.hpp"
+#ifdef _WIN32
 #include "platform.com.hpp"
 #include "platform.process.hpp"
+#endif
 
 // Common:
 #include "common.hpp"
@@ -695,6 +697,8 @@ bool GetNameAndPassword(
 	return true;
 }
 
+#ifdef _WIN32
+// In POSIX other processes cannot prevent us from opening or deleting a file, so there is nobody to look for
 static string format_process_name(DWORD const Pid, string_view const ImageName, const wchar_t* const AppName, const wchar_t* const ServiceShortName)
 {
 	const auto
@@ -767,17 +771,18 @@ static std::vector<string> get_locking_processes(const string& FullName, size_t 
 
 	return Result;
 }
-
+#endif
 
 operation OperationFailed(const error_state_ex& ErrorState, string_view const Object, lng Title, string Description, bool AllowSkip, bool AllowSkipAll)
 {
 	std::vector<string> Msg;
 
-	std::optional<os::com::initialize> ComInitialiser;
-	os::com::ptr<IFileIsInUse> FileIsInUse;
-
 	auto Reason = lng::MObjectLockedReasonOpened;
 	bool SwitchBtn = false, CloseBtn = false;
+
+#ifdef _WIN32
+	std::optional<os::com::initialize> ComInitialiser;
+	os::com::ptr<IFileIsInUse> FileIsInUse;
 
 	if(any_of(static_cast<long>(ErrorState.Win32Error),
 		ERROR_ACCESS_DENIED,
@@ -873,6 +878,7 @@ operation OperationFailed(const error_state_ex& ErrorState, string_view const Ob
 			}
 		}
 	}
+#endif
 
 	std::vector Msgs{std::move(Description), QuoteOuterSpace(Object)};
 	if(!Msg.empty())
@@ -899,6 +905,7 @@ operation OperationFailed(const error_state_ex& ErrorState, string_view const Ob
 	}
 	Buttons.emplace_back(lng::MCancel);
 
+#ifdef _WIN32
 	std::optional<listener> Listener;
 	if (SwitchBtn)
 	{
@@ -910,6 +917,7 @@ operation OperationFailed(const error_state_ex& ErrorState, string_view const Ob
 			SwitchToWindow(std::any_cast<HWND>(Payload));
 		});
 	}
+#endif
 
 	message_result MsgResult;
 	for(;;)
@@ -919,6 +927,7 @@ operation OperationFailed(const error_state_ex& ErrorState, string_view const Ob
 			Msgs,
 			Buttons);
 
+#ifdef _WIN32
 		if(SwitchBtn)
 		{
 			if (MsgResult == message_result::first_button)
@@ -951,6 +960,7 @@ operation OperationFailed(const error_state_ex& ErrorState, string_view const Ob
 				FileIsInUse->CloseFile();
 			}
 		}
+#endif
 		break;
 	}
 

@@ -89,15 +89,30 @@ int GetDirInfo(string_view const DirName, DirInfoData& Data, multifilter* Filter
 		}
 	}
 
+#ifdef _WIN32
 	DWORD SectorsPerCluster=0,BytesPerSector=0,FreeClusters=0,Clusters=0;
 
 	if (GetDiskFreeSpace(GetPathRoot(strFullDirName).c_str(), &SectorsPerCluster, &BytesPerSector, &FreeClusters, &Clusters))
 		Data.ClusterSize=SectorsPerCluster*BytesPerSector;
+#else
+	if (DWORD ClusterSize; os::fs::get_cluster_size(strFullDirName, ClusterSize))
+		Data.ClusterSize = ClusterSize;
+#endif
 
 	Data.DirCount=Data.FileCount=0;
 	Data.FileSize=Data.AllocationSize=Data.FilesSlack=Data.MFTOverhead=0;
 	ScTree.SetFindPath(DirName, L"*"sv);
+#ifdef _WIN32
 	std::unordered_set<unsigned long long> FileIds;
+	const auto GetFileId = [](os::fs::find_data const& Item){ return Item.FileId; };
+#else
+	std::set<std::pair<unsigned long long, unsigned long long>> FileIds;
+	const auto GetFileId = [](os::fs::find_data const& Item){ return std::pair(Item.DeviceId, Item.FileId); };
+
+	// There can be other file systems inside, and there is no harm in checking if there are no links
+	const auto CheckHardlinks = true;
+#endif
+#ifdef _WIN32
 	DWORD FileSystemFlags = 0;
 	string FileSystemName;
 	const auto CheckHardlinks = os::fs::GetVolumeInformation(GetPathRoot(DirName), nullptr, nullptr, nullptr, &FileSystemFlags, &FileSystemName)?
@@ -105,6 +120,7 @@ int GetDirInfo(string_view const DirName, DirInfoData& Data, multifilter* Filter
 			(FileSystemFlags & FILE_SUPPORTS_HARD_LINKS) != 0 :
 			FileSystemName == L"NTFS"sv :
 		false;
+#endif
 	string strFullName;
 	// Временные хранилища имён каталогов
 	string strLastDirName;
@@ -184,7 +200,7 @@ int GetDirInfo(string_view const DirName, DirInfoData& Data, multifilter* Filter
 				string_view CurDirName = strFullName;
 				CutToSlash(CurDirName); //???
 
-				if (!equal_icase(CurDirName, strLastDirName))
+				if (!equal_paths(CurDirName, strLastDirName))
 				{
 					Data.DirCount++;
 					strLastDirName = CurDirName;
@@ -195,7 +211,7 @@ int GetDirInfo(string_view const DirName, DirInfoData& Data, multifilter* Filter
 
 			Data.FileSize += FindData.FileSize;
 
-			if (!CheckHardlinks || !FindData.FileId || FileIds.emplace(FindData.FileId).second)
+			if (!CheckHardlinks || !FindData.FileId || FileIds.emplace(GetFileId(FindData)).second)
 			{
 				unsigned long long AllocationSize;
 
@@ -389,7 +405,7 @@ static bool GetPluginDirListImpl(Plugin* PluginNumber, HANDLE hPlugin, string_vi
 	OpenPanelInfo NewInfo;
 	Global->CtrlObject->Plugins->GetOpenPanelInfo(hDirListPlugin,&NewInfo);
 
-	if (!equal_icase(strPrevDir, NullToEmpty(NewInfo.CurDir)))
+	if (!equal_paths(strPrevDir, NullToEmpty(NewInfo.CurDir)))
 	{
 		std::span<PluginPanelItem> PanelData;
 

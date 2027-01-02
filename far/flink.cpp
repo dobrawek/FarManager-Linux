@@ -72,7 +72,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 //----------------------------------------------------------------------------
 
-// TODO: Only GetPathRoot is ported, so using anything else is a linker error.
+// TODO: In POSIX what is under _WIN32 only is not ported yet, so using it is a linker error.
 
 #ifdef _WIN32
 bool CreateVolumeMountPoint(string_view const TargetVolume, const string& Object)
@@ -498,9 +498,32 @@ bool GetReparsePointInfo(string_view const Object, string& DestBuffer, DWORD* Re
 		return false;
 	}
 }
+#else
+// Symbolic links are the only reparse points
+bool GetReparsePointInfo(string_view const Object, string& DestBuffer, DWORD* const ReparseTag, bool* const IsEditable)
+{
+	if (!os::fs::read_symbolic_link(Object, DestBuffer))
+		return false;
+
+	if (ReparseTag)
+		*ReparseTag = IO_REPARSE_TAG_SYMLINK;
+
+	if (IsEditable)
+		*IsEditable = true;
+
+	return true;
+}
+#endif
 
 std::optional<size_t> GetNumberOfLinks(string_view const Name)
 {
+#ifndef _WIN32
+	struct stat Status;
+	if (lstat(os::fs::to_native(ConvertNameToFull(Name)).c_str(), &Status) != 0)
+		return {};
+
+	return Status.st_nlink;
+#else
 	const os::fs::file File(Name, 0, os::fs::file_share_all, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT);
 	if (!File)
 		return {};
@@ -510,6 +533,7 @@ std::optional<size_t> GetNumberOfLinks(string_view const Name)
 		return {};
 
 	return bhfi.nNumberOfLinks;
+#endif
 }
 
 bool MkHardLink(string_view const ExistingName, string_view const NewName, std::optional<error_state_ex>& ErrorState, bool const Silent)
@@ -531,6 +555,7 @@ bool MkHardLink(string_view const ExistingName, string_view const NewName, std::
 	return false;
 }
 
+#ifdef _WIN32
 bool EnumStreams(string_view const FileName, unsigned long long& StreamsSize, size_t& StreamsCount)
 {
 	bool Result=false;
@@ -689,6 +714,7 @@ bool ModifyReparsePoint(string_view const Object, string_view const Target)
 	const block_ptr<REPARSE_DATA_BUFFER> rdb(MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
 	return GetREPARSE_DATA_BUFFER(Object, *rdb) && PrepareAndSetREPARSE_DATA_BUFFER(*rdb, Object, Target);
 }
+#endif
 
 void NormalizeSymlinkName(string &strLinkName)
 {
@@ -701,6 +727,7 @@ void NormalizeSymlinkName(string &strLinkName)
 	strLinkName.erase(0, 4);
 }
 
+#ifdef _WIN32
 // Кусок для создания SymLink для каталогов.
 bool MkSymLink(string_view const Target, string_view const LinkName, ReparsePointTypes LinkType, std::optional<error_state_ex>& ErrorState, bool Silent, bool HoldTarget)
 {
@@ -787,6 +814,7 @@ bool MkSymLink(string_view const Target, string_view const LinkName, ReparsePoin
 		return false;
 	}
 }
+#endif
 
 static string_view reparse_tag_to_string(DWORD ReparseTag)
 {
@@ -795,6 +823,10 @@ static string_view reparse_tag_to_string(DWORD ReparseTag)
 	default: return {};
 
 #define TAG_STR(name) case IO_REPARSE_TAG_##name: return WIDE_SV(#name);
+#ifndef _WIN32
+	// The only one reported by the file system layer
+	TAG_STR(SYMLINK)
+#else
 	// MS tags:
 	TAG_STR(MOUNT_POINT)
 	TAG_STR(HSM)
@@ -948,6 +980,7 @@ static string_view reparse_tag_to_string(DWORD ReparseTag)
 	TAG_STR(ACRONIS_HSM_D)
 	TAG_STR(ACRONIS_HSM_E)
 	TAG_STR(ACRONIS_HSM_F)
+#endif
 #undef TAG_STR
 	}
 }
@@ -964,14 +997,65 @@ bool reparse_tag_to_string(DWORD ReparseTag, string& Str, bool const ShowUnknown
 
 	return false;
 }
-#endif
 
 #ifdef ENABLE_TESTS
 
 #include "testing.hpp"
 
 #ifndef _WIN32
-#include <sys/stat.h>
+TEST_CASE("flink.posix.links")
+{
+	string Temp;
+	REQUIRE(os::fs::GetTempPath(Temp));
+	auto NativeDirectory = os::fs::to_native(Temp + L"far_flink_test_XXXXXX"sv);
+	REQUIRE(mkdtemp(NativeDirectory.data()));
+
+	const auto Directory = os::fs::from_native(NativeDirectory);
+	const auto File = Directory + L"/file"sv, Hard = Directory + L"/hard"sv, Link = Directory + L"/link"sv, Dangling = Directory + L"/dangling"sv;
+
+	SCOPE_EXIT
+	{
+		for (const auto& i: { File, Hard, Link, Dangling })
+			unlink(os::fs::to_native(i).c_str());
+		rmdir(NativeDirectory.c_str());
+	};
+
+	REQUIRE(os::fs::file(File, GENERIC_WRITE, os::fs::file_share_all, nullptr, CREATE_NEW));
+	REQUIRE(GetNumberOfLinks(File) == 1);
+	REQUIRE(os::fs::create_hard_link(Hard, File, {}));
+	REQUIRE(GetNumberOfLinks(File) == 2);
+	REQUIRE(GetNumberOfLinks(Hard) == 2);
+	REQUIRE(!GetNumberOfLinks(Dangling));
+
+	// Names are bytes, so a target does not have to be valid UTF-8 either
+	const auto Target = L"missing \x3BB \xDCFF\\??\\"s;
+	REQUIRE(os::fs::CreateSymbolicLink(Link, File, 0));
+	REQUIRE(os::fs::CreateSymbolicLink(Dangling, Target, 0));
+	// Of the link itself
+	REQUIRE(GetNumberOfLinks(Link) == 1);
+
+	string Result;
+	DWORD Tag{};
+	bool IsEditable{};
+	REQUIRE(GetReparsePointInfo(Link, Result, &Tag, &IsEditable));
+	REQUIRE(Result == File);
+	REQUIRE(Tag == IO_REPARSE_TAG_SYMLINK);
+	REQUIRE(IsEditable);
+
+	REQUIRE(GetReparsePointInfo(Dangling, Result));
+	REQUIRE((Result == Target));
+	NormalizeSymlinkName(Result);
+	REQUIRE((Result == Target));
+
+	REQUIRE(!GetReparsePointInfo(File, Result));
+	REQUIRE(!GetReparsePointInfo(Directory, Result));
+	REQUIRE(!GetReparsePointInfo(Directory + L"/missing"sv, Result));
+
+	REQUIRE(reparse_tag_to_string(Tag, Result, true));
+	REQUIRE(Result == L"SYMLINK"sv);
+	REQUIRE(!reparse_tag_to_string(1, Result, true));
+	REQUIRE(Result == L":00000001"sv);
+}
 
 TEST_CASE("flink.posix.GetPathRoot")
 {

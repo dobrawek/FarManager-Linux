@@ -54,7 +54,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "keyboard.hpp"
 
 // Platform:
+#ifdef _WIN32
 #include "platform.imports.hpp"
+#endif
 
 // Common:
 #include "common/enum_tokens.hpp"
@@ -791,6 +793,8 @@ string codepages::FormatName(uintptr_t const CodePage)
 	return far::format(L"{}: {}"sv, CodePage, get_name());
 }
 
+#ifdef _WIN32
+// In POSIX there is no system source of these names, so only the code is shown
 static string character_name(wchar_t const Character)
 {
 	string NtName, IcuName;
@@ -840,14 +844,19 @@ static string character_name(wchar_t const Character)
 
 	return IcuName.size() > NtName.size()? IcuName : NtName;
 }
+#endif
 
 std::pair<string, lng> codepages::UnsupportedDataMessage(std::variant<wchar_t, bytes> const& Data)
 {
 	return std::visit(overload{
 		[&](wchar_t const Char)
 		{
+#ifdef _WIN32
 			const auto Name = character_name(Char);
 			return std::pair{ far::format(L"'{0}': U+{0:04X}{1}{2}"sv, Char, Name.empty()? L""sv : L", "sv, Name), lng::MUnsupportedCodePageCharacter };
+#else
+			return std::pair{ far::format(L"'{0}': U+{1:04X}"sv, Char, static_cast<unsigned>(Char)), lng::MUnsupportedCodePageCharacter };
+#endif
 		},
 		[&](bytes const& Bytes)
 		{

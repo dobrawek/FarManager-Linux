@@ -301,6 +301,7 @@ namespace os
 		[[nodiscard]] string to_string() const;
 	};
 
+	// In POSIX Win32Error is errno, and there is no NtError
 	error_state last_error(source_location const& Location = source_location::current());
 
 	class last_error_guard
@@ -318,6 +319,13 @@ namespace os
 		error_state m_Error;
 		bool m_Restore{ true };
 	};
+
+#ifndef _WIN32
+	// Asks logind to keep the system awake until the handle is closed.
+	// Empty if it is not available or not allowed, this is not an error.
+	[[nodiscard]]
+	handle inhibit_sleep();
+#endif
 
 	bool WNetGetConnection(string_view LocalName, string &RemoteName);
 

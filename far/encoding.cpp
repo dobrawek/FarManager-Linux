@@ -53,13 +53,278 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "common/io.hpp"
 
 // External:
+#ifndef _WIN32
+#include <iconv.h>
+#endif
 
 //----------------------------------------------------------------------------
 
-// In POSIX only the surrogates and swap_bytes are ported: the rest needs codepages and assumes that wchar_t is UTF-16.
-// Any attempt to use it is a linker error.
+#ifndef _WIN32
+// In POSIX one wchar_t is a whole codepoint. Surrogate pairs are still accepted, but never produced.
+static_assert(sizeof(wchar_t) == sizeof(char32_t));
+static_assert(std::endian::native == std::endian::little);
 
-#ifdef _WIN32
+class iconv_descriptor
+{
+public:
+	NONCOPYABLE(iconv_descriptor);
+
+	iconv_descriptor(char const* const To, char const* const From):
+		m_Descriptor(iconv_open(To, From))
+	{
+	}
+
+	~iconv_descriptor()
+	{
+		if (*this)
+			iconv_close(m_Descriptor);
+	}
+
+	explicit operator bool() const
+	{
+		return m_Descriptor != reinterpret_cast<iconv_t>(-1);
+	}
+
+	// Converts as much as possible. Returns the error code for the first character that remains in Input, or 0.
+	int convert(std::string_view& Input, auto const& Store) const
+	{
+		auto Data = const_cast<char*>(Input.data());
+		auto Size = Input.size();
+
+		for (;;)
+		{
+			const auto Result = iconv_chunk(&Data, &Size, Store);
+			Input.remove_prefix(Input.size() - Size);
+
+			if (Result != E2BIG)
+				return Result;
+		}
+	}
+
+	// Writes the final shift sequence, if any, and returns to the initial state
+	void finish(auto const& Store) const
+	{
+		(void)iconv_chunk({}, {}, Store);
+	}
+
+	void reset() const
+	{
+		iconv(m_Descriptor, {}, {}, {}, {});
+	}
+
+private:
+	int iconv_chunk(char** const Data, size_t* const Size, auto const& Store) const
+	{
+		alignas(wchar_t) char Chunk[4096];
+		auto ChunkData = Chunk;
+		auto ChunkSize = std::size(Chunk);
+
+		const auto Result = iconv(m_Descriptor, Data, Size, &ChunkData, &ChunkSize) == static_cast<size_t>(-1)? errno : 0;
+		Store(std::string_view{ Chunk, static_cast<size_t>(ChunkData - Chunk) });
+		return Result;
+	}
+
+	iconv_t m_Descriptor;
+};
+
+struct codepage_converter
+{
+	NONCOPYABLE(codepage_converter);
+
+	codepage_converter(uintptr_t const Cp, char const* const Name):
+		Codepage(Cp),
+		SingleByte(GetCodePageMaxCharSize(Cp) == 1),
+		Encoder(Name, "UTF-32LE"),
+		Decoder("UTF-32LE", Name)
+	{
+	}
+
+	uintptr_t Codepage;
+	bool SingleByte;
+	iconv_descriptor Encoder, Decoder;
+};
+
+// Opening a descriptor is expensive, and text is usually converted line by line in the same codepage
+static codepage_converter const* get_converter(uintptr_t const Codepage)
+{
+	thread_local std::optional<codepage_converter> Converter;
+
+	const auto RealCodepage = encoding::codepage::normalise(Codepage);
+
+	if (!Converter || Converter->Codepage != RealCodepage)
+	{
+		Converter.reset();
+
+		const auto Name = encoding::codepage::iconv_name(RealCodepage);
+		if (!Name)
+			return {};
+
+		Converter.emplace(RealCodepage, Name);
+		if (!Converter->Encoder || !Converter->Decoder)
+		{
+			Converter.reset();
+			return {};
+		}
+	}
+
+	return &*Converter;
+}
+
+// iconv rejects the bytes that are not defined in the codepage.
+// Windows maps them to the control characters with the same code, so nothing is lost when the text is encoded back.
+static bool is_undefined_byte(codepage_converter const& Converter, unsigned const Char)
+{
+	if (!Converter.SingleByte || !in_closed_range(0x80u, Char, 0x9Fu))
+		return false;
+
+	const auto Byte = static_cast<char>(Char);
+	std::string_view Input(&Byte, 1);
+	Converter.Decoder.reset();
+	return Converter.Decoder.convert(Input, [](std::string_view){}) != 0;
+}
+
+static size_t widechar_to_multibyte_with_validation(uintptr_t const Codepage, string_view const Str, std::span<char> const Buffer, encoding::diagnostics* const Diagnostics)
+{
+	const auto NoTranslationEnabled = Diagnostics && Diagnostics->EnabledDiagnostics & encoding::diagnostics::no_translation;
+
+	const auto set_error = [&](size_t const Position)
+	{
+		if (NoTranslationEnabled && !Diagnostics->ErrorPosition)
+			Diagnostics->ErrorPosition = Position;
+	};
+
+	const auto Converter = get_converter(Codepage);
+	if (!Converter)
+	{
+		set_error(0);
+		return 0;
+	}
+
+	size_t Size = 0;
+
+	const auto Store = [&](std::string_view const Data)
+	{
+		if (Size < Buffer.size())
+			std::ranges::copy(Data.substr(0, Buffer.size() - Size), Buffer.begin() + Size);
+
+		Size += Data.size();
+	};
+
+	const auto convert = [&](string_view& Chars)
+	{
+		std::string_view Input(std::bit_cast<char const*>(Chars.data()), Chars.size() * sizeof(wchar_t));
+		const auto Result = Converter->Encoder.convert(Input, Store);
+		Chars.remove_prefix(Chars.size() - Input.size() / sizeof(wchar_t));
+		return !Result;
+	};
+
+	// iconv silently drops these
+	const auto is_tag = [](wchar_t const Char)
+	{
+		return in_closed_range(L'\U000E0000', Char, L'\U000E007F');
+	};
+
+	Converter->Encoder.reset();
+
+	for (auto Rest = Str; !Rest.empty();)
+	{
+		const auto TagPosition = std::ranges::find_if(Rest, is_tag) - Rest.begin();
+		auto Chars = Rest.substr(0, TagPosition);
+		const auto Converted = convert(Chars);
+		Rest.remove_prefix(TagPosition - Chars.size());
+
+		if (Converted && Rest.empty())
+			break;
+
+		const wchar_t Codepoint = encoding::utf16::extract_codepoint(Rest);
+		const auto IsPair = Codepoint != Rest.front();
+
+		if (string_view Char(&Codepoint, 1); !IsPair || !convert(Char))
+		{
+			if (is_undefined_byte(*Converter, Codepoint))
+			{
+				const auto Byte = static_cast<char>(Codepoint);
+				Store({ &Byte, 1 });
+			}
+			else
+			{
+				set_error(Str.size() - Rest.size());
+				auto Replacement = L"?"sv;
+				(void)convert(Replacement);
+			}
+		}
+
+		Rest.remove_prefix(IsPair? 2 : 1);
+	}
+
+	Converter->Encoder.finish(Store);
+	return Size;
+}
+
+static size_t multibyte_to_widechar_with_validation(uintptr_t const Codepage, std::string_view const Str, std::span<wchar_t> const Buffer, encoding::diagnostics* const Diagnostics)
+{
+	const auto NoTranslationEnabled = Diagnostics && Diagnostics->EnabledDiagnostics & encoding::diagnostics::no_translation;
+
+	const auto set_error = [&](size_t const Position)
+	{
+		if (NoTranslationEnabled && !Diagnostics->ErrorPosition)
+			Diagnostics->ErrorPosition = Position;
+	};
+
+	const auto Converter = get_converter(Codepage);
+	if (!Converter)
+	{
+		set_error(0);
+		return 0;
+	}
+
+	size_t Size = 0;
+
+	const auto StoreChar = [&](wchar_t const Char)
+	{
+		if (Size < Buffer.size())
+			Buffer[Size] = Char;
+
+		++Size;
+	};
+
+	const auto Store = [&](std::string_view const Data)
+	{
+		const auto Count = Data.size() / sizeof(wchar_t);
+
+		if (Size < Buffer.size())
+			copy_memory(Data.data(), Buffer.data() + Size, std::min(Count, Buffer.size() - Size) * sizeof(wchar_t));
+
+		Size += Count;
+	};
+
+	Converter->Decoder.reset();
+
+	for (auto Rest = Str; !Rest.empty();)
+	{
+		if (!Converter->Decoder.convert(Rest, Store) || Rest.empty())
+			break;
+
+		const unsigned char Byte = Rest.front();
+
+		if (Converter->SingleByte && in_closed_range(0x80, Byte, 0x9F))
+		{
+			// See is_undefined_byte
+			StoreChar(Byte);
+		}
+		else
+		{
+			set_error(Str.size() - Rest.size());
+			StoreChar(encoding::replace_char);
+		}
+
+		Rest.remove_prefix(1);
+	}
+
+	Converter->Decoder.finish(Store);
+	return Size;
+}
+#else
 static std::optional<size_t> mismatch(std::ranges::random_access_range auto const& Range1, std::ranges::random_access_range auto const& Range2)
 {
 	const auto [Mismatch1, Mismatch2] = std::ranges::mismatch(Range1, Range2);
@@ -236,10 +501,14 @@ static size_t multibyte_to_widechar_with_validation(uintptr_t const Codepage, st
 	return Result;
 }
 
+#endif
+
 static bool IsValid(unsigned cp)
 {
+#ifdef _WIN32
 	if (cp==CP_ACP || cp==CP_OEMCP || cp==CP_MACCP || cp==CP_THREAD_ACP || cp==CP_SYMBOL)
 		return false;
+#endif
 
 	if (cp == CP_UTF8 || cp == CP_UTF16LE || cp == CP_UTF16BE)
 		return false;
@@ -264,7 +533,7 @@ bool MultibyteCodepageDecoder::SetCP(uintptr_t Codepage)
 	{
 		char Buffer[2];
 		char b1;
-		wchar_t b2;
+		uint16_t b2;
 	}
 	u{};
 
@@ -343,6 +612,82 @@ char raw_eol::to(uintptr_t Codepage, wchar_t WideChar)
 
 static size_t utf8_get_bytes(string_view Str, std::span<char> Buffer);
 
+#ifndef _WIN32
+static size_t utf7_get_bytes(string_view Str, std::span<char> Buffer);
+
+static size_t utf16_get_bytes(string_view const Str, std::span<char> const Buffer, bool const BigEndian, encoding::diagnostics* const Diagnostics)
+{
+	size_t Size = 0;
+
+	const auto StoreByte = [&](unsigned const Byte)
+	{
+		if (Size < Buffer.size())
+			Buffer[Size] = static_cast<char>(Byte);
+
+		++Size;
+	};
+
+	const auto StoreUnit = [&](unsigned const Unit)
+	{
+		StoreByte(BigEndian? Unit >> 8 : Unit & 0xFF);
+		StoreByte(BigEndian? Unit & 0xFF : Unit >> 8);
+	};
+
+	for (const auto& Char: Str)
+	{
+		char32_t Codepoint = Char;
+
+		if (Codepoint > 0x10FFFF)
+		{
+			Codepoint = encoding::replace_char;
+
+			if (Diagnostics && Diagnostics->EnabledDiagnostics & encoding::diagnostics::no_translation && !Diagnostics->ErrorPosition)
+				Diagnostics->ErrorPosition = &Char - Str.data();
+		}
+
+		const auto [First, Second] = encoding::utf16::to_surrogate(Codepoint);
+		StoreUnit(First);
+		if (Second)
+			StoreUnit(Second);
+	}
+
+	return Size;
+}
+
+static size_t utf16_get_chars(std::string_view const Str, std::span<wchar_t> const Buffer, bool const BigEndian)
+{
+	const auto get_unit = [&](size_t const Pos) -> wchar_t
+	{
+		// The missing second byte is 0
+		const unsigned char Bytes[]{ static_cast<unsigned char>(Str[Pos]), static_cast<unsigned char>(Pos + 1 < Str.size()? Str[Pos + 1] : 0) };
+		return BigEndian? Bytes[0] << 8 | Bytes[1] : Bytes[1] << 8 | Bytes[0];
+	};
+
+	size_t Size = 0;
+
+	for (size_t Pos = 0; Pos < Str.size(); Pos += sizeof(char16_t))
+	{
+		auto Char = get_unit(Pos);
+
+		if (encoding::utf16::is_high_surrogate(Char) && Pos + sizeof(char16_t) < Str.size())
+		{
+			if (const auto Next = get_unit(Pos + sizeof(char16_t)); encoding::utf16::is_low_surrogate(Next))
+			{
+				Char = encoding::utf16::extract_codepoint(Char, Next);
+				Pos += sizeof(char16_t);
+			}
+		}
+
+		if (Size < Buffer.size())
+			Buffer[Size] = Char;
+
+		++Size;
+	}
+
+	return Size;
+}
+#endif
+
 static size_t get_bytes_impl(uintptr_t const Codepage, string_view const Str, std::span<char> Buffer, encoding::diagnostics* const Diagnostics)
 {
 	if (Str.empty())
@@ -356,6 +701,14 @@ static size_t get_bytes_impl(uintptr_t const Codepage, string_view const Str, st
 	case CP_UTF8:
 		return utf8_get_bytes(Str, Buffer);
 
+#ifndef _WIN32
+	case CP_UTF7:
+		return utf7_get_bytes(Str, Buffer);
+
+	case CP_UTF16LE:
+	case CP_UTF16BE:
+		return utf16_get_bytes(Str, Buffer, Codepage == CP_UTF16BE, Diagnostics);
+#else
 	case CP_UTF16LE:
 	case CP_UTF16BE:
 		{
@@ -377,6 +730,7 @@ static size_t get_bytes_impl(uintptr_t const Codepage, string_view const Str, st
 
 			return Str.size() * sizeof(char16_t);
 		}
+#endif
 
 	default:
 		return widechar_to_multibyte_with_validation(Codepage, Str, Buffer, Diagnostics);
@@ -499,6 +853,12 @@ static size_t get_chars_impl(uintptr_t const Codepage, std::string_view Str, std
 	case CP_UTF8:
 		return utf8_get_chars(Str, Buffer, Diagnostics);
 
+#ifndef _WIN32
+	case CP_UTF16LE:
+	case CP_UTF16BE:
+		validate_unicode();
+		return utf16_get_chars(Str, Buffer, Codepage == CP_UTF16BE);
+#else
 	case CP_UTF16LE:
 		static_assert(std::endian::native == std::endian::little, "No way");
 		copy_memory(Str.data(), Buffer.data(), std::min(Str.size(), Buffer.size() * sizeof(char16_t)));
@@ -517,6 +877,7 @@ static size_t get_chars_impl(uintptr_t const Codepage, std::string_view Str, std
 		}
 		validate_unicode();
 		return (Str.size() + sizeof(uint16_t) - 1) / sizeof(wchar_t);
+#endif
 
 	default:
 		return multibyte_to_widechar_with_validation(Codepage, Str, Buffer, Diagnostics);
@@ -660,9 +1021,11 @@ void encoding::writer::write_impl(const string_view Str)
 	if (Str.empty())
 		return;
 
+#ifdef _WIN32
 	// No need to encode
 	if (m_Codepage == CP_UTF16LE)
 		return io::write(*m_Stream, Str);
+#endif
 
 	diagnostics Diagnostics;
 	get_bytes(m_Codepage, Str, m_Buffer, m_IgnoreEncodingErrors? nullptr : &Diagnostics);
@@ -679,6 +1042,9 @@ void encoding::writer::write_impl(const string_view Str)
 //         0                         6                         2         2
 // base64: ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/
 
+// DIR is also a type in the POSIX dirent.h
+namespace utf7
+{
 static const int ill = 0x0100; // illegal
 static const int dir = 0x0200; // direct
 static const int opt = 0x0400; // optional direct
@@ -889,6 +1255,8 @@ static size_t Utf7_GetChar(
 	return BytesConsumed;
 }
 
+}
+
 using get_char_t = function_ref<
 	size_t(
 		std::string_view::const_iterator It,
@@ -983,7 +1351,106 @@ static size_t BytesToUnicode(
 
 static size_t utf7_get_chars(std::string_view const Str, std::span<wchar_t> const Buffer, encoding::diagnostics* const Diagnostics)
 {
-	return BytesToUnicode(Str, Buffer, Utf7_GetChar, Diagnostics);
+#ifdef _WIN32
+	return BytesToUnicode(Str, Buffer, utf7::Utf7_GetChar, Diagnostics);
+#else
+	return BytesToUnicode(Str, Buffer, [](std::string_view::const_iterator const Iterator, std::string_view::const_iterator const End, std::span<wchar_t> const CharBuffer, int& State, encoding::diagnostics& CharDiagnostics)
+	{
+		const auto Size = utf7::Utf7_GetChar(Iterator, End, CharBuffer, State, CharDiagnostics);
+
+		if (!CharDiagnostics.ErrorPosition && encoding::utf16::is_high_surrogate(CharBuffer[0]))
+		{
+			wchar_t Next[2]{};
+			auto NextState = State;
+			encoding::diagnostics NextDiagnostics;
+			const auto NextSize = utf7::Utf7_GetChar(Iterator + Size, End, Next, NextState, NextDiagnostics);
+
+			if (NextSize && !NextDiagnostics.ErrorPosition && encoding::utf16::is_low_surrogate(Next[0]))
+			{
+				CharBuffer[0] = encoding::utf16::extract_codepoint(CharBuffer[0], Next[0]);
+				State = NextState;
+				return Size + NextSize;
+			}
+		}
+
+		return Size;
+	}, Diagnostics);
+#endif
+}
+
+#ifndef _WIN32
+// In Windows the system does it
+static size_t utf7_get_bytes(string_view const Str, std::span<char> const Buffer)
+{
+	size_t Size = 0;
+
+	const auto StoreByte = [&](char const Byte)
+	{
+		if (Size < Buffer.size())
+			Buffer[Size] = Byte;
+
+		++Size;
+	};
+
+	static constexpr auto Base64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"sv;
+
+	bool InBase64 = false;
+	unsigned Bits = 0, BitsCount = 0;
+
+	const auto StoreUnit = [&](unsigned const Unit)
+	{
+		Bits = Bits << 16 | Unit;
+		BitsCount += 16;
+
+		for (; BitsCount >= 6; BitsCount -= 6)
+			StoreByte(Base64[Bits >> (BitsCount - 6) & 0b111111]);
+
+		Bits &= (1u << BitsCount) - 1;
+	};
+
+	const auto Finish = [&]
+	{
+		if (!InBase64)
+			return;
+
+		if (BitsCount)
+			StoreByte(Base64[Bits << (6 - BitsCount) & 0b111111]);
+
+		StoreByte('-');
+		InBase64 = false;
+		Bits = BitsCount = 0;
+	};
+
+	for (const char32_t Char: Str)
+	{
+		if (Char < std::size(utf7::m7) && utf7::m7[Char] & utf7::dir)
+		{
+			Finish();
+			StoreByte(static_cast<char>(Char));
+			continue;
+		}
+
+		if (!InBase64)
+		{
+			StoreByte('+');
+
+			if (Char == L'+')
+			{
+				StoreByte('-');
+				continue;
+			}
+
+			InBase64 = true;
+		}
+
+		const auto [First, Second] = encoding::utf16::to_surrogate(Char <= 0x10FFFF? Char : encoding::replace_char);
+		StoreUnit(First);
+		if (Second)
+			StoreUnit(Second);
+	}
+
+	Finish();
+	return Size;
 }
 #endif
 
@@ -1005,7 +1472,6 @@ namespace utf16
 		storage_last         = invalid_last;
 }
 
-#ifdef _WIN32
 namespace utf8
 {
 	// https://en.wikipedia.org/wiki/UTF-8
@@ -1114,6 +1580,11 @@ namespace utf8
 			Pairs += static_cast<size_t>((Char & 0b11111000) == 0b11110000);
 		}
 
+#ifndef _WIN32
+		// One wchar_t is enough
+		Pairs = 0;
+#endif
+
 		return Chars + Pairs;
 	}
 }
@@ -1213,7 +1684,7 @@ size_t Utf8::get_char(
 		if constexpr (!utf8::support_unpaired_surrogates)
 		{
 			// invalid: surrogate area code
-			if (in_closed_range(utf16::surrogate_first, First, utf16::surrogate_last))
+			if (in_closed_range(utf16::surrogate_first, static_cast<unsigned>(First), utf16::surrogate_last))
 				return InvalidChar(c1, 2);
 		}
 
@@ -1232,11 +1703,18 @@ size_t Utf8::get_char(
 	if (!utf8::is_continuation_byte(c4))
 		return InvalidChar(c1, 3);
 
-	// legal 4-byte (produces 2 WCHARs)
-	std::tie(First, Second) = encoding::utf16::to_surrogate(utf8::extract(c1, c2, c3, c4));
 	StrIterator += 3;
 	Diagnostics.set_is_utf8(encoding::is_utf8::yes);
+
+#ifdef _WIN32
+	// legal 4-byte (produces 2 WCHARs)
+	std::tie(First, Second) = encoding::utf16::to_surrogate(utf8::extract(c1, c2, c3, c4));
 	return 2;
+#else
+	// legal 4-byte
+	First = utf8::extract(c1, c2, c3, c4);
+	return 1;
+#endif
 }
 
 size_t Utf8::get_chars(std::string_view const Str, std::span<wchar_t> const Buffer, int& Tail)
@@ -1310,6 +1788,21 @@ static size_t utf8_get_bytes(string_view const Str, std::span<char> const Buffer
 		{
 			BytesNumber = 2;
 		}
+#ifndef _WIN32
+		else if (Char > std::numeric_limits<char16_t>::max())
+		{
+			// A whole codepoint
+			if (Char <= 0x10FFFF)
+			{
+				BytesNumber = 4;
+			}
+			else
+			{
+				BytesNumber = 3;
+				Char = encoding::replace_char;
+			}
+		}
+#endif
 		else if (!in_closed_range(utf16::surrogate_first, Char, utf16::surrogate_last))
 		{
 			// not surrogates
@@ -1352,7 +1845,6 @@ static size_t utf8_get_bytes(string_view const Str, std::span<char> const Buffer
 
 	return RequiredCapacity;
 }
-#endif
 
 bool encoding::utf16::is_high_surrogate(wchar_t const Char)
 {
@@ -1467,7 +1959,6 @@ void swap_bytes(void const* Src, void* const Dst, size_t const SizeInBytes, size
 	     ^^^   ^^^^^^   ^^^^^^   ^^^^^^
 */
 
-#ifdef _WIN32
 encoding::is_utf8 encoding::is_valid_utf8(std::string_view const Str, bool const PartialContent)
 {
 	bool Ascii = true;
@@ -1537,13 +2028,11 @@ encoding::is_utf8 encoding::is_valid_utf8(std::string_view const Str, bool const
 
 	return is_utf8::no;
 }
-#endif
 
 #ifdef ENABLE_TESTS
 
 #include "testing.hpp"
 
-#ifdef _WIN32
 TEST_CASE("encoding.basic")
 {
 	static const struct
@@ -1704,8 +2193,8 @@ TEST_CASE("encoding.ucs2-utf8.round-trip")
 		if (!ResultSize || ResultSize > std::size(Result))
 			return false;
 
-		const auto IsRawByteStorage = in_closed_range(utf16::storage_first, Char, utf16::storage_last);
-		const auto IsSurrogate = in_closed_range(utf16::surrogate_first, Char, utf16::surrogate_last);
+		const auto IsRawByteStorage = in_closed_range(utf16::storage_first, static_cast<unsigned>(Char), utf16::storage_last);
+		const auto IsSurrogate = in_closed_range(utf16::surrogate_first, static_cast<unsigned>(Char), utf16::surrogate_last);
 
 		const auto MustBeEqual = (!IsRawByteStorage && !IsSurrogate) || (IsSurrogate && utf8::support_unpaired_surrogates);
 		if (MustBeEqual)
@@ -1740,7 +2229,7 @@ TEST_CASE("encoding.ucs2-utf8.round-trip")
 		return true;
 	};
 
-	const auto AllValid = std::ranges::all_of(std::views::iota(0, std::numeric_limits<wchar_t>::max() + 1), round_trip);
+	const auto AllValid = std::ranges::all_of(std::views::iota(0, std::numeric_limits<char16_t>::max() + 1), round_trip);
 	REQUIRE(AllValid);
 }
 
@@ -1792,6 +2281,8 @@ TEST_CASE("encoding.errors")
 		{ 949,   "\x97"sv, },
 		{ 950,   "\x81"sv, },
 		{ 1361,  "\x84"sv, },
+#ifdef _WIN32
+		// Not available in iconv
 		{ 10001, "\x85"sv, },
 		{ 10002, "\x81"sv, },
 		{ 20000, "\xED"sv, },
@@ -1799,6 +2290,7 @@ TEST_CASE("encoding.errors")
 		{ 20003, "\xFB"sv, },
 		{ 20004, "\xED"sv, },
 		{ 57011, "\xA0"sv, },
+#endif
 
 		{ 65001, "\xF4"sv,         1, 1, 1 },
 		{ 65001, "\xF4\x8F"sv,     2, 2, 2 },
@@ -1893,8 +2385,6 @@ TEST_CASE("encoding.raw_eol")
 	}
 }
 
-#endif
-
 TEST_CASE("encoding.utf16.surrogate")
 {
 	static const struct
@@ -1921,7 +2411,6 @@ TEST_CASE("encoding.utf16.surrogate")
 	}
 }
 
-#ifdef _WIN32
 TEST_CASE("encoding.utf8.AccidentalSurrogate")
 {
 	const auto Bytes = "\xED\xAD\xB7\xD3"sv;
@@ -1982,7 +2471,7 @@ TEST_CASE("encoding.utf16.incomplete_bytes")
 
 	for (const auto& i: Tests)
 	{
-		Buffer.resize(i.Str.size() * sizeof(char16_t) - 1);
+		Buffer.resize(i.ExpectedSize - 1);
 
 		{
 			const auto Size = encoding::get_bytes(CP_UTF16LE, i.Str, std::span(Buffer));
@@ -2034,6 +2523,150 @@ TEST_CASE("encoding.utf16.incomplete_chars")
 	}
 }
 
+#ifndef _WIN32
+TEST_CASE("encoding.posix.codepoints")
+{
+	static const struct
+	{
+		string_view Str;
+		uintptr_t Codepage;
+		std::string_view Bytes;
+	}
+	Tests[]
+	{
+		{ L"a\U0001F3B6b"sv,  CP_UTF8,    "a\xF0\x9F\x8E\xB6""b"sv },
+		{ L"a\U0001F3B6b"sv,  CP_UTF16LE, "a\0\x3C\xD8\xB6\xDF""b\0"sv },
+		{ L"a\U0001F3B6b"sv,  CP_UTF16BE, "\0a\xD8\x3C\xDF\xB6\0b"sv },
+		{ L"a\U0001F3B6b"sv,  CP_UTF7,    "a+2Dzftg-b"sv },
+		{ L"\U0010FFFF"sv,    CP_UTF8,    "\xF4\x8F\xBF\xBF"sv },
+		{ L"\U0010FFFF"sv,    54936,      "\xE3\x32\x9A\x35"sv },
+		// Unpaired
+		{ L"\xD83C"sv,        CP_UTF16LE, "\x3C\xD8"sv },
+		{ L"\xD83C" L"b"sv,   CP_UTF16LE, "\x3C\xD8""b\0"sv },
+		{ L"\xDFB6\xD83C"sv,  CP_UTF16BE, "\xDF\xB6\xD8\x3C"sv },
+	};
+
+	for (const auto& i: Tests)
+	{
+		encoding::diagnostics Diagnostics;
+		REQUIRE(encoding::get_bytes(i.Codepage, i.Str, &Diagnostics) == i.Bytes);
+		REQUIRE(!Diagnostics.ErrorPosition);
+
+		REQUIRE(encoding::get_chars(i.Codepage, i.Bytes, &Diagnostics) == i.Str);
+		REQUIRE(!Diagnostics.ErrorPosition);
+
+		REQUIRE(encoding::get_bytes_count(i.Codepage, i.Str) == i.Bytes.size());
+		REQUIRE(encoding::get_chars_count(i.Codepage, i.Bytes) == i.Str.size());
+	}
+
+	// Pairs are accepted too
+	for (const auto Codepage: { uintptr_t{ CP_UTF8 }, CP_UTF16LE, CP_UTF16BE, uintptr_t{ CP_UTF7 }, uintptr_t{ 54936 } })
+	{
+		REQUIRE(encoding::get_bytes(Codepage, L"\xD83C\xDFB6"sv) == encoding::get_bytes(Codepage, L"\U0001F3B6"sv));
+	}
+
+	const wchar_t OutOfRange[]{ 'a', 0x110000, 'b' };
+	REQUIRE(encoding::get_chars(CP_UTF8, encoding::get_bytes(CP_UTF8, { OutOfRange, std::size(OutOfRange) })) == L"a\xFFFD" L"b"sv);
+	REQUIRE(encoding::get_chars(CP_UTF16LE, encoding::get_bytes(CP_UTF16LE, { OutOfRange, std::size(OutOfRange) })) == L"a\xFFFD" L"b"sv);
+}
+
+TEST_CASE("encoding.posix.codepages")
+{
+	// Whatever the byte is, it must survive
+	for (const auto Codepage: { 1250, 1251, 1252, 1254, 850, 852, 866, 28592, 20866, 437 })
+	{
+		std::string Bytes;
+		for (const auto i: std::views::iota(0, 256))
+			Bytes.push_back(static_cast<char>(i));
+
+		encoding::diagnostics Diagnostics;
+		const auto Str = encoding::get_chars(Codepage, Bytes, &Diagnostics);
+		REQUIRE(Str.size() == Bytes.size());
+		REQUIRE(!Diagnostics.ErrorPosition);
+		REQUIRE(encoding::get_bytes(Codepage, Str, &Diagnostics) == Bytes);
+		REQUIRE(!Diagnostics.ErrorPosition);
+	}
+
+	{
+		encoding::diagnostics Diagnostics;
+		REQUIRE(encoding::get_bytes(1250, L"Zażółć gęślą jaźń"sv, &Diagnostics) == "Za\xBF\xF3\xB3\xE6 g\xEA\x9Cl\xB9 ja\x9F\xF1"sv);
+		REQUIRE(!Diagnostics.ErrorPosition);
+	}
+
+	static const struct
+	{
+		unsigned Codepage;
+		string_view Str;
+		std::string_view Bytes;
+		size_t ErrorPosition;
+	}
+	Unsupported[]
+	{
+		{ 1250, L"aяb"sv,                "a?b"sv,  1 },
+		{ 1250, L"ab\U0001F3B6яc"sv,     "ab??c"sv, 2 },
+		{ 1250, L"ab\xD83C\xDFB6" L"c"sv, "ab?c"sv, 2 },
+		{ 1250, L"\xDC80"sv,             "?"sv,    0 },
+		// Defined in this codepage as another character
+		{ 1250, L"a\x80"sv,              "a?"sv,   1 },
+		{ 1250, L"a\U000E0041"sv,        "a?"sv,   1 },
+		{ 500,  L"я"sv,                  "\x6F"sv, 0 },
+		{ 42,   L"a"sv,                  ""sv,     0 },
+	};
+
+	for (const auto& i: Unsupported)
+	{
+		encoding::diagnostics Diagnostics;
+		REQUIRE(encoding::get_bytes(i.Codepage, i.Str, &Diagnostics) == i.Bytes);
+		REQUIRE(Diagnostics.ErrorPosition == i.ErrorPosition);
+	}
+
+	{
+		// An invalid sequence does not take the next character with it
+		encoding::diagnostics Diagnostics;
+		REQUIRE(encoding::get_chars(932, "a\x81\nb"sv, &Diagnostics) == L"a\xFFFD\nb"sv);
+		REQUIRE(Diagnostics.ErrorPosition == 1uz);
+	}
+
+	{
+		// More than one internal chunk, and a buffer that is too small
+		const string Str(100'000, L'ą');
+		const auto Bytes = encoding::get_bytes(1250, Str);
+		REQUIRE(Bytes == std::string(Str.size(), '\xB9'));
+		REQUIRE(encoding::get_chars(1250, Bytes) == Str);
+
+		wchar_t Buffer[3]{};
+		REQUIRE(encoding::get_chars(1250, "\xB9\xB9\xB9"sv, std::span(Buffer, 2)) == 3);
+		REQUIRE(string_view(Buffer, 3) == L"ąą\0"sv);
+	}
+
+	{
+		// Stateful
+		const auto Str = L"a日本b"sv;
+		const auto Bytes = encoding::get_bytes(50220, Str);
+		REQUIRE(Bytes == "a\x1B$BF|K\\\x1B(Bb"sv);
+		REQUIRE(encoding::get_chars(50220, Bytes) == Str);
+		REQUIRE(encoding::get_bytes(50220, L"日"sv) == "\x1B$BF|\x1B(B"sv);
+	}
+}
+
+TEST_CASE("encoding.posix.multibyte_decoder")
+{
+	MultibyteCodepageDecoder Decoder;
+	REQUIRE(!Decoder.SetCP(1250));
+	REQUIRE(!Decoder.SetCP(CP_UTF8));
+	REQUIRE(Decoder.SetCP(932));
+	REQUIRE(Decoder.GetSize() == 2);
+
+	wchar_t Char{};
+	REQUIRE(Decoder.GetChar("a"sv, Char) == 1);
+	REQUIRE(Char == L'a');
+	REQUIRE(Decoder.GetChar("\x93\xFA"sv, Char) == 2);
+	REQUIRE(Char == L'日');
+
+	bool End = false;
+	REQUIRE(!Decoder.GetChar("\x93"sv, Char, &End));
+	REQUIRE(End);
+}
 #endif
 
 TEST_CASE("encoding.swap_bytes")

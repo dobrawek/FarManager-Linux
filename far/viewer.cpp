@@ -80,6 +80,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // Platform:
 #include "platform.hpp"
+#ifndef _WIN32
+#include "platform.terminal.hpp"
+#endif
 
 // Common:
 #include "common/bytes_view.hpp"
@@ -443,6 +446,30 @@ bool Viewer::OpenFile(string_view const Name, bool const Warn)
 			return false;
 		}
 
+#ifndef _WIN32
+		for (;;)
+		{
+			const auto ReadSize = ::read(os::terminal::to_descriptor(console.GetOriginalInputHandle()), vread_buffer.data(), vread_buffer.size());
+			if (!ReadSize)
+				break;
+
+			if (ReadSize < 0 && errno == EINTR)
+				continue;
+
+			// An incomplete copy must not look like the whole input
+			if (ReadSize < 0 || !ViewFile.Write(vread_buffer.data(), static_cast<size_t>(ReadSize)))
+			{
+				const auto ErrorState = os::last_error();
+
+				if (Warn)
+					(void)OperationFailed(ErrorState, strFileName, lng::MViewerTitle, msg(lng::MViewerCannotOpenFile), false);
+
+				ViewFile.Close();
+				OpenFailed = true;
+				return false;
+			}
+		}
+#else
 		DWORD ReadSize = 0;
 		while (ReadFile(console.GetOriginalInputHandle(), vread_buffer.data(), static_cast<DWORD>(vread_buffer.size()), &ReadSize, nullptr) && ReadSize)
 		{
@@ -452,13 +479,27 @@ bool Viewer::OpenFile(string_view const Name, bool const Warn)
 				LOGWARNING(L"Write({}): {}"sv, ViewFile.GetName(), os::last_error());
 			}
 		}
+#endif
 		ViewFile.SetPointer(0, nullptr, FILE_BEGIN);
 
 		ReadStdin=TRUE;
 	}
 	else
 	{
-		while (!ViewFile.Open(strFileName, FILE_READ_DATA, os::fs::file_share_all, nullptr, OPEN_EXISTING))
+		const auto Open = [&]
+		{
+#ifndef _WIN32
+			// Opening a pipe waits for the other side, reading takes the data from whoever it is for
+			if (os::fs::is_sequential(strFileName))
+			{
+				errno = ENOTSUP;
+				return false;
+			}
+#endif
+			return ViewFile.Open(strFileName, FILE_READ_DATA, os::fs::file_share_all, nullptr, OPEN_EXISTING);
+		};
+
+		while (!Open())
 		{
 			/* $ 04.07.2000 tran
 			   + 'warning' flag processing, in QuickView it is FALSE
@@ -587,7 +628,7 @@ bool Viewer::isBinaryFile(uintptr_t cp) // very approximate: looks for '\0' in f
 
 	if (IsUtf16CodePage(cp))
 	{
-		return std::ranges::contains(std::span(std::bit_cast<const wchar_t*>(&Buffer), BytesRead / sizeof(wchar_t)), L'\0');
+		return std::ranges::contains(std::span(std::bit_cast<const char16_t*>(&Buffer), BytesRead / sizeof(char16_t)), u'\0');
 	}
 	else
 	{
@@ -840,6 +881,26 @@ int Viewer::GetModeDependentLineSize() const
 	return m_DisplayMode == VMT_HEX? m_HexModeBytesPerLine : ScrollbarAdjustedWidth * get_char_size(m_Codepage);
 }
 
+#ifndef _WIN32
+// Same as in Windows, here one wchar_t is always one UTF-16 code unit, even if it is a half of a surrogate pair:
+// the code below relies on the number of characters to calculate the position in the file.
+// The incomplete unit at the end, if any, is ignored.
+static size_t get_utf16_units(std::string_view const Bytes, uintptr_t const Codepage, wchar_t* const Buffer)
+{
+	const auto Count = Bytes.size() / sizeof(char16_t);
+
+	for (const auto i: std::views::iota(0uz, Count))
+	{
+		const auto First = Bytes[i * sizeof(char16_t)], Second = Bytes[i * sizeof(char16_t) + 1];
+		Buffer[i] = Codepage == CP_UTF16LE?
+			make_integer<char16_t>(First, Second) :
+			make_integer<char16_t>(Second, First);
+	}
+
+	return Count;
+}
+#endif
+
 // BUGBUG this is completely broken for full width, need to rework
 int Viewer::txt_dump(std::string_view const Str, size_t ClientWidth, string& OutStr, wchar_t ZeroChar, int tail) const
 {
@@ -847,12 +908,17 @@ int Viewer::txt_dump(std::string_view const Str, size_t ClientWidth, string& Out
 
 	if (IsUtf16CodePage(m_Codepage))
 	{
+#ifdef _WIN32
 		OutStr.assign(std::bit_cast<const wchar_t*>(Str.data()), Str.size() / sizeof(wchar_t));
 		if (m_Codepage == CP_UTF16BE)
 		{
 			static_assert(std::endian::native == std::endian::little, "No way");
 			swap_bytes(OutStr.data(), OutStr.data(), OutStr.size() * sizeof(char16_t), sizeof(char16_t));
 		}
+#else
+		OutStr.resize(Str.size() / sizeof(char16_t));
+		get_utf16_units(Str, m_Codepage, OutStr.data());
+#endif
 		if (Str.size() & 1)
 		{
 			OutStr.push_back(encoding::replace_char);
@@ -2170,7 +2236,12 @@ bool Viewer::ProcessMouse(const MOUSE_EVENT_RECORD *MouseEvent)
 	if (!m_Where.contains(IntKeyState.MousePos))
 		return false;
 
+#ifdef _WIN32
 	if (GetAsyncKeyState(VK_SHIFT)<0 && GetAsyncKeyState(VK_CONTROL)>=0 && GetAsyncKeyState(VK_MENU)>=0)
+#else
+	// The terminal reports it together with the mouse event
+	if (IntKeyState.OnlyShiftPressed())
+#endif
 	{
 		long long filepos = XYfilepos(IntKeyState.MousePos.x - m_Where.left, IntKeyState.MousePos.y - m_Where.top), mpos = -1;
 		if (filepos < 0)
@@ -2443,13 +2514,29 @@ void Viewer::Up(int nlines, bool adjust)
 			}
 			else
 			{
+#ifdef _WIN32
 				const auto BufferReader = [&](std::span<wchar_t> Buffer)
 				{
 					return vread(Buffer.data(), static_cast<int>(Buffer.size()));
 				};
+#else
+				const auto BufferReader = [&](std::span<char16_t> Buffer)
+				{
+					size_t nread = 0;
+					Reader.Read(Buffer.data(), buff_size, &nread);
+					if (m_Codepage == CP_UTF16BE)
+						swap_bytes(Buffer.data(), Buffer.data(), nread / sizeof(char16_t) * sizeof(char16_t), sizeof(char16_t));
+					return static_cast<int>(nread / sizeof(char16_t));
+				};
+#endif
 				try
 				{
-					if (process_back<wchar_t>(buff_size, j, fpos, BufferReader, eol))
+#ifdef _WIN32
+					using char_type = wchar_t;
+#else
+					using char_type = char16_t;
+#endif
+					if (process_back<char_type>(buff_size, j, fpos, BufferReader, eol))
 						break;
 				}
 				catch (std::exception const& e)
@@ -3124,6 +3211,9 @@ void Viewer::DoSearchReplace(SearchDisposition Disposition)
 	search_data sd;
 	decltype(&Viewer::search_hex_forward) searcher;
 	string strMsgStr;
+#ifndef _WIN32
+	string SearchStrBuffer;
+#endif
 
 	if (m_SearchDlgParams.Hex.value())
 	{
@@ -3136,14 +3226,34 @@ void Viewer::DoSearchReplace(SearchDisposition Disposition)
 	else
 	{
 		sd.ch_size = getCharSize();
-		sd.search_text = m_SearchDlgParams.SearchStr;
-		sd.search_len = static_cast<int>(m_SearchDlgParams.SearchStr.size());
+
+#ifdef _WIN32
+		const auto& SearchStr = m_SearchDlgParams.SearchStr;
+#else
+		// The same representation as in the text, see get_utf16_units
+		SearchStrBuffer = m_SearchDlgParams.SearchStr;
+		if (IsUtf16CodePage(m_Codepage))
+		{
+			SearchStrBuffer.clear();
+			for (const auto Char: m_SearchDlgParams.SearchStr)
+			{
+				const auto [First, Second] = encoding::utf16::to_surrogate(Char);
+				SearchStrBuffer.push_back(First);
+				if (Second)
+					SearchStrBuffer.push_back(Second);
+			}
+		}
+		const auto& SearchStr = SearchStrBuffer;
+#endif
+
+		sd.search_text = SearchStr;
+		sd.search_len = static_cast<int>(SearchStr.size());
 
 		if (m_SearchDlgParams.Regex.value())
 		{
 			searcher = (Backward ? &Viewer::search_regex_backward : &Viewer::search_regex_forward);
 
-			const auto strSlash = InsertRegexpQuote(m_SearchDlgParams.SearchStr);
+			const auto strSlash = InsertRegexpQuote(SearchStr);
 			try
 			{
 				sd.Rex.Compile(strSlash, OP_PERLSTYLE | OP_OPTIMIZE | (m_SearchDlgParams.CaseSensitive.value() ? 0 : OP_IGNORECASE));
@@ -3158,7 +3268,7 @@ void Viewer::DoSearchReplace(SearchDisposition Disposition)
 		}
 		else
 		{
-			sd.searcher = &init_searcher(Searchers, m_SearchDlgParams.CaseSensitive.value(), m_SearchDlgParams.Fuzzy.value(), m_SearchDlgParams.SearchStr);
+			sd.searcher = &init_searcher(Searchers, m_SearchDlgParams.CaseSensitive.value(), m_SearchDlgParams.Fuzzy.value(), SearchStr);
 			sd.word_div = get_word_div();
 			searcher = (Backward ? &Viewer::search_text_backward : &Viewer::search_text_forward);
 			strMsgStr = m_SearchDlgParams.SearchStr;
@@ -3406,6 +3516,22 @@ int Viewer::vread(wchar_t *Buf, int Count, wchar_t *Buf2)
 
 	size_t ReadSize = 0;
 
+#ifndef _WIN32
+	if (IsUtf16CodePage(m_Codepage))
+	{
+		char_ptr const Buffer(Count);
+		Reader.Read(Buffer.data(), Count, &ReadSize);
+
+		const auto Size = get_utf16_units({ Buffer.data(), ReadSize }, m_Codepage, Buf);
+
+		if (ReadSize & 1)
+		{
+			Buf[Size] = encoding::replace_char;
+		}
+
+		ReadSize = Size;
+	}
+#else
 	if (IsUtf16CodePage(m_Codepage))
 	{
 		Reader.Read(Buf, Count, &ReadSize);
@@ -3422,6 +3548,7 @@ int Viewer::vread(wchar_t *Buf, int Count, wchar_t *Buf2)
 
 		ReadSize /= sizeof(wchar_t);
 	}
+#endif
 	else
 	{
 		char *TmpBuf = vread_buffer.data();
@@ -3571,8 +3698,8 @@ bool Viewer::vgetc(wchar_t* pCh)
 				const auto Second = VgetcCache.pop();
 
 				*pCh = m_Codepage == CP_UTF16LE?
-					make_integer<wchar_t>(First, Second) :
-					make_integer<wchar_t>(Second, First);
+					make_integer<char16_t>(First, Second) :
+					make_integer<char16_t>(Second, First);
 			}
 		}
 		break;
@@ -3664,11 +3791,11 @@ wchar_t Viewer::vgetc_prev()
 		switch (m_Codepage)
 		{
 		case CP_UTF16BE:
-			Result = make_integer<wchar_t>(RawBuffer[1], RawBuffer[0]);
+			Result = make_integer<char16_t>(RawBuffer[1], RawBuffer[0]);
 			break;
 
 		case CP_UTF16LE:
-			Result = make_integer<wchar_t>(RawBuffer[0], RawBuffer[1]);
+			Result = make_integer<char16_t>(RawBuffer[0], RawBuffer[1]);
 			break;
 
 		case CP_UTF8:

@@ -43,10 +43,14 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "codepage.hpp"
 #include "codepage_selection.hpp"
 #include "global.hpp"
+#ifdef _WIN32
 #include "log.hpp"
+#endif
 
 // Platform:
+#ifdef _WIN32
 #include "platform.com.hpp"
+#endif
 #include "platform.fs.hpp"
 
 // Common:
@@ -228,8 +232,16 @@ bool enum_lines::GetString(string_view& Str, eol& Eol) const
 	{
 		[&](string& String)
 		{
+#ifdef _WIN32
 			if (!GetTString(String, Eol))
 				return false;
+#else
+			if (!GetTString(m_Utf16Data, Eol))
+				return false;
+
+			// Already in the native byte order and complete, see fill()
+			encoding::get_chars(CP_UTF16LE, std::string_view{ std::bit_cast<char const*>(m_Utf16Data.data()), m_Utf16Data.size() * sizeof(char16_t) }, String);
+#endif
 
 			Str = String;
 			return true;
@@ -310,6 +322,105 @@ static bool GetUnicodeCpUsingBOM(const os::fs::file& File, uintptr_t& Codepage)
 	return false;
 }
 
+#ifndef _WIN32
+// The same order of checks and roughly the same criteria as in the Windows version below, but without IsTextUnicode
+static bool GetUnicodeCpUsingContent(std::string_view const Str, uintptr_t& Codepage, bool& NotUTF16, function_ref<bool(uintptr_t)> const IsCodepageAcceptable)
+{
+	if (NotUTF16)
+		return false;
+
+	if (Str.size() < 2 || Str.size() & 1)
+	{
+		NotUTF16 = true;
+		return false;
+	}
+
+	struct statistics
+	{
+		bool Valid{true}, Ascii{true}, Nulls{}, Controls{};
+		size_t LowChanges{}, HighChanges{};
+	};
+
+	const auto get_statistics = [&](size_t const LowIndex)
+	{
+		statistics Result;
+		bool ExpectLowSurrogate = false;
+		unsigned PreviousLow = 0, PreviousHigh = 0;
+
+		for (size_t i = 0; i != Str.size(); i += 2)
+		{
+			const unsigned
+				Low = static_cast<unsigned char>(Str[i + LowIndex]),
+				High = static_cast<unsigned char>(Str[i + (LowIndex ^ 1)]),
+				Char = High << 8 | Low;
+
+			// The data can be cut in the middle of a pair, so a high surrogate at the very end is ok
+			if (encoding::utf16::is_low_surrogate(Char) != ExpectLowSurrogate || Char >= 0xFFFE)
+			{
+				Result.Valid = false;
+				break;
+			}
+
+			ExpectLowSurrogate = encoding::utf16::is_high_surrogate(Char);
+
+			if (High)
+				Result.Ascii = false;
+
+			if (!Char)
+				Result.Nulls = true;
+
+			if (Char == L'\t' || Char == L'\r' || Char == L'\n' || Char == L' ')
+				Result.Controls = true;
+
+			if (i)
+			{
+				Result.LowChanges += std::max(Low, PreviousLow) - std::min(Low, PreviousLow);
+				Result.HighChanges += std::max(High, PreviousHigh) - std::min(High, PreviousHigh);
+			}
+
+			PreviousLow = Low;
+			PreviousHigh = High;
+		}
+
+		return Result;
+	};
+
+	const auto Le = get_statistics(0), Be = get_statistics(1);
+
+	if (!Le.Valid && !Be.Valid)
+	{
+		NotUTF16 = true;
+		return false;
+	}
+
+	// See the comment about IS_TEXT_UNICODE_NOT_ASCII_MASK below
+	if (!Str.contains('\0'))
+		return false;
+
+	const auto is_statistically_good = [](statistics const& Stat)
+	{
+		return Stat.HighChanges * 3 < Stat.LowChanges;
+	};
+
+	const auto check = [&](bool const Condition, statistics const& Stat, uintptr_t const Cp)
+	{
+		// U+0000 is most likely a binary file
+		if (!Condition || !Stat.Valid || Stat.Nulls || !IsCodepageAcceptable(Cp))
+			return false;
+
+		Codepage = Cp;
+		return true;
+	};
+
+	return
+		check(Le.Ascii, Le, CP_UTF16LE) ||
+		check(Be.Ascii, Be, CP_UTF16BE) ||
+		check(Be.Controls && !Le.Controls, Be, CP_UTF16BE) ||
+		check(is_statistically_good(Le), Le, CP_UTF16LE) ||
+		check(is_statistically_good(Be), Be, CP_UTF16BE) ||
+		check(Le.Controls, Le, CP_UTF16LE);
+}
+#else
 static bool GetUnicodeCpUsingWindows(const void* Data, size_t Size, uintptr_t& Codepage, bool& NotUTF16, function_ref<bool(uintptr_t)> const IsCodepageAcceptable)
 {
 	if (NotUTF16)
@@ -446,6 +557,7 @@ static bool GetCpUsingML(std::string_view Str, uintptr_t& Codepage, function_ref
 	LOGDEBUG(L"ML: codepage {}"sv, Codepage);
 	return true;
 }
+#endif
 
 static bool GetCpUsingHeuristicsWithExceptions(std::string_view const Str, uintptr_t& Codepage, bool const IgnoreUTF8, bool& NotUTF16)
 {
@@ -481,13 +593,23 @@ static bool GetCpUsingHeuristicsWithExceptions(std::string_view const Str, uintp
 			function_ref(IsCodepageWhitelisted) :
 			function_ref(IsCodepageNotBlacklisted);
 
+#ifdef _WIN32
 	if (GetUnicodeCpUsingWindows(Str.data(), Str.size(), Codepage, NotUTF16, IsCodepageAcceptable))
 		return true;
+#else
+	if (GetUnicodeCpUsingContent(Str, Codepage, NotUTF16, IsCodepageAcceptable))
+		return true;
+#endif
 
 	if (GetCpUsingUniversalDetector(Str, Codepage, IsCodepageAcceptable))
 		return true;
 
+#ifdef _WIN32
 	return GetCpUsingML(Str, Codepage, IsCodepageAcceptable);
+#else
+	// MLang is a part of Windows, there is no second opinion
+	return false;
+#endif
 }
 
 // If the file contains a BOM this function will advance the file pointer by the BOM size (either 2 or 3)
@@ -776,6 +898,78 @@ TEST_CASE("enum_lines.try_utf8")
 	}
 }
 
+#ifndef _WIN32
+TEST_CASE("enum_lines.posix.utf16")
+{
+	// The pair is on the border of the internal buffer
+	const auto Prefix = string(BufferSize / sizeof(char16_t) - 1, L'x');
+	const auto Str = Prefix + L"\U0001F3B6\n\U0001F3B6\xD83C"s;
+
+	for (const auto Codepage: { CP_UTF16LE, CP_UTF16BE })
+	{
+		std::istringstream Stream(encoding::get_bytes(Codepage, Str));
+		Stream.exceptions(Stream.badbit | Stream.failbit);
+
+		enum_lines const Enumerator(Stream, Codepage);
+
+		std::vector<string> Lines;
+		for (const auto& Line: Enumerator)
+			Lines.emplace_back(Line.Str);
+
+		REQUIRE(Lines.size() == 2uz);
+		REQUIRE(Lines[0] == Prefix + L"\U0001F3B6"s);
+		REQUIRE(Lines[1] == L"\U0001F3B6\xD83C"sv);
+	}
+}
+
+TEST_CASE("GetUnicodeCpUsingContent")
+{
+	static const struct
+	{
+		string_view Str;
+		bool Detected;
+	}
+	Tests[]
+	{
+		{ L"Hello"sv,                              true },
+		{ L"Zażółć gęślą jaźń\r\n"sv,              true },
+		{ L"Съешь же ещё этих мягких булок\n"sv,   true },
+		{ L"残酷な天使のように 少年よ\n"sv,         true },
+		{ L"\U0001F3B6 \U0001F3C1\n"sv,            true },
+		// No null bytes, see GetUnicodeCpUsingContent
+		{ L"残酷な天使のように"sv,                  false },
+		// Binary
+		{ L"a\0b"sv,                               false },
+	};
+
+	for (const auto& i: Tests)
+	{
+		for (const auto Codepage: { CP_UTF16LE, CP_UTF16BE })
+		{
+			const auto Bytes = encoding::get_bytes(Codepage, i.Str);
+
+			uintptr_t Result{};
+			bool NotUTF16 = false;
+			REQUIRE(GetUnicodeCpUsingContent(Bytes, Result, NotUTF16, [](uintptr_t){ return true; }) == i.Detected);
+			REQUIRE(!NotUTF16);
+			if (i.Detected)
+				REQUIRE(Result == Codepage);
+
+			REQUIRE(!GetUnicodeCpUsingContent(Bytes, Result, NotUTF16, [](uintptr_t){ return false; }));
+		}
+	}
+
+	for (const auto& i: { ""sv, "a"sv, "abc"sv, "\xFF\xFF\0a"sv })
+	{
+		uintptr_t Result{};
+		bool NotUTF16 = false;
+		REQUIRE(!GetUnicodeCpUsingContent(i, Result, NotUTF16, [](uintptr_t){ return true; }));
+		REQUIRE(NotUTF16);
+	}
+}
+#endif
+
+#ifdef _WIN32
 TEST_CASE("GetCpUsingML_M4000")
 {
 	// https://bugs.farmanager.com/view.php?id=4000
@@ -796,4 +990,5 @@ TEST_CASE("GetCpUsingML_M4000")
 
 	SUCCEED();
 }
+#endif
 #endif

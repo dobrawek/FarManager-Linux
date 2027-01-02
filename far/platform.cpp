@@ -60,6 +60,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // Common:
 #include "common/algorithm.hpp"
 #include "common/from_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/string_utils.hpp"
 
 // External:
@@ -67,6 +68,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #ifndef _WIN32
 #include <poll.h>
+#include <systemd/sd-bus.h>
 #endif
 
 //----------------------------------------------------------------------------
@@ -426,6 +428,7 @@ void set_last_error_from_ntstatus(NTSTATUS const Status)
 	if (imports.RtlNtStatusToDosError)
 		SetLastError(imports.RtlNtStatusToDosError(Status));
 }
+#endif
 
 static string postprocess_error_string(unsigned const ErrorCode, string&& Str)
 {
@@ -434,6 +437,7 @@ static string postprocess_error_string(unsigned const ErrorCode, string&& Str)
 	return far::format(L"0x{:0>8X} - {}"sv, ErrorCode, Str.empty() ? L"Unknown error"sv : Str);
 }
 
+#ifdef _WIN32
 struct format_message_error_context
 {
 	bool Nt;
@@ -498,23 +502,34 @@ static string format_error_impl(unsigned const ErrorCode, bool const Nt)
 
 	return Result;
 }
+#endif
 
 [[nodiscard]]
 string format_errno(int const ErrorCode)
 {
+#ifdef _WIN32
 	return postprocess_error_string(ErrorCode, _wcserror(ErrorCode));
+#else
+	return postprocess_error_string(ErrorCode, fs::from_native(strerror(ErrorCode)));
+#endif
 }
 
 string format_error(DWORD const ErrorCode)
 {
+#ifndef _WIN32
+	// See last_error
+	return format_errno(static_cast<int>(ErrorCode));
+#else
 	return postprocess_error_string(
 		ErrorCode,
 		ErrorCode & FACILITY_NT_BIT? // HRESULT_FROM_NT
 			format_ntstatus(ErrorCode & ~FACILITY_NT_BIT) :
 			format_error_impl(ErrorCode, false)
 	);
+#endif
 }
 
+#ifdef _WIN32
 string format_ntstatus(NTSTATUS const Status)
 {
 	return postprocess_error_string(
@@ -524,6 +539,7 @@ string format_ntstatus(NTSTATUS const Status)
 		format_error_impl(Status, true)
 	);
 }
+#endif
 
 last_error_guard::last_error_guard():
 	m_Error(last_error())
@@ -535,8 +551,12 @@ last_error_guard::~last_error_guard()
 	if (!m_Restore)
 		return;
 
+#ifdef _WIN32
 	SetLastError(m_Error.Win32Error);
 	set_last_nt_status(m_Error.NtError);
+#else
+	errno = static_cast<int>(m_Error.Win32Error);
+#endif
 }
 
 error_state const& last_error_guard::get() const
@@ -554,14 +574,20 @@ string error_state::Win32ErrorStr() const
 	return format_error(Win32Error);
 }
 
+#ifdef _WIN32
 string error_state::NtErrorStr() const
 {
 	return format_ntstatus(NtError);
 }
+#endif
 
 string error_state::to_string_base() const
 {
+#ifdef _WIN32
 	return errors_to_string_impl(Win32Error, NtError);
+#else
+	return Win32Error? far::format(L"errno: {}"sv, Win32ErrorStr()) : L""s;
+#endif
 }
 
 string error_state::to_string() const
@@ -573,14 +599,118 @@ string error_state::to_string() const
 
 error_state last_error(source_location const& Location)
 {
+#ifdef _WIN32
 	return
 	{
 		GetLastError(),
 		get_last_nt_status(),
 		Location
 	};
+#else
+	// The system has only one error code, and this is where the system error code is expected
+	return
+	{
+		.Win32Error = static_cast<DWORD>(errno),
+		.Location = Location
+	};
+#endif
 }
 
+#ifndef _WIN32
+namespace
+{
+	struct bus_closer
+	{
+		void operator()(sd_bus* const Bus) const noexcept
+		{
+			sd_bus_close_unref(Bus);
+		}
+	};
+
+	struct bus_message_closer
+	{
+		void operator()(sd_bus_message* const Message) const noexcept
+		{
+			sd_bus_message_unref(Message);
+		}
+	};
+
+	using bus_ptr = std::unique_ptr<sd_bus, bus_closer>;
+	using bus_message_ptr = std::unique_ptr<sd_bus_message, bus_message_closer>;
+}
+
+// Returns a duplicate of the descriptor from logind: the original one belongs to the reply.
+// The lock is released when both are closed.
+static handle inhibit(sd_bus* const Bus, const char* const What, bool& IsDenied)
+{
+	sd_bus_error Error{};
+	SCOPE_EXIT{ sd_bus_error_free(&Error); };
+
+	sd_bus_message* ReplyPtr{};
+	const auto Result = sd_bus_call_method(
+		Bus,
+		"org.freedesktop.login1",
+		"/org/freedesktop/login1",
+		"org.freedesktop.login1.Manager",
+		"Inhibit",
+		&Error,
+		&ReplyPtr,
+		"ssss",
+		What,
+		"Far Manager",
+		"An operation is in progress",
+		"block"
+	);
+
+	const bus_message_ptr Reply(ReplyPtr);
+
+	if (Result < 0)
+	{
+		IsDenied =
+			sd_bus_error_has_name(&Error, SD_BUS_ERROR_ACCESS_DENIED) ||
+			sd_bus_error_has_name(&Error, SD_BUS_ERROR_INTERACTIVE_AUTHORIZATION_REQUIRED);
+
+		return {};
+	}
+
+	// 0 means that there is nothing to read, and Descriptor is not set
+	int Descriptor = -1;
+	if (sd_bus_message_read(Reply.get(), "h", &Descriptor) <= 0)
+		return {};
+
+	// Not 0, 1 or 2, even if they are free
+	const auto Duplicate = fcntl(Descriptor, F_DUPFD_CLOEXEC, 3);
+	return Duplicate < 0? handle{} : handle(terminal::to_handle(Duplicate));
+}
+
+static handle inhibit_sleep(sd_bus* const Bus)
+{
+	// If logind does not respond, the operation itself is more important
+	if (sd_bus_set_method_call_timeout(Bus, std::chrono::microseconds(1s).count()) < 0)
+		return {};
+
+	auto IsDenied = false;
+	if (auto Result = inhibit(Bus, "sleep:idle", IsDenied); Result || !IsDenied)
+		return Result;
+
+	// By default remote users are not allowed to block the explicit sleep, but still can block the automatic one
+	return inhibit(Bus, "idle", IsDenied);
+}
+
+handle inhibit_sleep()
+{
+	SCOPED_ACTION(last_error_guard);
+
+	sd_bus* BusPtr{};
+	if (sd_bus_open_system(&BusPtr) < 0)
+		return {};
+
+	const bus_ptr Bus(BusPtr);
+	return inhibit_sleep(Bus.get());
+}
+#endif
+
+#ifdef _WIN32
 
 bool WNetGetConnection(const string_view LocalName, string &RemoteName)
 {
@@ -1309,6 +1439,7 @@ TEST_CASE("platform.rtdl")
 		REQUIRE_THROWS_AS(Pointer(), far_fatal_exception);
 	}
 }
+#endif
 
 TEST_CASE("postprocess_error_string")
 {
@@ -1329,6 +1460,248 @@ TEST_CASE("postprocess_error_string")
 	}
 }
 
+#ifndef _WIN32
+TEST_CASE("platform.posix.last_error")
+{
+	errno = ENOENT;
+	const auto State = os::last_error();
+	REQUIRE(State.any());
+	REQUIRE(State.Win32Error == ENOENT);
+	// The text depends on the locale
+	const auto ErrorStr = L"0x00000002 - "s + os::fs::from_native(strerror(ENOENT));
+	REQUIRE(State.Win32ErrorStr() == ErrorStr);
+	REQUIRE(State.to_string_base() == L"errno: "sv + ErrorStr);
+	REQUIRE(os::format_error(ENOENT) == os::format_errno(ENOENT));
+
+	errno = 0;
+	REQUIRE(!os::last_error().any());
+	REQUIRE(os::last_error().to_string_base().empty());
+
+	errno = EACCES;
+	{
+		SCOPED_ACTION(os::last_error_guard);
+		errno = EIO;
+	}
+	REQUIRE(errno == EACCES);
+
+	{
+		os::last_error_guard Guard;
+		REQUIRE(Guard.get().Win32Error == EACCES);
+		errno = EIO;
+		Guard.dismiss();
+	}
+	REQUIRE(errno == EIO);
+}
+
+#include <sys/socket.h>
+#include <thread>
+
+namespace
+{
+	// A private connection between two descriptors. Nobody else is involved, so nothing is really inhibited.
+	class fake_logind
+	{
+	public:
+		NONCOPYABLE(fake_logind);
+
+		enum class mode
+		{
+			normal,
+			silent,
+			empty_reply,
+			wrong_reply,
+		};
+
+		explicit fake_logind(std::set<std::string> Denied, mode const Mode = mode::normal):
+			m_Denied(std::move(Denied)),
+			m_Mode(Mode)
+		{
+			int Sockets[2];
+			REQUIRE(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, Sockets) == 0);
+			REQUIRE(pipe2(m_Lock, O_CLOEXEC | O_NONBLOCK) == 0);
+
+			const auto make = [](int const Descriptor)
+			{
+				sd_bus* Ptr{};
+				REQUIRE(sd_bus_new(&Ptr) >= 0);
+				os::bus_ptr Bus(Ptr);
+				REQUIRE(sd_bus_set_fd(Ptr, Descriptor, Descriptor) >= 0);
+				REQUIRE(sd_bus_negotiate_fds(Ptr, 1) >= 0);
+				return Bus;
+			};
+
+			m_Server = make(Sockets[0]);
+			m_Client = make(Sockets[1]);
+
+			REQUIRE(sd_bus_set_server(m_Server.get(), 1, {}) >= 0);
+			REQUIRE(sd_bus_add_object(m_Server.get(), {}, "/org/freedesktop/login1", on_call, this) >= 0);
+			REQUIRE(sd_bus_start(m_Server.get()) >= 0);
+			REQUIRE(sd_bus_start(m_Client.get()) >= 0);
+
+			m_Thread = std::jthread([this](std::stop_token const& Stop)
+			{
+				while (!Stop.stop_requested())
+				{
+					const auto Result = sd_bus_process(m_Server.get(), {});
+					if (Result < 0)
+						break;
+
+					if (!Result)
+						sd_bus_wait(m_Server.get(), 10'000);
+				}
+			});
+		}
+
+		~fake_logind()
+		{
+			stop();
+			for (const auto i: m_Lock)
+				close(i);
+		}
+
+		// After that only the client can hold the lock
+		void stop()
+		{
+			if (m_Thread.joinable())
+			{
+				m_Thread.request_stop();
+				m_Thread.join();
+			}
+			m_Server.reset();
+			m_Client.reset();
+			close(std::exchange(m_Lock[1], -1));
+		}
+
+		bool is_locked() const
+		{
+			char Byte;
+			return read(m_Lock[0], &Byte, 1) == -1 && errno == EAGAIN;
+		}
+
+		sd_bus* client() const { return m_Client.get(); }
+		std::vector<std::string> const& calls() const { return m_Calls; }
+
+	private:
+		static int on_call(sd_bus_message* const Message, void* const Data, sd_bus_error*)
+		{
+			if (!sd_bus_message_is_method_call(Message, "org.freedesktop.login1.Manager", "Inhibit"))
+				return 0;
+
+			const auto Self = static_cast<fake_logind*>(Data);
+			const char *What, *Who, *Why, *Mode;
+			if (const auto Result = sd_bus_message_read(Message, "ssss", &What, &Who, &Why, &Mode); Result < 0)
+				return Result;
+
+			Self->m_Calls.emplace_back(std::string(What) + '|' + Who + '|' + Mode);
+
+			switch (Self->m_Mode)
+			{
+			case mode::normal:
+				break;
+
+			case mode::silent:
+				return 1;
+
+			case mode::empty_reply:
+				return sd_bus_reply_method_return(Message, "");
+
+			case mode::wrong_reply:
+				return sd_bus_reply_method_return(Message, "s", "1");
+			}
+
+			if (Self->m_Denied.contains(What))
+				return sd_bus_reply_method_errorf(Message, SD_BUS_ERROR_ACCESS_DENIED, "Denied");
+
+			return sd_bus_reply_method_return(Message, "h", Self->m_Lock[1]);
+		}
+
+		std::set<std::string> m_Denied;
+		mode m_Mode;
+		int m_Lock[2]{ -1, -1 };
+		os::bus_ptr m_Server, m_Client;
+		std::vector<std::string> m_Calls;
+		std::jthread m_Thread;
+	};
+}
+
+TEST_CASE("platform.posix.inhibit_sleep")
+{
+	SECTION("granted")
+	{
+		fake_logind Logind({});
+		auto Lock = os::inhibit_sleep(Logind.client());
+		REQUIRE(Lock);
+		const auto Descriptor = os::terminal::to_descriptor(Lock.native_handle());
+		REQUIRE(Descriptor > 2);
+		REQUIRE((fcntl(Descriptor, F_GETFD) & FD_CLOEXEC));
+
+		Logind.stop();
+		REQUIRE((Logind.calls() == std::vector{ "sleep:idle|Far Manager|block"s }));
+		REQUIRE(Logind.is_locked());
+		Lock.close();
+		REQUIRE(!Logind.is_locked());
+	}
+
+	SECTION("only idle")
+	{
+		fake_logind Logind({ "sleep:idle"s });
+		auto Lock = os::inhibit_sleep(Logind.client());
+		REQUIRE(Lock);
+
+		Logind.stop();
+		REQUIRE((Logind.calls() == std::vector{ "sleep:idle|Far Manager|block"s, "idle|Far Manager|block"s }));
+		REQUIRE(Logind.is_locked());
+		Lock.close();
+		REQUIRE(!Logind.is_locked());
+	}
+
+	SECTION("denied")
+	{
+		fake_logind Logind({ "sleep:idle"s, "idle"s });
+		REQUIRE(!os::inhibit_sleep(Logind.client()));
+		Logind.stop();
+		REQUIRE(Logind.calls().size() == 2);
+		REQUIRE(!Logind.is_locked());
+	}
+
+	SECTION("no descriptor in the reply")
+	{
+		for (const auto Mode: { fake_logind::mode::empty_reply, fake_logind::mode::wrong_reply })
+		{
+			fake_logind Logind({}, Mode);
+			REQUIRE(!os::inhibit_sleep(Logind.client()));
+			Logind.stop();
+			REQUIRE(Logind.calls().size() == 1);
+			REQUIRE(!Logind.is_locked());
+		}
+	}
+
+	SECTION("no response")
+	{
+		fake_logind Logind({}, fake_logind::mode::silent);
+		const auto Start = std::chrono::steady_clock::now();
+		REQUIRE(!os::inhibit_sleep(Logind.client()));
+		REQUIRE(std::chrono::steady_clock::now() - Start < 10s);
+		Logind.stop();
+		REQUIRE(Logind.calls().size() == 1);
+	}
+
+	SECTION("no bus")
+	{
+		const auto Name = "DBUS_SYSTEM_BUS_ADDRESS";
+		const auto Previous = getenv(Name);
+		const auto PreviousValue = Previous? std::optional<std::string>(Previous) : std::nullopt;
+		REQUIRE(setenv(Name, "unix:path=/dev/null/far", 1) == 0);
+		SCOPE_EXIT{ PreviousValue? setenv(Name, PreviousValue->c_str(), 1) : unsetenv(Name); };
+
+		errno = E2BIG;
+		REQUIRE(!os::inhibit_sleep());
+		REQUIRE(errno == E2BIG);
+	}
+}
+#endif
+
+#ifdef _WIN32
 TEST_CASE("error_state")
 {
 	static const struct

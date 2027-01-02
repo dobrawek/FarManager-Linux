@@ -184,6 +184,10 @@ namespace os::fs
 		unsigned long long FileSize{};
 		mutable unsigned long long AllocationSizeRaw{};
 		unsigned long long FileId{};
+#ifndef _WIN32
+		// FileId is unique only within a file system, and there can be many of them in the same tree
+		unsigned long long DeviceId{};
+#endif
 		attributes Attributes{ INVALID_FILE_ATTRIBUTES };
 		DWORD ReparseTag{};
 
@@ -689,6 +693,44 @@ namespace os::fs
 #ifdef _WIN32
 	[[nodiscard]]
 	bool replace_file(string_view ReplacedFileName, string_view ReplacementFileName, string_view BackupFileName, DWORD Flags = 0);
+#else
+	// The owner, permissions and user attributes are preserved, otherwise it fails.
+	// Atomic, except when a backup is needed and the file system supports neither exchanging nor hard links.
+	// An existing backup is replaced. It cannot be any of the other two files, and the replacement cannot have other hard links.
+	// On failure the files are returned to their places. If that fails too, the replacement can contain the old data,
+	// so make sure that it is still the same file before deleting it.
+	[[nodiscard]]
+	bool replace_file(string_view ReplacedFileName, string_view ReplacementFileName, string_view BackupFileName);
+
+	// Whether we are allowed to do that, e.g. only root can create files that belong to others
+	[[nodiscard]]
+	bool can_replace_file(string_view FileName);
+
+	// Whether the current user is allowed to execute it
+	[[nodiscard]]
+	bool is_executable(string_view FileName);
+
+	// A pipe or a character device, e.g. a terminal. Opening can block, and whatever is read is gone
+	[[nodiscard]]
+	bool is_sequential(string_view FileName);
+
+	// Fails with EINVAL if it is something else
+	[[nodiscard]]
+	bool read_symbolic_link(string_view FileName, string& Target);
+
+	// The unit of allocation
+	[[nodiscard]]
+	bool get_cluster_size(string_view Path, DWORD& Size);
+
+	// Unlike find_data::DeviceId, usually the same after remounting, but not guaranteed to be unique.
+	// 0 if the file system does not have it.
+	[[nodiscard]]
+	bool get_file_system_id(string_view Path, unsigned long long& Id);
+
+	// The trash can of the desktop (freedesktop.org). Objects are never copied there from other file systems.
+	// ENOTSUP if there is no suitable one.
+	[[nodiscard]]
+	bool move_to_recycle_bin(string_view Object);
 #endif
 
 	[[nodiscard]]

@@ -105,6 +105,146 @@ static string_view trim_separators(string_view Name)
 	return Name;
 }
 
+// The root in the tree file and in the cache, regardless of where the tree is
+static constexpr auto tree_root = path::separators.substr(0, 1);
+
+static bool starts_with_path(string_view const Name, string_view const Prefix)
+{
+#ifdef _WIN32
+	return starts_with_icase(Name, Prefix);
+#else
+	return Name.starts_with(Prefix);
+#endif
+}
+
+// The root of a volume can be specified with or without the trailing separator
+static bool is_same_directory(string_view const Name1, string_view const Name2)
+{
+#ifdef _WIN32
+	return equal_paths(Name1, Name2);
+#else
+	return equal_paths(trim_separators(Name1), trim_separators(Name2));
+#endif
+}
+
+// Path must be full
+static string get_tree_root(string_view const Path)
+{
+#ifndef _WIN32
+	// Every mounted file system has its own tree, just like the drives
+	if (std::vector<os::fs::mount> Mounts; os::fs::get_mounts(Mounts))
+	{
+		if (const auto Mount = os::fs::find_mount(Mounts, Path))
+		{
+			auto Root = Mount->Path;
+			AddEndSlash(Root);
+			return Root;
+		}
+	}
+#endif
+
+	return extract_root_directory(Path);
+}
+
+#ifndef _WIN32
+// What is mounted inside of the tree belongs to other trees. It also keeps us away from /proc, /sys etc.
+class nested_mounts
+{
+public:
+	explicit nested_mounts(string_view const Root)
+	{
+		std::vector<os::fs::mount> Mounts;
+		if (!os::fs::get_mounts(Mounts))
+		{
+			LOGWARNING(L"get_mounts(): {}"sv, os::last_error());
+			return;
+		}
+
+		for (const auto& i: Mounts)
+		{
+			if (!is_same_directory(i.Path, Root))
+				m_Paths.emplace(i.Path);
+		}
+	}
+
+	// Call it right after GetNextName()
+	void skip(ScanTree& Tree, os::fs::find_data const& Data, string_view const FullName) const
+	{
+		if (os::fs::is_directory_symbolic_link(Data))
+			return;
+
+		if (Tree.InsideReparsePoint()? m_Paths.contains(ConvertNameToReal(FullName)) : m_Paths.contains(FullName))
+			Tree.SkipDir();
+	}
+
+private:
+	unordered_string_set m_Paths;
+};
+
+// Line breaks are valid in names, but not in the tree file.
+// '/' is the only printable character that can never be there, so it is safe to use it for escaping.
+static string encode_tree_name(string_view const Name)
+{
+	string Result;
+	Result.reserve(Name.size());
+
+	for (const auto Char: Name)
+	{
+		switch (Char)
+		{
+		case L'\n': Result += L"/n"sv; break;
+		case L'\r': Result += L"/r"sv; break;
+		default:    Result += Char;    break;
+		}
+	}
+
+	return Result;
+}
+
+static std::optional<string> decode_tree_name(string_view const Name)
+{
+	string Result;
+	Result.reserve(Name.size());
+
+	for (size_t i = 0; i != Name.size(); ++i)
+	{
+		if (Name[i] != L'/')
+		{
+			Result += Name[i];
+			continue;
+		}
+
+		if (++i == Name.size())
+			return {};
+
+		switch (Name[i])
+		{
+		case L'n': Result += L'\n'; break;
+		case L'r': Result += L'\r'; break;
+		default: return {};
+		}
+	}
+
+	return Result;
+}
+
+static string make_cache_tree_name(string_view const Folder, string_view const Root, unsigned long long const FileSystemId)
+{
+	string CompatibleRoot;
+
+	for (const auto Char: trim_separators(Root))
+	{
+		if (Char == path::separator)
+			CompatibleRoot += L'_';
+		else if (Char == L'_' || Char == L'%')
+			CompatibleRoot += far::format(L"%{:04X}"sv, static_cast<unsigned>(Char));
+		else
+			CompatibleRoot += Char;
+	}
+
+	return path::join(Folder, far::format(L"{}.{:016X}.tree"sv, CompatibleRoot, FileSystemId));
+}
+#else
 static string make_cache_tree_name(string_view const Folder, string_view Root, string_view const Volume, DWORD const Serial)
 {
 	switch (size_t RootSize;  ParsePath(Root, &RootSize))
@@ -151,9 +291,15 @@ static string make_cache_tree_name(string_view const Folder, string_view Root, s
 
 	return path::join(Folder, far::format(L"{}.{}.{:08X}.tree"sv, CompatibleRoot, EscapedVolume, Serial));
 }
+#endif
 
 static bool GetCacheTreeName(string_view const Root, string& strName, bool const CreateDir)
 {
+#ifndef _WIN32
+	unsigned long long FileSystemId;
+	if (!os::fs::get_file_system_id(Root, FileSystemId))
+		return false;
+#else
 	string strVolumeName;
 	DWORD dwVolumeSerialNumber;
 
@@ -166,8 +312,19 @@ static bool GetCacheTreeName(string_view const Root, string& strName, bool const
 		nullptr
 	))
 		return false;
+#endif
 
 	const auto strFolderName = path::join(Global->Opt->LocalProfilePath, L"tree.cache"sv);
+
+#ifndef _WIN32
+	// The path of the mount point can be longer than a name. Such trees are simply not cached.
+	auto Name = make_cache_tree_name(strFolderName, Root, FileSystemId);
+	if (os::fs::to_native(PointToName(Name)).size() > NAME_MAX)
+	{
+		errno = ENAMETOOLONG;
+		return false;
+	}
+#endif
 
 	if (CreateDir)
 	{
@@ -177,14 +334,20 @@ static bool GetCacheTreeName(string_view const Root, string& strName, bool const
 			return false;
 		}
 
+#ifdef _WIN32
 		// BUGBUG check result
 		if (!os::fs::set_file_attributes(strFolderName, Global->Opt->Tree.TreeFileAttr))
 		{
 			LOGWARNING(L"set_file_attributes({}): {}"sv, strFolderName, os::last_error());
 		}
+#endif
 	}
 
+#ifdef _WIN32
 	strName = make_cache_tree_name(strFolderName, Root, strVolumeName, dwVolumeSerialNumber);
+#else
+	strName = std::move(Name);
+#endif
 	return true;
 }
 
@@ -203,6 +366,11 @@ static constexpr struct tree_path_less_t
 			{
 				if (const auto Result = string_sort::ordinal::compare_icase(LeftPart, RightPart); !std::is_eq(Result))
 					return std::is_lt(Result);
+
+#ifndef _WIN32
+				// Different directories, their contents must not be mixed
+				return LeftPart < RightPart;
+#endif
 			}
 
 			if (LeftEnd == string::npos || RightEnd == string::npos)
@@ -235,7 +403,7 @@ public:
 	{
 		Name = trim_separators(Name);
 
-		m_Names.emplace(L"\\"sv);
+		m_Names.emplace(tree_root);
 
 		for (auto Pos = Name.find(path::separator, 1); Pos != string::npos; Pos = Name.find(path::separator, Pos + 1))
 			m_Names.emplace(Name.substr(0, Pos));
@@ -283,7 +451,7 @@ private:
 
 	static bool is_in_subtree(string_view const Name, string_view const Root)
 	{
-		return starts_with_icase(Name, Root) && (Root == L"\\"sv || Name.size() == Root.size() || (Name.size() > Root.size() && Name[Root.size()] == path::separator));
+		return starts_with_path(Name, Root) && (Root == tree_root || Name.size() == Root.size() || (Name.size() > Root.size() && Name[Root.size()] == path::separator));
 	}
 
 public:
@@ -460,7 +628,7 @@ void TreeList::DisplayTree(bool Fast)
 
 			if (!J)
 			{
-				DisplayTreeName(L"\\"sv, J);
+				DisplayTreeName(tree_root, J);
 			}
 			else if (CurPtr.Depth)
 			{
@@ -641,10 +809,10 @@ static void read_tree_lines(std::istream& Stream, function_ref<void(string_view)
 		if (First)
 		{
 			First = false;
-			if (i.Str != L"0 \\"sv)
+			if (i.Str != concat(L"0 "sv, tree_root))
 				throw far_exception(L"Invalid tree file header"sv);
 
-			Path = L"\\"sv;
+			Path = tree_root;
 			Ends.push_back(Path.size());
 			Inserter(Path);
 			continue;
@@ -663,9 +831,17 @@ static void read_tree_lines(std::istream& Stream, function_ref<void(string_view)
 			Depth = Depth * 10 + (Char - L'0');
 		}
 
+#ifdef _WIN32
 		const auto Name = i.Str.substr(Space + 1);
 		if (!Depth || Depth > Ends.size() || Name.find_first_of(path::separators) != string::npos)
 			throw far_exception(L"Invalid tree file record"sv);
+#else
+		const auto DecodedName = decode_tree_name(i.Str.substr(Space + 1));
+		if (!Depth || Depth > Ends.size() || !DecodedName)
+			throw far_exception(L"Invalid tree file record"sv);
+
+		const auto& Name = *DecodedName;
+#endif
 
 		Path.resize(Ends[Depth - 1]);
 		Ends.resize(Depth);
@@ -701,15 +877,20 @@ static void write_tree_lines(std::ranges::range auto const& Container, size_t co
 			throw far_exception(L"Invalid tree path"sv);
 
 		const auto Name = FullName.substr(Offset);
-		if (Name.empty() || Name.front() != path::separator || Name.find(L'/') != string::npos)
+		if (Name.empty() || Name.front() != path::separator)
 			throw far_exception(L"Invalid tree path"sv);
+
+#ifdef _WIN32
+		if (Name.find(L'/') != string::npos)
+			throw far_exception(L"Invalid tree path"sv);
+#endif
 
 		if (Parents.empty())
 		{
-			if (Name != L"\\"sv)
+			if (Name != tree_root)
 				throw far_exception(L"Missing tree root"sv);
 
-			Write(L"0 \\"sv);
+			Write(concat(L"0 "sv, tree_root));
 			Parents.emplace_back(Name);
 			continue;
 		}
@@ -719,13 +900,17 @@ static void write_tree_lines(std::ranges::range auto const& Container, size_t co
 			throw far_exception(L"Invalid tree path"sv);
 
 		const auto Parent = Pos? Name.substr(0, Pos) : Name.substr(0, 1);
-		while (Parents.size() > 1 && !equal_icase(Parents.back(), Parent))
+		while (Parents.size() > 1 && !equal_paths(Parents.back(), Parent))
 			Parents.pop_back();
 
-		if (!equal_icase(Parents.back(), Parent))
+		if (!equal_paths(Parents.back(), Parent))
 			throw far_exception(L"Missing tree parent"sv);
 
+#ifdef _WIN32
 		Write(far::format(L"{} {}"sv, Parents.size(), Name.substr(Pos + 1)));
+#else
+		Write(far::format(L"{} {}"sv, Parents.size(), encode_tree_name(Name.substr(Pos + 1))));
+#endif
 		Parents.push_back(Name);
 	}
 
@@ -835,6 +1020,9 @@ bool TreeList::ReadTree()
 	SCOPED_ACTION(wakeful);
 	tree_progress const TreeProgress;
 	time_check TimeCheck;
+#ifndef _WIN32
+	nested_mounts const NestedMounts(m_Root);
+#endif
 
 	while (ScTree.GetNextName(fdata,strFullName))
 	{
@@ -842,6 +1030,10 @@ bool TreeList::ReadTree()
 			continue;
 
 		m_ListData.emplace_back(strFullName);
+
+#ifndef _WIN32
+		NestedMounts.skip(ScTree, fdata, strFullName);
+#endif
 
 		if (TimeCheck)
 		{
@@ -893,7 +1085,7 @@ void TreeList::SaveTreeFile() const
 
 void TreeList::GetRoot()
 {
-	m_Root = extract_root_directory(GetRootPanel()->GetCurDir());
+	m_Root = get_tree_root(GetRootPanel()->GetCurDir());
 }
 
 panel_ptr TreeList::GetRootPanel()
@@ -965,7 +1157,7 @@ static bool PrepareTreeData(std::span<TreeItem> const ListData, const string_vie
 			{
 				const auto Pos = Previous.strName.rfind(path::separator);
 				const auto PathLength = Pos == string::npos? 0 : Pos + 1;
-				Previous.Last = !starts_with_icase(Item.strName, string_view(Previous.strName).substr(0, PathLength));
+				Previous.Last = !starts_with_path(Item.strName, string_view(Previous.strName).substr(0, PathLength));
 			}
 			Parents.pop_back();
 		}
@@ -1490,7 +1682,7 @@ bool TreeList::SetDirPosition(string_view const NewDir)
 {
 	for (const auto& [Item, Index]: enumerate(m_ListData))
 	{
-		if (!equal_icase(NewDir, Item.strName))
+		if (!is_same_directory(NewDir, Item.strName))
 			continue;
 
 		m_WorkDir = Index;
@@ -1816,7 +2008,7 @@ void TreeList::AddTreeName(const string_view Name)
 		return;
 
 	const auto strFullName = ConvertNameToFull(Name);
-	const auto strRoot = extract_root_directory(strFullName);
+	const auto strRoot = get_tree_root(strFullName);
 	const auto NamePart = string_view(strFullName).substr(strRoot.size() - 1);
 
 	if (!ContainsSlash(NamePart))
@@ -1835,8 +2027,14 @@ void TreeList::DelTreeName(const string_view Name)
 		return;
 
 	const auto strFullName = ConvertNameToFull(Name);
-	const auto strRoot = extract_root_directory(strFullName);
+	const auto strRoot = get_tree_root(strFullName);
 	const auto NamePart = string_view(strFullName).substr(strRoot.size() - 1);
+
+#ifndef _WIN32
+	// The mount point itself, which cannot be deleted
+	if (NamePart.empty())
+		return;
+#endif
 
 	ReadCache(strRoot);
 	TreeCache().remove(NamePart);
@@ -1847,18 +2045,28 @@ void TreeList::RenTreeName(string_view const SrcName, string_view const DestName
 	if (!Global->Opt->Tree.Enable)
 		return;
 
-	const auto strSrcRoot = extract_root_directory(ConvertNameToFull(SrcName));
-	const auto strDestRoot = extract_root_directory(ConvertNameToFull(DestName));
+	const auto strSrcRoot = get_tree_root(ConvertNameToFull(SrcName));
+	const auto strDestRoot = get_tree_root(ConvertNameToFull(DestName));
 
-	if (!equal_icase(strSrcRoot, strDestRoot))
+	if (!equal_paths(strSrcRoot, strDestRoot))
 	{
 		DelTreeName(SrcName);
 		ReadSubTree(DestName);
 		return;
 	}
 
+#ifdef _WIN32
 	const auto SrcNamePart = SrcName.substr(strSrcRoot.size() - 1);
 	const auto DestNamePart = DestName.substr(strDestRoot.size() - 1);
+#else
+	// The root can be longer than a relative name
+	const auto strSrcFullName = ConvertNameToFull(SrcName), strDestFullName = ConvertNameToFull(DestName);
+	const auto SrcNamePart = string_view(strSrcFullName).substr(strSrcRoot.size() - 1);
+	const auto DestNamePart = string_view(strDestFullName).substr(strDestRoot.size() - 1);
+
+	if (SrcNamePart.empty() || DestNamePart.empty())
+		return;
+#endif
 	ReadCache(strSrcRoot);
 
 	TreeCache().rename(SrcNamePart, DestNamePart);
@@ -1881,11 +2089,18 @@ void TreeList::ReadSubTree(string_view const Path)
 
 	tree_progress const TreeProgress;
 	time_check TimeCheck;
+#ifndef _WIN32
+	nested_mounts const NestedMounts(strDirName);
+#endif
 
 	while (ScTree.GetNextName(fdata, strFullName))
 	{
 		if (!(fdata.Attributes & FILE_ATTRIBUTE_DIRECTORY))
 			continue;
+
+#ifndef _WIN32
+		NestedMounts.skip(ScTree, fdata, strFullName);
+#endif
 
 		AddTreeName(strFullName);
 		++Count;
@@ -1992,7 +2207,7 @@ long TreeList::FindFile(const string_view Name, const bool OnlyPartName)
 {
 	const auto ItemIterator = std::ranges::find_if(m_ListData, [&](TreeItem const& i)
 	{
-		return equal_icase(Name, OnlyPartName? PointToName(i.strName) : i.strName);
+		return equal_paths(Name, OnlyPartName? PointToName(i.strName) : i.strName);
 	});
 
 	return ItemIterator == m_ListData.cend()? -1 : ItemIterator - m_ListData.cbegin();
@@ -2128,6 +2343,78 @@ string_view const TestTreeLineSymbols[]
 
 static_assert(std::size(TestTreeLineSymbols) == tree_symbols::count);
 
+#ifndef _WIN32
+TEST_CASE("tree.posix.cache.name")
+{
+	REQUIRE(make_cache_tree_name(L"/profile"sv, L"/"sv, 0x12345678) == L"/profile/_.0000000012345678.tree"sv);
+	REQUIRE(make_cache_tree_name(L"/profile"sv, L"/mnt/a_b%\\/"sv, 1) == L"/profile/_mnt_a%005Fb%0025\\.0000000000000001.tree"sv);
+	REQUIRE(make_cache_tree_name(L"/profile"sv, L"/a/b/"sv, 1) != make_cache_tree_name(L"/profile"sv, L"/a_b/"sv, 1));
+}
+
+TEST_CASE("tree.posix.file.format")
+{
+	string_view const Paths[]
+	{
+		L"/"sv,
+		L"/a"sv,
+		L"/a/line\nbreak\r"sv,
+		L"/a/line\nbreak\r/back\\slash"sv,
+		L"/a/n"sv,
+		L"/a/\xDCFF"sv,
+	};
+
+	string_view const ExpectedLines[]
+	{
+		L"0 /"sv,
+		L"1 a"sv,
+		L"2 line/nbreak/r"sv,
+		L"3 back\\slash"sv,
+		L"2 n"sv,
+		L"2 \xDCFF"sv,
+	};
+
+	std::vector<string> Lines;
+	write_tree_lines(Paths, 0, [&](string_view const Line){ Lines.emplace_back(Line); });
+	REQUIRE(std::ranges::equal(Lines, ExpectedLines));
+
+	std::stringstream Stream;
+	encoding::writer Writer(Stream, CP_UTF16LE, false);
+	const auto Eol = eol::system.str();
+	for (const auto& Line: Lines)
+		Writer.write(Line, Eol);
+
+	std::vector<string> Decoded;
+	read_tree_lines(Stream, [&](string_view const Path){ Decoded.emplace_back(Path); });
+	REQUIRE(std::ranges::equal(Decoded, Paths));
+
+	for (const auto i: { L"1 a\n"sv, L"0 \\\n"sv, L"0 /\n1 a/\n"sv, L"0 /\n1 a/b\n"sv, L"0 /\n2 a\n"sv })
+	{
+		std::stringstream InvalidStream;
+		encoding::writer InvalidWriter(InvalidStream, CP_UTF16LE, false);
+		InvalidWriter.write(i);
+		REQUIRE_THROWS_AS(read_tree_lines(InvalidStream, [](string_view) {}), far_exception);
+	}
+}
+
+TEST_CASE("tree.posix.case")
+{
+	TreeListCache Cache;
+	Cache.add(L"/a/1"sv);
+	Cache.add(L"/A/2"sv);
+	Cache.add(L"/a.b"sv);
+
+	string_view const All[]{ L"/"sv, L"/A"sv, L"/A/2"sv, L"/a"sv, L"/a/1"sv, L"/a.b"sv };
+	REQUIRE(std::ranges::equal(Cache, All));
+
+	Cache.rename(L"/a"sv, L"/c"sv);
+	string_view const Renamed[]{ L"/"sv, L"/A"sv, L"/A/2"sv, L"/a.b"sv, L"/c"sv, L"/c/1"sv };
+	REQUIRE(std::ranges::equal(Cache, Renamed));
+
+	Cache.remove(L"/A"sv);
+	string_view const Removed[]{ L"/"sv, L"/a.b"sv, L"/c"sv, L"/c/1"sv };
+	REQUIRE(std::ranges::equal(Cache, Removed));
+}
+#else
 TEST_CASE("tree.cache.name")
 {
 	const struct
@@ -2581,4 +2868,5 @@ TEST_CASE("tree.prepare.invalid")
 	REQUIRE(PrepareTreeData(Items, L"C:\\"sv));
 	REQUIRE(tree_prefix(Items, 1, 2, TestTreeLineSymbols) == L"| | └─"sv);
 }
+#endif
 #endif

@@ -99,6 +99,11 @@ private:
 
 	mutable std::variant<conversion_data, string> m_Data;
 
+#ifndef _WIN32
+	// wchar_t is not UTF-16 here
+	mutable std::u16string m_Utf16Data;
+#endif
+
 	mutable size_t m_CrSeen{};
 	mutable bool m_EmitExtraCr{};
 	mutable encoding::diagnostics m_Diagnostics;

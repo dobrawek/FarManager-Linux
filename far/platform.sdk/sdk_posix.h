@@ -146,7 +146,10 @@ using LPSECURITY_ATTRIBUTES = SECURITY_ATTRIBUTES*;
 #define IO_REPARSE_TAG_DEDUP       0x80000013
 
 // Code page identifiers, stored in the settings and exposed to plugins, e.g. EditorInfo::CodePage
-#define CP_UTF8 65001
+#define CP_ACP   0
+#define CP_OEMCP 1
+#define CP_UTF7  65000
+#define CP_UTF8  65001
 
 // Parameters of os::fs::file::Open
 #define GENERIC_READ    0x80000000

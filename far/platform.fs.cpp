@@ -507,6 +507,7 @@ namespace os::fs
 		}
 
 		Data.FileId = Status.stx_ino;
+		Data.DeviceId = makedev(Status.stx_dev_major, Status.stx_dev_minor);
 		Data.Attributes = get_attributes(Directory, NativeName, Name, Status);
 
 		if (S_ISLNK(Status.stx_mode))
@@ -551,7 +552,8 @@ namespace os::fs
 			FILE_ATTRIBUTE_READONLY |
 			FILE_ATTRIBUTE_HIDDEN | // See below
 			FILE_ATTRIBUTE_NORMAL |
-			FILE_ATTRIBUTE_TEMPORARY | // Only a hint
+			FILE_ATTRIBUTE_TEMPORARY | // See below
+			FILE_FLAG_DELETE_ON_CLOSE | // See below
 			FILE_FLAG_WRITE_THROUGH |
 			FILE_FLAG_NO_BUFFERING |
 			FILE_FLAG_RANDOM_ACCESS |
@@ -587,6 +589,19 @@ namespace os::fs
 			return {};
 		}
 
+		// The name is deleted right away rather than on close, so it makes sense only for our own new files
+		const auto DeleteOnClose = (FlagsAndAttributes & FILE_FLAG_DELETE_ON_CLOSE) != 0;
+		if (DeleteOnClose)
+		{
+			if (CreationDistribution != CREATE_NEW && CreationDistribution != CREATE_ALWAYS)
+			{
+				errno = ENOTSUP;
+				return {};
+			}
+
+			Flags = O_NOCTTY | O_CREAT | O_EXCL;
+		}
+
 		const auto
 			Read = (DesiredAccess & (GENERIC_READ | GENERIC_ALL | FILE_READ_DATA)) != 0,
 			Overwrite = (DesiredAccess & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA)) != 0,
@@ -619,7 +634,8 @@ namespace os::fs
 		if (!SecurityAttributes || !SecurityAttributes->bInheritHandle)
 			Flags |= O_CLOEXEC;
 
-		const mode_t Mode = FlagsAndAttributes & FILE_ATTRIBUTE_READONLY? 0444 : 0666;
+		// Temporary files can contain anything, so nobody else should be able to read them
+		const mode_t Mode = (FlagsAndAttributes & FILE_ATTRIBUTE_READONLY? 0444 : 0666) & (FlagsAndAttributes & (FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE)? 0600 : 0777);
 		const auto NativePath = to_native(Path);
 
 		const auto open_native = [&](const char* const Name, int const OpenFlags)
@@ -632,7 +648,7 @@ namespace os::fs
 			return detail::file_descriptor(Descriptor);
 		};
 
-		if (AttributesOnly)
+		if (AttributesOnly && !DeleteOnClose)
 		{
 			// Does not require any permissions for the file itself and does not allow to access the content
 			const auto PathFlags = O_PATH | (Flags & (O_NOFOLLOW | O_CLOEXEC));
@@ -656,6 +672,9 @@ namespace os::fs
 
 		if (Result)
 		{
+			if (DeleteOnClose && unlink(NativePath.c_str()) != 0)
+				return {};
+
 			// Only hints
 			if (FlagsAndAttributes & FILE_FLAG_SEQUENTIAL_SCAN)
 				(void)posix_fadvise(Result.native_handle(), 0, 0, POSIX_FADV_SEQUENTIAL);
@@ -3823,6 +3842,11 @@ WARNING_POP()
 		return (ToStatus.st_mode & 07777) == Mode || fchmod(To, Mode) == 0;
 	}
 
+	static bool same_object(struct stat const& a, struct stat const& b)
+	{
+		return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+	}
+
 	bool copy_file(string_view const ExistingFileName, string_view const NewFileName, progress_routine const ProgressRoutine, DWORD const CopyFlags)
 	{
 		if (CopyFlags)
@@ -3854,8 +3878,6 @@ WARNING_POP()
 			errno = S_ISDIR(SourceStatus.st_mode)? EISDIR : ENOTSUP;
 			return false;
 		}
-
-		const auto same_object = [](struct stat const& a, struct stat const& b){ return a.st_dev == b.st_dev && a.st_ino == b.st_ino; };
 
 		auto To = native_path(NewFileName);
 
@@ -4087,6 +4109,589 @@ WARNING_POP()
 		return renameat2(AT_FDCWD, to_native(From).c_str(), AT_FDCWD, to_native(To).c_str(), Flags & MOVEFILE_REPLACE_EXISTING? 0 : RENAME_NOREPLACE) == 0;
 	}
 
+	bool is_executable(string_view const FileName)
+	{
+		const auto Path = native_path(FileName);
+		struct stat Status;
+		return stat(Path.c_str(), &Status) == 0 && S_ISREG(Status.st_mode) && faccessat(AT_FDCWD, Path.c_str(), X_OK, AT_EACCESS) == 0;
+	}
+
+	bool is_sequential(string_view const FileName)
+	{
+		struct stat Status;
+		return stat(native_path(FileName).c_str(), &Status) == 0 && (S_ISFIFO(Status.st_mode) || S_ISCHR(Status.st_mode));
+	}
+
+	bool read_symbolic_link(string_view const FileName, string& Target)
+	{
+		return read_link(native_path(FileName).c_str(), Target);
+	}
+
+	// The directory with the trailing slash and the name
+	static std::pair<std::string, std::string> split_native(std::string const& Path)
+	{
+		const auto NamePos = Path.rfind('/') + 1;
+		return { Path.substr(0, NamePos), Path.substr(NamePos) };
+	}
+
+	static bool belongs_to_group(gid_t const Group)
+	{
+		if (Group == getegid())
+			return true;
+
+		const auto Size = getgroups(0, nullptr);
+		if (Size <= 0)
+			return false;
+
+		std::vector<gid_t> Groups(Size);
+		const auto RealSize = getgroups(Size, Groups.data());
+		return RealSize > 0 && std::ranges::contains(std::span(Groups.data(), RealSize), Group);
+	}
+
+	bool can_replace_file(string_view const FileName)
+	{
+		const auto Path = native_path(FileName);
+
+		struct statx Status;
+		if (!get_link_status(Path, Status) || !S_ISREG(Status.stx_mode))
+			return false;
+
+		if (Status.stx_attributes & STATX_ATTR_MOUNT_ROOT)
+			return false;
+
+		if (const auto User = geteuid(); User && (Status.stx_uid != User || !belongs_to_group(Status.stx_gid)))
+			return false;
+
+		const auto Directory = split_native(Path).first;
+		return faccessat(AT_FDCWD, Directory.c_str(), W_OK | X_OK, AT_EACCESS) == 0;
+	}
+
+	// The name itself, not what it links to
+	static bool is_still(std::string const& Path, struct stat const& ObjectStatus)
+	{
+		struct stat Status;
+		return lstat(Path.c_str(), &Status) == 0 && same_object(Status, ObjectStatus);
+	}
+
+	// The backup must be a name that has nothing to do with the other two, otherwise it would destroy one of them.
+	// The names can be different and still refer to the same file, so the files are compared.
+	static bool is_valid_backup(std::string const& Backup, struct stat const& PreviousStatus, struct stat const& NewStatus)
+	{
+		struct stat Status;
+		if (lstat(Backup.c_str(), &Status) != 0)
+			return errno == ENOENT;
+
+		if (S_ISDIR(Status.st_mode))
+		{
+			errno = EISDIR;
+			return false;
+		}
+
+		const auto is_alias = [&]{ return same_object(Status, PreviousStatus) || same_object(Status, NewStatus); };
+
+		if (
+			!(S_ISREG(Status.st_mode) || S_ISLNK(Status.st_mode)) ||
+			is_alias() ||
+			(S_ISLNK(Status.st_mode) && stat(Backup.c_str(), &Status) == 0 && is_alias())
+		)
+		{
+			errno = EINVAL;
+			return false;
+		}
+
+		return true;
+	}
+
+	// These are parameters only to make the failures and the file systems without some of them testable
+	struct replace_operations
+	{
+		int (*Exchange)(const char*, const char*) = [](const char* const Name1, const char* const Name2)
+		{
+			return renameat2(AT_FDCWD, Name1, AT_FDCWD, Name2, RENAME_EXCHANGE);
+		};
+		// Fails if the new name exists
+		int (*Link)(const char*, const char*) = link;
+		// Fails if the new name exists
+		int (*Move)(const char*, const char*) = [](const char* const From, const char* const To)
+		{
+			return renameat2(AT_FDCWD, From, AT_FDCWD, To, RENAME_NOREPLACE);
+		};
+		// Replaces the new name
+		int (*Rename)(const char*, const char*) = rename;
+	};
+
+	// The previous backup is replaced last, when nothing else can fail.
+	// On failure everything is returned to its place. If even that fails, there are still names for both the old and the new data.
+	static bool replace_with_backup(std::string const& To, std::string const& From, std::string const& Backup, struct stat const& PreviousStatus, struct stat const& NewStatus, replace_operations const& Do = {})
+	{
+		if (Do.Exchange(From.c_str(), To.c_str()) == 0)
+		{
+			// Unlike with everything else, here we know for sure what has been replaced
+			if (!is_still(From, PreviousStatus) || !is_still(To, NewStatus))
+				errno = EBUSY;
+			else if (is_valid_backup(Backup, PreviousStatus, NewStatus) && Do.Rename(From.c_str(), Backup.c_str()) == 0)
+				return true;
+
+			const last_error_guard ErrorGuard;
+			(void)Do.Exchange(From.c_str(), To.c_str());
+			return false;
+		}
+
+		if (!any_of(errno, EINVAL, ENOTSUP, ENOSYS))
+			return false;
+
+		static std::atomic<unsigned> Counter;
+		std::string Temp;
+
+		// Another name for the previous file: a link or, if there are no links, the only name.
+		// In the latter case for a moment there is no file under its own name.
+		// Neither can replace anything, so there is no need to check if the name is free.
+		const auto set_aside = [&]() -> std::optional<bool>
+		{
+			// The names are almost unique. If all of these exist, something is wrong, and trying forever will not help.
+			for ([[maybe_unused]] const auto i: std::views::iota(0, 100))
+			{
+				Temp = split_native(To).first + ".far-" + std::to_string(getpid()) + "-backup-" + std::to_string(Counter++) + ".tmp";
+
+				if (Do.Link(To.c_str(), Temp.c_str()) == 0)
+					return true;
+
+				if (errno == EEXIST)
+					continue;
+
+				if (!any_of(errno, EPERM, ENOTSUP, EMLINK, ENOSYS))
+					return {};
+
+				if (Do.Move(To.c_str(), Temp.c_str()) == 0)
+					return false;
+
+				if (errno == EEXIST)
+					continue;
+
+				// There is no safe way to do it on this file system
+				if (any_of(errno, EINVAL, ENOSYS))
+					errno = ENOTSUP;
+
+				return {};
+			}
+
+			errno = EEXIST;
+			return {};
+		};
+
+		const auto IsLinkedResult = set_aside();
+		if (!IsLinkedResult)
+			return false;
+
+		const auto IsLinked = *IsLinkedResult;
+
+		// Before the new file is in place. If To is something else already, Temp can be the last name of the previous file and stays.
+		const auto return_previous = [&]
+		{
+			if (!IsLinked)
+			{
+				(void)Do.Move(Temp.c_str(), To.c_str());
+				return;
+			}
+
+			struct stat Status;
+			if ((lstat(To.c_str(), &Status) == 0 && is_still(Temp, Status)) || Do.Link(Temp.c_str(), To.c_str()) == 0)
+				unlink(Temp.c_str());
+		};
+
+		// If it is linked, To still exists and is about to be replaced, so it must be what we expect.
+		// Otherwise it must not exist, and Move makes sure of that.
+		if (!is_still(Temp, PreviousStatus) || !is_still(From, NewStatus) || (IsLinked && !is_still(To, PreviousStatus)))
+		{
+			errno = EBUSY;
+			const last_error_guard ErrorGuard;
+			return_previous();
+			return false;
+		}
+
+		if ((IsLinked? Do.Rename : Do.Move)(From.c_str(), To.c_str()) != 0)
+		{
+			if (!IsLinked && errno == EEXIST)
+				errno = EBUSY;
+
+			const last_error_guard ErrorGuard;
+			return_previous();
+			return false;
+		}
+
+		if (is_valid_backup(Backup, PreviousStatus, NewStatus) && Do.Rename(Temp.c_str(), Backup.c_str()) == 0)
+			return true;
+
+		const last_error_guard ErrorGuard;
+
+		// Someone else has replaced it again, so there is nothing to return
+		if (!is_still(To, NewStatus))
+			return false;
+
+		if (IsLinked)
+		{
+			if (Do.Link(To.c_str(), From.c_str()) != 0)
+				return false;
+
+			// If it is not possible, the new file stays and must not have the second name
+			if (!(is_still(To, NewStatus) && Do.Rename(Temp.c_str(), To.c_str()) == 0) && is_still(To, NewStatus))
+				unlink(From.c_str());
+		}
+		else if (Do.Move(To.c_str(), From.c_str()) == 0 && Do.Move(Temp.c_str(), To.c_str()) != 0)
+		{
+			// Something is better than nothing
+			(void)Do.Move(From.c_str(), To.c_str());
+		}
+
+		return false;
+	}
+
+	bool replace_file(string_view const ReplacedFileName, string_view const ReplacementFileName, string_view const BackupFileName)
+	{
+		const auto To = native_path(ReplacedFileName), From = native_path(ReplacementFileName);
+		const auto Backup = BackupFileName.empty()? std::string{} : native_path(BackupFileName);
+
+		// See to_native
+		if (!BackupFileName.empty() && Backup.empty())
+		{
+			errno = EINVAL;
+			return false;
+		}
+
+		// Nothing is ever written to the existing file, this is to make sure that we are allowed to
+		const detail::file_descriptor Previous(open(To.c_str(), O_WRONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW));
+		if (!Previous)
+			return false;
+
+		const detail::file_descriptor New(open(From.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW));
+		if (!New)
+			return false;
+
+		struct stat PreviousStatus, NewStatus;
+		if (fstat(Previous.native_handle(), &PreviousStatus) != 0 || fstat(New.native_handle(), &NewStatus) != 0)
+			return false;
+
+		if (!S_ISREG(PreviousStatus.st_mode) || !S_ISREG(NewStatus.st_mode) || same_object(PreviousStatus, NewStatus))
+		{
+			errno = EINVAL;
+			return false;
+		}
+
+		// Its access is about to change, and its other names have nothing to do with us
+		if (NewStatus.st_nlink != 1)
+		{
+			errno = EINVAL;
+			return false;
+		}
+
+		if (!Backup.empty() && !is_valid_backup(Backup, PreviousStatus, NewStatus))
+			return false;
+
+		if (!copy_access(Previous.native_handle(), PreviousStatus, New.native_handle()))
+			return false;
+
+		// Otherwise a system crash could leave neither the old data nor the new
+		if (fsync(New.native_handle()) != 0)
+			return false;
+
+		// Something else has taken the place, and nobody asked to overwrite that
+		if (!is_still(To, PreviousStatus) || !is_still(From, NewStatus))
+		{
+			errno = EBUSY;
+			return false;
+		}
+
+		// It could have been created while we were waiting for the disk
+		if (!Backup.empty() && !is_valid_backup(Backup, PreviousStatus, NewStatus))
+			return false;
+
+		if (!(Backup.empty()? rename(From.c_str(), To.c_str()) == 0 : replace_with_backup(To, From, Backup, PreviousStatus, NewStatus)))
+			return false;
+
+		// It is replaced anyway. Not all file systems support that for directories.
+		const last_error_guard ErrorGuard;
+		if (const detail::file_descriptor Directory(open(split_native(To).first.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)); Directory)
+			fsync(Directory.native_handle());
+
+		return true;
+	}
+
+	// https://specifications.freedesktop.org/trash-spec/latest/
+	namespace
+	{
+		struct trash_directory
+		{
+			std::string Path;
+			// The paths of the deleted objects are relative to it. Empty if they are absolute.
+			std::string Top;
+		};
+
+		struct trash_object
+		{
+			// With real path of the directory. The object itself can be a link.
+			std::string Directory;
+			std::string Name;
+
+			std::string path() const { return Directory + (Directory.ends_with('/')? "" : "/") + Name; }
+		};
+	}
+
+	static bool get_trash_object(string_view const Object, trash_object& Result)
+	{
+		const auto [Directory, Name] = split_native(to_native(without_trailing_slashes(full_path(Object))));
+
+		if (Name.empty() || Name == "." || Name == "..")
+		{
+			errno = EINVAL;
+			return false;
+		}
+
+		struct stat Status;
+		if (lstat((Directory + Name).c_str(), &Status) != 0)
+			return false;
+
+		string RealDirectory;
+		if (!get_real_path(from_native(Directory), RealDirectory))
+			return false;
+
+		Result = { to_native(RealDirectory), Name };
+		return true;
+	}
+
+	static bool is_inside(std::string_view const Path, std::string_view const Directory)
+	{
+		return Path.starts_with(Directory) && (Directory.ends_with('/') || Path.size() == Directory.size() || Path[Directory.size()] == '/');
+	}
+
+	// Without links, someone else's directories and other surprises
+	static bool is_own_directory(std::string const& Path)
+	{
+		struct stat Status;
+		if (lstat(Path.c_str(), &Status) != 0)
+			return false;
+
+		if (S_ISDIR(Status.st_mode) && Status.st_uid == geteuid())
+			return true;
+
+		errno = EPERM;
+		return false;
+	}
+
+	static bool is_shared_trash(std::string const& Path)
+	{
+		struct stat Status;
+		return lstat(Path.c_str(), &Status) == 0 && S_ISDIR(Status.st_mode) && Status.st_mode & S_ISVTX;
+	}
+
+	static std::string existing_parent(std::string Path)
+	{
+		while (Path.size() > 1 && access(Path.c_str(), F_OK) != 0)
+		{
+			Path.resize(Path.rfind('/'));
+			if (Path.empty())
+				Path = "/";
+		}
+
+		return Path;
+	}
+
+	static std::string home_trash()
+	{
+		const auto get = [](const char* const Name)
+		{
+			const auto Value = getenv(Name);
+			return Value && *Value == '/'? std::string(Value) : std::string{};
+		};
+
+		if (const auto Data = get("XDG_DATA_HOME"); !Data.empty())
+			return Data + "/Trash";
+
+		if (const auto Home = get("HOME"); !Home.empty())
+			return Home + "/.local/share/Trash";
+
+		return {};
+	}
+
+	// Objects are only renamed, never copied, so it must be the same mount
+	static std::vector<trash_directory> find_trash(trash_object const& Object)
+	{
+		std::vector<mount> Mounts;
+		if (!get_mounts(Mounts))
+			return {};
+
+		const auto Mount = find_mount(Mounts, from_native(Object.Directory));
+		if (!Mount)
+			return {};
+
+		std::vector<trash_directory> Result;
+
+		if (const auto Home = home_trash(); !Home.empty())
+		{
+			const auto Parent = existing_parent(Home);
+			if (string RealPath; get_real_path(from_native(Parent), RealPath) && find_mount(Mounts, RealPath) == Mount)
+			{
+				auto Path = to_native(RealPath);
+				if (const auto Rest = Home.substr(Parent.size()); !Rest.empty())
+					Path += Path.ends_with('/') && Rest.starts_with('/')? Rest.substr(1) : Rest;
+				Result.push_back({ std::move(Path), {} });
+			}
+		}
+
+		const auto Top = to_native(Mount->Path);
+		const auto Prefix = Top.ends_with('/')? Top : Top + '/';
+		const auto User = std::to_string(geteuid());
+
+		if (is_shared_trash(Prefix + ".Trash"))
+			Result.push_back({ Prefix + ".Trash/" + User, Top });
+
+		Result.push_back({ Prefix + ".Trash-" + User, Top });
+
+		return Result;
+	}
+
+	static bool is_trash_usable(trash_object const& Object, trash_directory const& Trash)
+	{
+		// From the trash it can be only deleted
+		if (is_inside(Object.path(), Trash.Path) || is_inside(Trash.Path, Object.path()))
+			return false;
+
+		const auto Parent = existing_parent(Trash.Path);
+
+		struct stat ObjectStatus, TrashStatus;
+		return
+			lstat(Object.path().c_str(), &ObjectStatus) == 0 &&
+			stat(Parent.c_str(), &TrashStatus) == 0 &&
+			ObjectStatus.st_dev == TrashStatus.st_dev &&
+			faccessat(AT_FDCWD, Parent.c_str(), W_OK | X_OK, AT_EACCESS) == 0 &&
+			(Parent != Trash.Path || is_own_directory(Parent));
+	}
+
+	static bool create_trash_directories(std::string const& Path)
+	{
+		for (auto Pos = Path.find('/', 1); Pos != Path.npos; Pos = Path.find('/', Pos + 1))
+		{
+			if (mkdir(Path.substr(0, Pos).c_str(), 0700) != 0 && !any_of(errno, EEXIST, EROFS, EACCES))
+				return false;
+		}
+
+		for (const auto& i: { "", "/info", "/files" })
+		{
+			const auto Directory = Path + i;
+			if (mkdir(Directory.c_str(), 0700) != 0 && errno != EEXIST)
+				return false;
+
+			if (!is_own_directory(Directory))
+				return false;
+		}
+
+		return true;
+	}
+
+	static std::string encode_trash_path(std::string_view const Path)
+	{
+		std::string Result;
+
+		for (const auto Char: Path)
+		{
+			if (in_closed_range('a', Char, 'z') || in_closed_range('A', Char, 'Z') || in_closed_range('0', Char, '9') || "/-._~"sv.contains(Char))
+			{
+				Result.push_back(Char);
+				continue;
+			}
+
+			const auto Code = static_cast<unsigned char>(Char);
+			Result += { '%', "0123456789ABCDEF"[Code >> 4], "0123456789ABCDEF"[Code & 0xF] };
+		}
+
+		return Result;
+	}
+
+	static bool move_to_trash(trash_object const& Object, trash_directory const& Trash)
+	{
+		if (is_inside(Object.path(), Trash.Path))
+		{
+			errno = ENOTSUP;
+			return false;
+		}
+
+		if (!create_trash_directories(Trash.Path))
+			return false;
+
+		auto OriginalPath = Object.path();
+		if (!Trash.Top.empty())
+			OriginalPath.erase(0, Trash.Top.size() + !Trash.Top.ends_with('/'));
+
+		const auto Time = time({});
+		tm LocalTime;
+		char Date[32];
+		if (!localtime_r(&Time, &LocalTime) || !strftime(Date, std::size(Date), "%Y-%m-%dT%H:%M:%S", &LocalTime))
+			return false;
+
+		const auto Info = "[Trash Info]\nPath=" + encode_trash_path(OriginalPath) + "\nDeletionDate=" + Date + '\n';
+		const auto Suffix = ".trashinfo"s;
+
+		for (unsigned Number = 1; Number; ++Number)
+		{
+			const auto NumberSuffix = Number == 1? ""s : '.' + std::to_string(Number);
+
+			// The name here does not have to be the same, but must be valid
+			auto Base = Object.Name;
+			if (const auto MaxSize = NAME_MAX - Suffix.size() - NumberSuffix.size(); Base.size() > MaxSize)
+			{
+				auto Size = MaxSize;
+				while (Size > 1 && (Base[Size] & 0xC0) == 0x80)
+					--Size;
+				Base.resize(Size);
+			}
+
+			const auto Name = Base + NumberSuffix;
+			const auto InfoPath = Trash.Path + "/info/" + Name + Suffix;
+
+			// This is what reserves the name
+			detail::file_descriptor InfoFile(open(InfoPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
+			if (!InfoFile)
+			{
+				if (errno == EEXIST)
+					continue;
+
+				return false;
+			}
+
+			if (
+				write_all(InfoFile.native_handle(), Info, write) &&
+				renameat2(AT_FDCWD, Object.path().c_str(), AT_FDCWD, (Trash.Path + "/files/" + Name).c_str(), RENAME_NOREPLACE) == 0
+			)
+				return true;
+
+			const auto Error = errno;
+			unlink(InfoPath.c_str());
+			errno = Error;
+
+			// An orphan without the information about it
+			if (Error != EEXIST)
+				return false;
+		}
+
+		errno = EEXIST;
+		return false;
+	}
+
+	bool move_to_recycle_bin(string_view const Object)
+	{
+		trash_object TrashObject;
+		if (!get_trash_object(Object, TrashObject))
+			return false;
+
+		for (const auto& i: find_trash(TrashObject))
+		{
+			if (is_trash_usable(TrashObject, i))
+				return move_to_trash(TrashObject, i);
+		}
+
+		errno = ENOTSUP;
+		return false;
+	}
+
 	attributes get_file_attributes(string_view const FileName)
 	{
 		const auto Path = full_path(FileName);
@@ -4163,6 +4768,26 @@ WARNING_POP()
 		SetOpt(Status.f_bfree, TotalFree);
 		SetOpt(Status.f_bavail, UserFree);
 
+		return true;
+	}
+
+	bool get_cluster_size(string_view const Path, DWORD& Size)
+	{
+		struct statvfs Status;
+		if (statvfs(native_path(Path).c_str(), &Status) != 0)
+			return false;
+
+		Size = static_cast<DWORD>(Status.f_frsize);
+		return true;
+	}
+
+	bool get_file_system_id(string_view const Path, unsigned long long& Id)
+	{
+		struct statvfs Status;
+		if (statvfs(native_path(Path).c_str(), &Status) != 0)
+			return false;
+
+		Id = Status.f_fsid;
 		return true;
 	}
 
@@ -6238,6 +6863,679 @@ TEST_CASE("fs.posix.owner")
 	REQUIRE(errno == ENOENT);
 	REQUIRE(!os::fs::get_file_owner(Dir.path(), L"computer"s, Owner));
 	REQUIRE(errno == ENOTSUP);
+}
+
+TEST_CASE("fs.posix.kind")
+{
+	temp_directory const Dir;
+	const auto File = Dir / L"file"sv, Pipe = Dir / L"pipe"sv, Link = Dir / L"link"sv;
+	REQUIRE(create(File));
+	REQUIRE(mkfifo(Dir.native("pipe").c_str(), 0600) == 0);
+	REQUIRE(symlink("pipe", Dir.native("link").c_str()) == 0);
+
+	REQUIRE(os::fs::is_sequential(Pipe));
+	REQUIRE(os::fs::is_sequential(Link));
+	REQUIRE(os::fs::is_sequential(L"/dev/null"sv));
+	REQUIRE(!os::fs::is_sequential(File));
+	REQUIRE(!os::fs::is_sequential(Dir.path()));
+	REQUIRE(!os::fs::is_sequential(Dir / L"missing"sv));
+
+	REQUIRE(os::fs::is_executable(L"/bin/sh"sv));
+	REQUIRE(chmod(Dir.native("file").c_str(), 0600) == 0);
+	REQUIRE(!os::fs::is_executable(File));
+	REQUIRE(chmod(Dir.native("file").c_str(), 0700) == 0);
+	REQUIRE(os::fs::is_executable(File));
+	REQUIRE(!os::fs::is_executable(Dir.path()));
+	REQUIRE(!os::fs::is_executable(Dir / L"missing"sv));
+
+	// As is, not resolved
+	string Target;
+	REQUIRE(os::fs::read_symbolic_link(Link, Target));
+	REQUIRE(Target == L"pipe"sv);
+	REQUIRE(!os::fs::read_symbolic_link(File, Target));
+	REQUIRE(errno == EINVAL);
+
+	DWORD Size{};
+	REQUIRE(os::fs::get_cluster_size(Dir.path(), Size));
+	REQUIRE(Size > 0u);
+	REQUIRE(!os::fs::get_cluster_size(Dir / L"missing"sv, Size));
+
+	unsigned long long Id1{}, Id2{};
+	REQUIRE(os::fs::get_file_system_id(Dir.path(), Id1));
+	REQUIRE(os::fs::get_file_system_id(File, Id2));
+	REQUIRE(Id1 == Id2);
+	REQUIRE(!os::fs::get_file_system_id(Dir / L"missing"sv, Id1));
+
+	os::fs::find_data Data;
+	struct stat Status;
+	REQUIRE(os::fs::get_find_data(File, Data));
+	REQUIRE(stat(Dir.native("file").c_str(), &Status) == 0);
+	REQUIRE(Data.DeviceId == Status.st_dev);
+	REQUIRE(Data.FileId == Status.st_ino);
+}
+
+TEST_CASE("fs.posix.temporary")
+{
+	temp_directory const Dir;
+	const auto Name = Dir / L"file"sv;
+
+	const auto open_with = [&](DWORD const Disposition, DWORD const Flags)
+	{
+		return os::fs::file(Name, GENERIC_READ | GENERIC_WRITE, os::fs::file_share_all, nullptr, Disposition, Flags);
+	};
+
+	{
+		const auto File = open_with(CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY);
+		REQUIRE(File);
+		struct stat Status;
+		REQUIRE(stat(Dir.native("file").c_str(), &Status) == 0);
+		REQUIRE((Status.st_mode & 07777) == 0600u);
+	}
+
+	// Someone else's file must not be deleted
+	REQUIRE(!open_with(CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE));
+	REQUIRE(errno == EEXIST);
+	REQUIRE(!open_with(OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE));
+	REQUIRE(errno == ENOTSUP);
+	REQUIRE(os::fs::is_file(Name));
+	REQUIRE(os::fs::delete_file(Name));
+
+	const auto File = open_with(CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE);
+	REQUIRE(File);
+	REQUIRE(names(Dir / L"*"sv).empty());
+	REQUIRE(File.Write("data", 4));
+	unsigned long long Size{};
+	REQUIRE(File.GetSize(Size));
+	REQUIRE(Size == 4u);
+}
+
+TEST_CASE("fs.posix.replace_file")
+{
+	temp_directory const Dir;
+	const auto Old = Dir / L"old"sv, New = Dir / L"new"sv, Backup = Dir / L"backup"sv;
+
+	REQUIRE(create(Old, "old"));
+	REQUIRE(chmod(Dir.native("old").c_str(), 0640) == 0);
+	REQUIRE(create(New, "new"));
+	REQUIRE(os::fs::can_replace_file(Old));
+
+	REQUIRE(os::fs::replace_file(Old, New, {}));
+	REQUIRE(contents(Old) == "new");
+	REQUIRE(names(Dir / L"*"sv) == std::set{ L"old"s });
+
+	struct stat Status;
+	REQUIRE(stat(Dir.native("old").c_str(), &Status) == 0);
+	REQUIRE((Status.st_mode & 07777) == 0640u);
+
+	// The previous backup is replaced too
+	REQUIRE(create(Backup, "ancient"));
+	REQUIRE(create(New, "newer"));
+	REQUIRE(os::fs::replace_file(Old, New, Backup));
+	REQUIRE(contents(Old) == "newer");
+	REQUIRE(contents(Backup) == "new");
+	REQUIRE(names(Dir / L"*"sv) == std::set{ L"old"s, L"backup"s });
+
+	// Nothing is touched on failure
+	REQUIRE(create(New, "newest"));
+	REQUIRE(mkdir(Dir.native("directory").c_str(), 0700) == 0);
+	REQUIRE(!os::fs::replace_file(Old, New, Dir / L"directory"sv));
+	REQUIRE(!os::fs::replace_file(Old, Dir / L"missing"sv, Backup));
+	REQUIRE(!os::fs::replace_file(Dir / L"missing"sv, New, Backup));
+	REQUIRE(!os::fs::replace_file(Old, Old, Backup));
+	REQUIRE(contents(Old) == "newer");
+	REQUIRE(contents(New) == "newest");
+	REQUIRE(contents(Backup) == "new");
+	REQUIRE(names(Dir / L"*"sv) == std::set{ L"old"s, L"new"s, L"backup"s, L"directory"s });
+
+	// Neither the link nor the pipe is a file that can be replaced
+	REQUIRE(symlink("old", Dir.native("link").c_str()) == 0);
+	REQUIRE(mkfifo(Dir.native("pipe").c_str(), 0600) == 0);
+	for (const auto& i: { L"link"sv, L"pipe"sv, L"directory"sv, L"missing"sv })
+	{
+		REQUIRE(!os::fs::can_replace_file(Dir / i));
+		REQUIRE(!os::fs::replace_file(Dir / i, New, {}));
+	}
+	REQUIRE(std::filesystem::is_symlink(Dir.native("link")));
+	REQUIRE(contents(Old) == "newer");
+	REQUIRE(contents(New) == "newest");
+}
+
+TEST_CASE("fs.posix.replace_file.backup_alias")
+{
+	temp_directory const Dir;
+	REQUIRE(mkdir(Dir.native("directory").c_str(), 0700) == 0);
+
+	const auto Old = Dir / L"old"sv, New = Dir / L"new"sv;
+	REQUIRE(create(Old, "old"));
+	REQUIRE(create(New, "new"));
+	REQUIRE(chmod(Dir.native("old").c_str(), 0640) == 0);
+	REQUIRE(chmod(Dir.native("new").c_str(), 0600) == 0);
+
+	const auto check = [&](string_view const Backup)
+	{
+		const auto Names = names(Dir / L"*"sv);
+
+		REQUIRE(!os::fs::replace_file(Old, New, Backup));
+		REQUIRE(errno == EINVAL);
+
+		REQUIRE(contents(Old) == "old");
+		REQUIRE(contents(New) == "new");
+		REQUIRE(names(Dir / L"*"sv) == Names);
+
+		// The check is before any changes
+		struct stat Status;
+		REQUIRE(stat(Dir.native("new").c_str(), &Status) == 0);
+		REQUIRE((Status.st_mode & 07777) == 0600u);
+	};
+
+	check(New);
+	check(Old);
+	check(Dir / L"./new"sv);
+	check(Dir / L"./old"sv);
+	check(Dir / L"directory/../new"sv);
+	check(Dir / L"directory/../old"sv);
+
+	// The same directory
+	REQUIRE(symlink(".", Dir.native("same").c_str()) == 0);
+	check(Dir / L"same/new"sv);
+	check(Dir / L"same/old"sv);
+
+	// Links to the files
+	REQUIRE(symlink("new", Dir.native("new_link").c_str()) == 0);
+	REQUIRE(symlink("old", Dir.native("old_link").c_str()) == 0);
+	check(Dir / L"new_link"sv);
+	check(Dir / L"old_link"sv);
+
+	REQUIRE(link(Dir.native("old").c_str(), Dir.native("old_hard").c_str()) == 0);
+	check(Dir / L"old_hard"sv);
+	REQUIRE(unlink(Dir.native("old_hard").c_str()) == 0);
+
+	// The replacement is known under other names, whether it is the backup or not
+	REQUIRE(link(Dir.native("new").c_str(), Dir.native("new_hard").c_str()) == 0);
+	check(Dir / L"new_hard"sv);
+	check(Dir / L"backup"sv);
+	check({});
+	REQUIRE(unlink(Dir.native("new_hard").c_str()) == 0);
+
+	// Not a name at all, it must not be taken for "no backup"
+	check(L"a\0b"sv);
+
+	REQUIRE(mkfifo(Dir.native("pipe").c_str(), 0600) == 0);
+	check(Dir / L"pipe"sv);
+
+	// Relative names
+	const auto Current = os::fs::get_current_directory();
+	REQUIRE(os::fs::set_current_directory(Dir.path()));
+	SCOPE_EXIT{ (void)os::fs::set_current_directory(Current); };
+	REQUIRE(!os::fs::replace_file(L"old"sv, L"new"sv, L"new"sv));
+	REQUIRE(!os::fs::replace_file(L"old"sv, L"new"sv, L"./new"sv));
+	REQUIRE(!os::fs::replace_file(L"./old"sv, L"new"sv, L"old"sv));
+	REQUIRE(contents(Old) == "old");
+	REQUIRE(contents(New) == "new");
+
+	// Nothing wrong with this one
+	REQUIRE(os::fs::replace_file(L"old"sv, L"new"sv, L"old.bak"sv));
+	REQUIRE(contents(Old) == "new");
+	REQUIRE(contents(Dir / L"old.bak"sv) == "old");
+
+	// The backup must not be the same file, otherwise the next direct write would destroy it
+	struct stat Status;
+	REQUIRE(stat(Dir.native("old").c_str(), &Status) == 0);
+	REQUIRE(Status.st_nlink == 1u);
+}
+
+TEST_CASE("fs.posix.replace_file.failures")
+{
+	static std::set<int> FailedSteps;
+	static int StepsCount;
+
+	static const auto is_failed = []
+	{
+		if (!FailedSteps.contains(StepsCount++))
+			return false;
+
+		errno = EIO;
+		return true;
+	};
+
+	using operations = os::fs::replace_operations;
+	static const operations System;
+
+	operations Exchange;
+	Exchange.Link = [](const char* const From, const char* const To){ return is_failed()? -1 : System.Link(From, To); };
+	Exchange.Move = [](const char* const From, const char* const To){ return is_failed()? -1 : System.Move(From, To); };
+	Exchange.Rename = [](const char* const From, const char* const To){ return is_failed()? -1 : System.Rename(From, To); };
+
+	auto Links = Exchange;
+	Links.Exchange = [](const char*, const char*){ errno = EINVAL; return -1; };
+
+	auto Renames = Links;
+	Renames.Link = [](const char*, const char*){ errno = EPERM; return -1; };
+
+	const struct
+	{
+		operations Operations;
+		std::set<int> FailedSteps;
+		bool Result;
+		std::string_view Old, New, Backup;
+	}
+	Tests[]
+	{
+		{ Exchange, {},        true,  "new"sv, {},       "old"sv },
+		{ Exchange, { 0 },     false, "old"sv, "new"sv,  "ancient"sv },
+
+		{ Links,    {},        true,  "new"sv, {},       "old"sv },
+		{ Links,    { 0 },     false, "old"sv, "new"sv,  "ancient"sv },
+		{ Links,    { 1 },     false, "old"sv, "new"sv,  "ancient"sv },
+		{ Links,    { 2 },     false, "old"sv, "new"sv,  "ancient"sv },
+		// The previous file cannot be returned, so it stays in the temporary one
+		{ Links,    { 2, 3 },  false, "new"sv, {},       "ancient"sv },
+		{ Links,    { 2, 4 },  false, "new"sv, {},       "ancient"sv },
+
+		{ Renames,  {},        true,  "new"sv, {},       "old"sv },
+		{ Renames,  { 0 },     false, "old"sv, "new"sv,  "ancient"sv },
+		{ Renames,  { 1 },     false, "old"sv, "new"sv,  "ancient"sv },
+		{ Renames,  { 2 },     false, "old"sv, "new"sv,  "ancient"sv },
+		// Same
+		{ Renames,  { 2, 3 },  false, "new"sv, {},       "ancient"sv },
+		{ Renames,  { 2, 4 },  false, "new"sv, {},       "ancient"sv },
+		{ Renames,  { 1, 2 },  false, {},      "new"sv,  "ancient"sv },
+		{ Renames,  { 2, 4, 5 }, false, {},    "new"sv,  "ancient"sv },
+	};
+
+	for (const auto& i: Tests)
+	{
+		CAPTURE(&i - Tests);
+
+		temp_directory const Dir;
+		REQUIRE(create(Dir / L"old"sv, "old"));
+		REQUIRE(create(Dir / L"new"sv, "new"));
+		REQUIRE(create(Dir / L"backup"sv, "ancient"));
+
+		struct stat PreviousStatus, NewStatus;
+		REQUIRE(stat(Dir.native("old").c_str(), &PreviousStatus) == 0);
+		REQUIRE(stat(Dir.native("new").c_str(), &NewStatus) == 0);
+
+		FailedSteps = i.FailedSteps;
+		StepsCount = 0;
+		REQUIRE(os::fs::replace_with_backup(Dir.native("old"), Dir.native("new"), Dir.native("backup"), PreviousStatus, NewStatus, i.Operations) == i.Result);
+		if (!i.Result)
+			REQUIRE(errno == EIO);
+
+		auto Names = names(Dir / L"*"sv);
+
+		const auto check = [&](string_view const Name, std::string_view const Data)
+		{
+			REQUIRE(Names.erase(string(Name)) == !Data.empty());
+			if (!Data.empty())
+				REQUIRE(contents(Dir / Name) == Data);
+		};
+
+		check(L"old"sv, i.Old);
+		check(L"new"sv, i.New);
+		check(L"backup"sv, i.Backup);
+
+		if (i.Old == "old"sv || i.Backup == "old"sv)
+		{
+			REQUIRE(Names.empty());
+		}
+		else
+		{
+			REQUIRE(Names.size() == 1u);
+			REQUIRE(contents(Dir / *Names.begin()) == "old");
+		}
+	}
+
+	// Someone else has replaced the file at the last moment
+	for (const auto& i: { Exchange, Links, Renames })
+	{
+		temp_directory const Dir;
+		REQUIRE(create(Dir / L"old"sv, "old"));
+		REQUIRE(create(Dir / L"new"sv, "new"));
+		REQUIRE(create(Dir / L"backup"sv, "ancient"));
+		REQUIRE(create(Dir / L"other"sv, "other"));
+
+		struct stat PreviousStatus, NewStatus;
+		REQUIRE(stat(Dir.native("old").c_str(), &PreviousStatus) == 0);
+		REQUIRE(stat(Dir.native("new").c_str(), &NewStatus) == 0);
+
+		// Keep the inode number
+		REQUIRE(rename(Dir.native("old").c_str(), Dir.native("moved").c_str()) == 0);
+		REQUIRE(rename(Dir.native("other").c_str(), Dir.native("old").c_str()) == 0);
+
+		FailedSteps.clear();
+		StepsCount = 0;
+		REQUIRE(!os::fs::replace_with_backup(Dir.native("old"), Dir.native("new"), Dir.native("backup"), PreviousStatus, NewStatus, i));
+		REQUIRE(errno == EBUSY);
+		REQUIRE(contents(Dir / L"old"sv) == "other");
+		REQUIRE(contents(Dir / L"new"sv) == "new");
+		REQUIRE(contents(Dir / L"backup"sv) == "ancient");
+		REQUIRE(names(Dir / L"*"sv) == std::set{ L"old"s, L"new"s, L"backup"s, L"moved"s });
+	}
+}
+
+TEST_CASE("fs.posix.replace_file.fallback")
+{
+	using operations = os::fs::replace_operations;
+	static const operations System;
+	static int Count, LinkError, MoveError;
+	static std::string Old, New, Backup, Other, Taken;
+
+	temp_directory const Dir;
+	Old = Dir.native("old");
+	New = Dir.native("new");
+	Backup = Dir.native("backup");
+	Other = Dir.native("other");
+	Taken.clear();
+	Count = 0;
+
+	REQUIRE(create(Dir / L"old"sv, "old"));
+	REQUIRE(create(Dir / L"new"sv, "new"));
+	REQUIRE(create(Dir / L"backup"sv, "ancient"));
+	REQUIRE(create(Dir / L"other"sv, "other"));
+
+	struct stat PreviousStatus, NewStatus;
+	REQUIRE(stat(Old.c_str(), &PreviousStatus) == 0);
+	REQUIRE(stat(New.c_str(), &NewStatus) == 0);
+
+	const auto replace = [&](operations const& Operations)
+	{
+		return os::fs::replace_with_backup(Old, New, Backup, PreviousStatus, NewStatus, Operations);
+	};
+
+	const auto is_intact = [&]
+	{
+		return
+			contents(Dir / L"old"sv) == "old" &&
+			contents(Dir / L"new"sv) == "new" &&
+			contents(Dir / L"backup"sv) == "ancient" &&
+			contents(Dir / L"other"sv) == "other" &&
+			names(Dir / L"*"sv).size() == 4;
+	};
+
+	// The only one that is not old, new or backup
+	const auto temporary = [&]
+	{
+		auto Names = names(Dir / L"*"sv);
+		for (const auto& i: { L"old"s, L"new"s, L"backup"s, L"other"s })
+			Names.erase(i);
+
+		REQUIRE(Names.size() == 1u);
+		return contents(Dir / *Names.begin());
+	};
+
+	operations Operations;
+	Operations.Exchange = [](const char*, const char*){ errno = EINVAL; return -1; };
+
+	SECTION("persistent errors")
+	{
+		Operations.Link = [](const char*, const char*){ ++Count; errno = LinkError; return -1; };
+		Operations.Move = [](const char*, const char*){ ++Count; errno = MoveError; return -1; };
+
+		static const struct
+		{
+			int LinkError, MoveError, Result, Count;
+		}
+		Tests[]
+		{
+			{ ENAMETOOLONG, 0,            ENAMETOOLONG, 1 },
+			{ EACCES,       0,            EACCES,       1 },
+			{ EROFS,        0,            EROFS,        1 },
+			{ EPERM,        ENAMETOOLONG, ENAMETOOLONG, 2 },
+			{ EPERM,        EACCES,       EACCES,       2 },
+			// Neither links nor RENAME_NOREPLACE
+			{ EPERM,        EINVAL,       ENOTSUP,      2 },
+			{ ENOTSUP,      ENOSYS,       ENOTSUP,      2 },
+			// All the names are taken
+			{ EEXIST,       0,            EEXIST,       100 },
+			{ EPERM,        EEXIST,       EEXIST,       200 },
+		};
+
+		for (const auto& i: Tests)
+		{
+			CAPTURE(&i - Tests);
+			LinkError = i.LinkError;
+			MoveError = i.MoveError;
+			Count = 0;
+			REQUIRE(!replace(Operations));
+			REQUIRE(errno == i.Result);
+			REQUIRE(Count == i.Count);
+			REQUIRE(is_intact());
+		}
+	}
+
+	SECTION("the temporary name is taken")
+	{
+		// Created by someone else at the last moment
+		static const auto take = [](const char* const Name)
+		{
+			if (Taken.empty())
+			{
+				Taken = Name;
+				(void)System.Link(Other.c_str(), Name);
+			}
+		};
+
+		const auto check = [&]
+		{
+			REQUIRE(replace(Operations));
+			REQUIRE(contents(Dir / L"old"sv) == "new");
+			REQUIRE(contents(Dir / L"backup"sv) == "old");
+			REQUIRE(contents(os::fs::from_native(Taken)) == "other");
+			REQUIRE(temporary() == "other");
+		};
+
+		SECTION("links")
+		{
+			Operations.Link = [](const char* const From, const char* const To){ take(To); return System.Link(From, To); };
+			check();
+		}
+
+		SECTION("no links")
+		{
+			Operations.Link = [](const char*, const char*){ errno = EPERM; return -1; };
+			Operations.Move = [](const char* const From, const char* const To){ take(To); return System.Move(From, To); };
+			check();
+		}
+	}
+
+	SECTION("the file is replaced after it has been set aside")
+	{
+		const auto check = [&]
+		{
+			REQUIRE(!replace(Operations));
+			REQUIRE(errno == EBUSY);
+			REQUIRE(contents(Dir / L"old"sv) == "other");
+			REQUIRE(contents(Dir / L"new"sv) == "new");
+			REQUIRE(contents(Dir / L"backup"sv) == "ancient");
+			REQUIRE(temporary() == "old");
+		};
+
+		SECTION("links")
+		{
+			Operations.Link = [](const char* const From, const char* const To)
+			{
+				const auto Result = System.Link(From, To);
+				if (!Count++)
+					(void)rename(Other.c_str(), Old.c_str());
+				return Result;
+			};
+			check();
+		}
+
+		SECTION("no links")
+		{
+			Operations.Link = [](const char*, const char*){ errno = EPERM; return -1; };
+			Operations.Move = [](const char* const From, const char* const To)
+			{
+				const auto Result = System.Move(From, To);
+				if (!Count++)
+					(void)rename(Other.c_str(), Old.c_str());
+				return Result;
+			};
+			check();
+		}
+	}
+
+	SECTION("the file is replaced again before the rollback")
+	{
+		Operations.Rename = [](const char* const From, const char* const To)
+		{
+			if (To != Backup)
+				return System.Rename(From, To);
+
+			(void)rename(Other.c_str(), Old.c_str());
+			errno = EIO;
+			return -1;
+		};
+
+		const auto check = [&]
+		{
+			REQUIRE(!replace(Operations));
+			REQUIRE(errno == EIO);
+			REQUIRE(contents(Dir / L"old"sv) == "other");
+			REQUIRE(contents(Dir / L"backup"sv) == "ancient");
+			REQUIRE(temporary() == "old");
+		};
+
+		SECTION("links")
+		{
+			check();
+		}
+
+		SECTION("no links")
+		{
+			Operations.Link = [](const char*, const char*){ errno = EPERM; return -1; };
+			check();
+		}
+	}
+
+	SECTION("the backup becomes an alias")
+	{
+		// Of the new file, when everything else is already checked
+		static const auto make_alias = []
+		{
+			if (!Count++)
+			{
+				unlink(Backup.c_str());
+				(void)System.Link(New.c_str(), Backup.c_str());
+			}
+		};
+
+		const auto check = [&]
+		{
+			REQUIRE(!replace(Operations));
+			REQUIRE(errno == EINVAL);
+			REQUIRE(contents(Dir / L"old"sv) == "old");
+			REQUIRE(contents(Dir / L"new"sv) == "new");
+			REQUIRE(contents(Dir / L"backup"sv) == "new");
+			REQUIRE(names(Dir / L"*"sv).size() == 4u);
+		};
+
+		SECTION("exchange")
+		{
+			Operations.Exchange = [](const char* const From, const char* const To){ make_alias(); return System.Exchange(From, To); };
+			check();
+		}
+
+		SECTION("links")
+		{
+			Operations.Link = [](const char* const From, const char* const To){ make_alias(); return System.Link(From, To); };
+			check();
+		}
+
+		SECTION("no links")
+		{
+			Operations.Link = [](const char*, const char*){ make_alias(); errno = EPERM; return -1; };
+			check();
+		}
+	}
+}
+
+TEST_CASE("fs.posix.trash")
+{
+	temp_directory const Dir;
+
+	// Never the real one
+	const auto Previous = getenv("XDG_DATA_HOME");
+	const auto PreviousValue = Previous? std::optional<std::string>(Previous) : std::nullopt;
+	REQUIRE(setenv("XDG_DATA_HOME", Dir.native("data").c_str(), 1) == 0);
+	SCOPE_EXIT
+	{
+		if (PreviousValue)
+			setenv("XDG_DATA_HOME", PreviousValue->c_str(), 1);
+		else
+			unsetenv("XDG_DATA_HOME");
+	};
+
+	const auto Files = Dir / L"data/Trash/files/"sv, Info = Dir / L"data/Trash/info/"sv;
+	const auto Name = L"a b%\x142"sv;
+
+	REQUIRE(create(Dir / Name, "1"));
+	REQUIRE(os::fs::move_to_recycle_bin(Dir / Name));
+	REQUIRE(!os::fs::exists(Dir / Name));
+	REQUIRE(contents(Files + Name) == "1");
+
+	string RealDir;
+	REQUIRE(os::fs::get_real_path(Dir.path(), RealDir));
+	const auto InfoData = contents(Info + Name + L".trashinfo"sv);
+	const auto Prefix = "[Trash Info]\nPath=" + os::fs::encode_trash_path(os::fs::to_native(RealDir)) + "/a%20b%25%C5%82\nDeletionDate=";
+	REQUIRE(InfoData.starts_with(Prefix));
+	REQUIRE(InfoData.size() == Prefix.size() + "2000-01-01T00:00:00\n"sv.size());
+
+	struct stat Status;
+	REQUIRE(stat(Dir.native("data/Trash").c_str(), &Status) == 0);
+	REQUIRE((Status.st_mode & 07777) == 0700u);
+
+	// The same name again
+	REQUIRE(create(Dir / Name, "2"));
+	REQUIRE(os::fs::move_to_recycle_bin(Dir / Name));
+	REQUIRE(contents(Files + Name) == "1");
+	REQUIRE(contents(Files + Name + L".2"sv) == "2");
+	REQUIRE(names(Info + L"*"sv).size() == 2u);
+
+	// The link, not the target
+	REQUIRE(mkdir(Dir.native("directory").c_str(), 0700) == 0);
+	REQUIRE(create(Dir / L"directory/file"sv, "3"));
+	REQUIRE(symlink(Dir.native("directory").c_str(), Dir.native("link").c_str()) == 0);
+	REQUIRE(os::fs::move_to_recycle_bin(Dir / L"link"sv));
+	REQUIRE(std::filesystem::is_symlink(Dir.native("data/Trash/files/link")));
+	REQUIRE(contents(Dir / L"directory/file"sv) == "3");
+
+	// Everything at once
+	REQUIRE(os::fs::move_to_recycle_bin(Dir / L"directory/"sv));
+	REQUIRE(!os::fs::exists(Dir / L"directory"sv));
+	REQUIRE(contents(Files + L"directory/file"sv) == "3");
+
+	// The trash cannot be moved to itself, nor anything from it
+	for (const auto& i: { Files + Name, Dir / L"data/Trash"sv, Dir / L"data"sv })
+	{
+		const os::fs::trash_directory Trash{ os::fs::to_native(RealDir) + "/data/Trash", {} };
+		os::fs::trash_object Object;
+		REQUIRE(os::fs::get_trash_object(i, Object));
+		REQUIRE(!os::fs::is_trash_usable(Object, Trash));
+	}
+
+	REQUIRE(!os::fs::move_to_recycle_bin(Dir / L"missing"sv));
+	REQUIRE(errno == ENOENT);
+	REQUIRE(names(Info + L"*"sv).size() == 4u);
+
+	// On other file systems the paths are relative to the top directory
+	REQUIRE(mkdir(Dir.native("top").c_str(), 0700) == 0);
+	REQUIRE(create(Dir / L"top/file"sv, "4"));
+	const auto Top = os::fs::to_native(RealDir) + "/top";
+	os::fs::trash_object Object;
+	REQUIRE(os::fs::get_trash_object(Dir / L"top/file"sv, Object));
+	REQUIRE(os::fs::move_to_trash(Object, { Top + "/.Trash-1", Top }));
+	REQUIRE(contents(Dir / L"top/.Trash-1/files/file"sv) == "4");
+	REQUIRE(contents(Dir / L"top/.Trash-1/info/file.trashinfo"sv).starts_with("[Trash Info]\nPath=file\n"));
+
+	// A planted link instead of the trash
+	REQUIRE(create(Dir / L"top/file"sv, "5"));
+	REQUIRE(symlink(Dir.native("data").c_str(),Dir.native("top/.Trash-2").c_str()) == 0);
+	REQUIRE(!os::fs::is_trash_usable(Object, { Top + "/.Trash-2", Top }));
+	REQUIRE(!os::fs::move_to_trash(Object, { Top + "/.Trash-2", Top }));
+	REQUIRE(contents(Dir / L"top/file"sv) == "5");
 }
 #endif
 #endif

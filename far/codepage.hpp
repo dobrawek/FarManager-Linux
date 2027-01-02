@@ -63,6 +63,11 @@ namespace encoding::codepage
 	[[nodiscard]] uintptr_t real_oem();
 
 	[[nodiscard]] uintptr_t normalise(uintptr_t Codepage);
+
+#ifndef _WIN32
+	// The name of the codepage for iconv_open, nullptr if it is not known
+	[[nodiscard]] char const* iconv_name(uintptr_t Codepage);
+#endif
 }
 
 // TODO: namespace

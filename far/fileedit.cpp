@@ -1437,6 +1437,24 @@ bool FileEditor::ProcessQuitKey(bool const NeedSave, bool ConfirmSave, bool cons
 	return true;
 }
 
+static bool is_file_not_found(os::error_state const& ErrorState)
+{
+#ifdef _WIN32
+	return ErrorState.Win32Error == ERROR_FILE_NOT_FOUND || ErrorState.Win32Error == ERROR_PATH_NOT_FOUND;
+#else
+	return ErrorState.Win32Error == ENOENT || ErrorState.Win32Error == ENOTDIR;
+#endif
+}
+
+static void set_open_cancelled()
+{
+#ifdef _WIN32
+	SetLastError(ERROR_OPEN_FAILED); //????
+#else
+	errno = ECANCELED;
+#endif
+}
+
 bool FileEditor::LoadFile(const string_view Name, int& UserBreak, error_state_ex& ErrorState)
 {
 	try
@@ -1447,11 +1465,24 @@ bool FileEditor::LoadFile(const string_view Name, int& UserBreak, error_state_ex
 
 	EditorPosCache pc;
 	UserBreak = 0;
+
+#ifndef _WIN32
+	// Opening a pipe waits for the other side, reading takes the data from whoever it is for
+	if (os::fs::is_sequential(Name))
+	{
+		errno = ENOTSUP;
+		ErrorState = os::last_error();
+		UserBreak = -1;
+		m_Flags.Set(FFILEEDIT_OPENFAILED);
+		return false;
+	}
+#endif
+
 	os::fs::file EditFile(Name, FILE_READ_DATA, os::fs::file_share_read | (Global->Opt->EdOpt.EditOpenedForWrite? FILE_SHARE_WRITE : 0), nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN);
 	if(!EditFile)
 	{
 		ErrorState = os::last_error();
-		if ((ErrorState.Win32Error != ERROR_FILE_NOT_FOUND) && (ErrorState.Win32Error != ERROR_PATH_NOT_FOUND))
+		if (!is_file_not_found(ErrorState))
 		{
 			UserBreak = -1;
 			m_Flags.Set(FFILEEDIT_OPENFAILED);
@@ -1480,7 +1511,7 @@ bool FileEditor::LoadFile(const string_view Name, int& UserBreak, error_state_ex
 					{}, &EditorFileLongId) != message_result::first_button)
 				{
 					EditFile.Close();
-					SetLastError(ERROR_OPEN_FAILED); //????
+					set_open_cancelled();
 					ErrorState = os::last_error();
 					UserBreak=1;
 					m_Flags.Set(FFILEEDIT_OPENFAILED);
@@ -1501,7 +1532,7 @@ bool FileEditor::LoadFile(const string_view Name, int& UserBreak, error_state_ex
 				{}, &EditorFileGetSizeErrorId) != message_result::first_button)
 			{
 				EditFile.Close();
-				SetLastError(ERROR_OPEN_FAILED); //????
+				set_open_cancelled();
 				ErrorState = os::last_error();
 				UserBreak=1;
 				m_Flags.Set(FFILEEDIT_OPENFAILED);
@@ -1582,7 +1613,7 @@ bool FileEditor::LoadFile(const string_view Name, int& UserBreak, error_state_ex
 				if (BadCodepageDialog(true, cp, bytes{ ErrorBytes }) == badcp_action::cancel)
 				{
 					EditFile.Close();
-					SetLastError(ERROR_OPEN_FAILED); //????
+					set_open_cancelled();
 					ErrorState = os::last_error();
 					UserBreak = 1;
 					m_Flags.Set(FFILEEDIT_OPENFAILED);
@@ -1688,7 +1719,11 @@ bool FileEditor::LoadFile(const string_view Name, int& UserBreak, error_state_ex
 		// TODO: better diagnostics
 		m_editor->FreeAllocatedData();
 		m_Flags.Set(FFILEEDIT_OPENFAILED);
+#ifdef _WIN32
 		SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+#else
+		errno = ENOMEM;
+#endif
 		ErrorState = os::last_error();
 		LOGERROR(L"{}"sv, ErrorState);
 		return false;
@@ -1757,7 +1792,7 @@ int FileEditor::SaveFile(const string_view Name, bool bSaveAs, error_state_ex& E
 	const auto FileAttr = os::fs::get_file_attributes(Name);
 	if (FileAttr != INVALID_FILE_ATTRIBUTES)
 	{
-		if (os::fs::find_data FInfo; equal_icase(Name, FileInfo.FileName) && os::fs::get_find_data(Name, FInfo))
+		if (os::fs::find_data FInfo; equal_paths(Name, FileInfo.FileName) && os::fs::get_find_data(Name, FInfo))
 		{
 				if (FileInfo.LastWriteTime != FInfo.LastWriteTime || FInfo.FileSize != FileInfo.FileSize)
 				{
@@ -1994,7 +2029,7 @@ bool FileEditor::SaveAction(bool const SaveAsIntention)
 
 		if (SaveAs)
 		{
-			auto strSaveAsName = equal_icase(ParentDirectory, os::fs::get_current_directory())?
+			auto strSaveAsName = equal_paths(ParentDirectory, os::fs::get_current_directory())?
 				strFileName :
 				strFullFileName;
 
@@ -2765,7 +2800,7 @@ bool FileEditor::SetCodePage(uintptr_t codepage)
 
 bool FileEditor::DoNotOverwrite(const string_view FullSaveAsName, const string_view SaveAsName)
 {
-	if (!m_Flags.Check(FFILEEDIT_EPHEMERAL) && equal_icase(FullSaveAsName, strFullFileName))
+	if (!m_Flags.Check(FFILEEDIT_EPHEMERAL) && equal_paths(FullSaveAsName, strFullFileName))
 		return false;
 
 	if (!os::fs::exists(FullSaveAsName))

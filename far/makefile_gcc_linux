@@ -56,6 +56,13 @@ CPPFLAGS := $(subst -D _wassert=far_assert,,$(filter-out -Wa$(comma)-mbig-obj,$(
 # Show all the remaining errors, not only the first one
 CPPFLAGS += -Wno-fatal-errors -MMD -MP
 
+# logind, see platform.cpp
+CPPFLAGS += $(shell pkg-config --cflags libsystemd)
+NATIVE_LIBS := $(shell pkg-config --libs libsystemd)
+ifeq (,$(NATIVE_LIBS))
+$(error libsystemd is not found. Install its development files, e.g. libsystemd-dev, and pkg-config)
+endif
+
 # The tests are linked only with the code they use, see TEST_SRCS
 CPPFLAGS += -ffunction-sections -fdata-sections
 
@@ -128,6 +135,8 @@ READY_SRCS = \
 	char_width.cpp \
 	clipboard.cpp \
 	cmdline.cpp \
+	codepage.cpp \
+	codepage_selection.cpp \
 	color_picker.cpp \
 	color_picker_256.cpp \
 	colormix.cpp \
@@ -137,27 +146,35 @@ READY_SRCS = \
 	console.cpp \
 	console_session.cpp \
 	constitle.cpp \
+	copy_progress.cpp \
 	ctrlobj.cpp \
 	cvtname.cpp \
 	datetime.cpp \
+	delete.cpp \
 	desktop.cpp \
 	dialog.cpp \
+	dirinfo.cpp \
 	dirmix.cpp \
 	diskmenu.cpp \
 	dizlist.cpp \
 	dlgedit.cpp \
 	drivemix.cpp \
 	edit.cpp \
+	editcontrol.cpp \
+	editor.cpp \
 	encoding.cpp \
 	eol.cpp \
 	FarDlgBuilder.cpp \
 	farversion.cpp \
 	fastfind.cpp \
+	file_io.cpp \
+	fileedit.cpp \
 	filefilter.cpp \
 	filefilterparams.cpp \
 	filelist.cpp \
 	filemasks.cpp \
 	filepanels.cpp \
+	filestr.cpp \
 	filetype.cpp \
 	fileview.cpp \
 	flink.cpp \
@@ -183,6 +200,7 @@ READY_SRCS = \
 	map_file.cpp \
 	menubar.cpp \
 	message.cpp \
+	mix.cpp \
 	mkdir.cpp \
 	modal.cpp \
 	namelist.cpp \
@@ -204,6 +222,7 @@ READY_SRCS = \
 	preservelongname.cpp \
 	preservestyle.cpp \
 	processname.cpp \
+	qview.cpp \
 	refreshwindowmanager.cpp \
 	savescr.cpp \
 	scantree.cpp \
@@ -213,13 +232,16 @@ READY_SRCS = \
 	setcolor.cpp \
 	shortcuts.cpp \
 	sqlitedb.cpp \
+	stddlg.cpp \
 	string_sort.cpp \
 	string_utils.cpp \
 	strmix.cpp \
 	tinyxml.cpp \
+	treelist.cpp \
 	tvar.cpp \
 	uchardet.cpp \
 	usermenu.cpp \
+	viewer.cpp \
 	vmenu.cpp \
 	vmenu2.cpp \
 	window.cpp \
@@ -237,6 +259,7 @@ check: $(patsubst %.cpp,$(OBJDIR)%.o,$(READY_SRCS))
 # --gc-sections drops the functions that are not used by the tests and depend on the units that are not ported yet.
 # If a test does need something like that, it is a linker error.
 TEST_SRCS = \
+	codepage.cpp \
 	console.cpp \
 	cvtname.cpp \
 	dirmix.cpp \
@@ -244,7 +267,9 @@ TEST_SRCS = \
 	drivemix.cpp \
 	edit.cpp \
 	encoding.cpp \
+	eol.cpp \
 	filepanels.cpp \
+	filestr.cpp \
 	flink.cpp \
 	keyboard.cpp \
 	network.cpp \
@@ -286,7 +311,7 @@ $(TEST_RUNNER).o: CPPFLAGS += -masm=att
 
 $(TEST_RUNNER): $(TEST_OBJS)
 	@echo Linking $@
-	$(CXX) -m$(DIRBIT) -o $@ $^ -Xlinker --gc-sections
+	$(CXX) -m$(DIRBIT) -o $@ $^ -Xlinker --gc-sections $(NATIVE_LIBS)
 
 # All the temporary files stay in the output directory
 .PHONY: test

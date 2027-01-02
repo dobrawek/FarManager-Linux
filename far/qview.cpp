@@ -63,7 +63,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // Platform:
 #include "platform.hpp"
+#ifdef _WIN32
 #include "platform.com.hpp"
+#endif
 #include "platform.fs.hpp"
 
 // Common:
@@ -440,7 +442,10 @@ void QuickView::ShowFile(string_view const FileName, const UserDataItem* const U
 	}
 	else
 	{
+#ifdef _WIN32
+		// In POSIX there is no shell to ask, so the type is not shown
 		strCurFileType = os::com::get_shell_filetype_description(strCurFileName);
+#endif
 
 		if (!strCurFileName.empty())
 		{

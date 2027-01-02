@@ -115,18 +115,25 @@ string MakeTemp(string_view Prefix, bool const WithTempPath, string_view const U
 
 	AddEndSlash(strPath);
 
+#ifdef _WIN32
 	const wchar_t_ptr_n<os::default_buffer_size> Buffer(Prefix.size() + strPath.size() + 13);
+#endif
 
-	auto Unique = 23 * GetCurrentProcessId() + s_shift;
+	auto Unique = 23 * os::get_current_process_id() + s_shift;
 	const auto UniqueCopy = Unique? Unique : 1;
 	s_shift = (s_shift + 1) % 23;
 
+#ifdef _WIN32
 	const null_terminated PrefixStr(Prefix);
+#endif
 
-	bool UseSystemFunction = true;
+	[[maybe_unused]] bool UseSystemFunction = true;
 
 	const auto Generator = [&]
 	{
+#ifndef _WIN32
+		return path::join(strPath, concat(Prefix, to_hex_wstring(Unique), L".tmp"sv));
+#else
 		if (!UseSystemFunction || !GetTempFileName(strPath.c_str(), PrefixStr.c_str(), Unique, Buffer.data()))
 		{
 			// GetTempFileName uses only the last 16 bits of Unique.
@@ -136,6 +143,7 @@ string MakeTemp(string_view Prefix, bool const WithTempPath, string_view const U
 		}
 
 		return string(Buffer.data());
+#endif
 	};
 
 	for (;;)
@@ -370,6 +378,8 @@ SetAutocomplete::~SetAutocomplete()
 	edit->SetAutocomplete(OldState);
 }
 
+#ifdef _WIN32
+// In POSIX there is nothing to reload from: the environment is only inherited. Any attempt to use it is a linker error.
 void ReloadEnvironment()
 {
 	std::unordered_map<string_view, string> PreservedVariables;
@@ -398,6 +408,7 @@ void ReloadEnvironment()
 		os::env::set(Name, Value);
 	}
 }
+#endif
 
 string version_to_string(const VersionInfo& Version)
 {

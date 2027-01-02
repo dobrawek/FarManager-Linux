@@ -74,7 +74,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // External:
 #include "format.hpp"
+#ifdef _WIN32
 #include "platform.com.hpp"
+#endif
 
 //----------------------------------------------------------------------------
 
@@ -269,6 +271,17 @@ static bool EraseFileData(string_view const Name, progress Files, delete_progres
 
 static bool EraseFile(string_view const FullName, progress Files, delete_progress const& Progress)
 {
+#ifndef _WIN32
+	// Links, devices, pipes and sockets do not have their own data, only the name.
+	// In particular, whatever a device file represents must survive.
+	const auto Attributes = os::fs::get_file_attributes(FullName);
+	if (Attributes == INVALID_FILE_ATTRIBUTES)
+		return false;
+
+	if (Attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE))
+		return os::fs::delete_file(FullName);
+#endif
+
 	if (!os::fs::set_file_attributes(FullName, FILE_ATTRIBUTE_NORMAL))
 		return false;
 
@@ -680,8 +693,10 @@ void ShellDelete::process_item(
 
 	if (ERemoveDirectory(
 		strSelFullName,
+#ifdef _WIN32
 		m_DeleteType == delete_type::recycle && DirSymLink && !IsWindowsVistaOrGreater()?
 		delete_type::remove :
+#endif
 		m_DeleteType,
 		RetryRecycleAsRemove
 	))
@@ -719,6 +734,9 @@ ShellDelete::ShellDelete(panel_ptr SrcPanel, delete_type const Type):
 	if (!SrcPanel->get_first_selected(SingleSelData))
 		return;
 
+#ifdef _WIN32
+	// In POSIX the first item tells nothing about the others: they can be on different file systems.
+	// So the type never changes for all of them, see RemoveToRecycleBin: it always asks about each one that cannot be recycled.
 	if (m_DeleteType == delete_type::recycle)
 	{
 		const auto TestItem = ConvertNameToFull(SingleSelData.FileName);
@@ -737,6 +755,7 @@ ShellDelete::ShellDelete(panel_ptr SrcPanel, delete_type const Type):
 		if (!CanRecycle)
 			m_DeleteType = delete_type::remove;
 	}
+#endif
 
 	show_confirmation(SrcPanel, m_DeleteType, SelCount, SingleSelData);
 
@@ -751,7 +770,7 @@ ShellDelete::ShellDelete(panel_ptr SrcPanel, delete_type const Type):
 	};
 
 	if (SrcPanel->GetType() == panel_type::TREE_PANEL)
-		FarChDir(L"\\"sv);
+		FarChDir({ &path::separator, 1 });
 
 	ConsoleTitle::SetFarTitle(msg(lng::MDeletingTitle));
 	SCOPED_ACTION(taskbar::indeterminate);
@@ -939,6 +958,7 @@ bool ShellDelete::ERemoveDirectory(string_view const Name, delete_type const Typ
 	}
 }
 
+#ifdef _WIN32
 static void break_links_for_old_os(string_view const Name)
 {
 	// При удалении в корзину папки с симлинками получим траблу, если предварительно линки не убрать.
@@ -980,13 +1000,16 @@ static void break_links_for_old_os(string_view const Name)
 		EDeleteReparsePoint(strFullName2, FindData.Attributes, SkipErrors);
 	}
 }
+#endif
 
 bool ShellDelete::RemoveToRecycleBin(string_view const Name, bool dir, bool& RetryRecycleAsRemove, bool& Skip)
 {
 	RetryRecycleAsRemove = false;
 	const auto strFullName = ConvertNameToFull(Name);
 
+#ifdef _WIN32
 	break_links_for_old_os(strFullName);
+#endif
 
 	if (os::fs::move_to_recycle_bin(strFullName))
 		return true;
