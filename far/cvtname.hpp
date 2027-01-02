@@ -57,6 +57,8 @@ string ConvertNameToUNC(string_view Object);
 
 void PrepareDiskPath(string &strPath, bool CheckFullPath=true);
 
+#ifdef _WIN32
 std::optional<wchar_t> get_volume_drive(string_view VolumePath);
+#endif
 
 #endif // CVTNAME_HPP_6F805D7A_7988_492E_9583_A5668BCA99D2

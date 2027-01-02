@@ -132,6 +132,7 @@ READY_SRCS = \
 	components.cpp \
 	console_session.cpp \
 	ctrlobj.cpp \
+	cvtname.cpp \
 	desktop.cpp \
 	dlgedit.cpp \
 	eol.cpp \
@@ -159,6 +160,7 @@ READY_SRCS = \
 	namelist.cpp \
 	palette.cpp \
 	panel.cpp \
+	pathmix.cpp \
 	platform.chrono.cpp \
 	platform.env.cpp \
 	platform.fs.cpp \
@@ -192,6 +194,8 @@ check: $(patsubst %.cpp,$(OBJDIR)%.o,$(READY_SRCS))
 # --gc-sections drops the functions that are not used by the tests and depend on the units that are not ported yet.
 # If a test does need something like that, it is a linker error.
 TEST_SRCS = \
+	cvtname.cpp \
+	pathmix.cpp \
 	platform.chrono.cpp \
 	platform.env.cpp \
 	platform.fs.cpp \

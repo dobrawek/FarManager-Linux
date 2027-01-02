@@ -34,11 +34,19 @@ Zasady:
 - Wszystko, co jest zadeklarowane, jest zaimplementowane. To, co nie jest przeniesione, jest pod `_WIN32`, więc jego użycie jest błędem kompilacji.
 - Kod błędu jest w `errno`. Nieobsługiwane parametry kończą się błędem `ENOTSUP`. Bez wpływu pozostają tylko tryb współdzielenia (nie ma obowiązkowych blokad) i zwykłe podpowiedzi.
 - `CREATE_ALWAYS` i `TRUNCATE_EXISTING` wymagają prawa do zapisu (samo dopisywanie nie wystarcza). Po nieudanym `SetPointer` odczyt, zapis i `SetEnd` kończą się błędem aż do następnego udanego ustawienia pozycji bezwzględnej.
-- Ścieżki używają `/`. `path::separator` i reszta `pathmix` nadal są tylko dla Windows.
 - Końcowy ukośnik jest przekazywany do systemu: `nazwa/` to katalog lub cel dowiązania do niego, nigdy plik ani samo dowiązanie. Ani `delete_file`, ani `remove_directory` nie usuwa `dowiązanie/`. `move_file` do `nazwa/` przenosi do tego katalogu.
 - Bajty nazw niebędące poprawnym UTF-8 są zamieniane na U+DC80 - U+DCFF i z powrotem.
 - `FILE_ATTRIBUTE_READONLY` oznacza brak praw do zapisu, `FILE_ATTRIBUTE_HIDDEN` - kropkę na początku nazwy, `FILE_ATTRIBUTE_REPARSE_POINT` - dowiązanie symboliczne.
 - Czas utworzenia można odczytać, ale nie ustawić.
+
+Ścieżki (`pathmix`, `cvtname`) w Linuksie:
+- Jedynym separatorem jest `/`. `\` i `:` to zwykłe znaki, nie ma dysków, ścieżek UNC ani prefiksów `\\?\`. Ścieżka bezwzględna to `root_type::posix`.
+- `/` nigdy nie jest skracane do pustego napisu i jest zachowywane przez `path::join`.
+- Prefiks wtyczki to wszystko przed pierwszym `:`, o ile nie zawiera `/`: `far:config` ma prefiks, a `/tmp/a:b`, `katalog/a:b` i `./a:b` to ścieżki. `a:b` ma prefiks, plik o tej nazwie to `./a:b`.
+- `ConvertNameToFull` usuwa `katalog/..` tylko wtedy, gdy `katalog` jest prawdziwym katalogiem, a system potrafi w tym momencie odnaleźć `katalog/..`. `dowiązanie/..`, `brak/..` oraz `..` po katalogu bez prawa przeszukiwania pozostają bez zmian, więc ścieżka, której nie da się odnaleźć, nie staje się poprawna. To samo dotyczy `.` na końcu. Końcowy ukośnik jest zachowywany. Równoczesne lub późniejsze zmiany w systemie plików mogą sprawić, że wynik będzie się różnił od źródła.
+- `ConvertNameToReal` rozwija dowiązania. Nieistniejąca część jest dołączana bez zmian.
+- Nie ma krótkich nazw: `ConvertNameToShort` i `ConvertNameToLong` zwracają nazwę źródłową.
+- Nieprzeniesione: `ConvertNameToUNC` (błąd linkera), `kernel_path` i `get_volume_drive` (błędy kompilacji). `unique_name` jest przeniesione, ale wymaga nieprzeniesionego `datetime`, więc nie da się go jeszcze zlinkować ani przetestować.
 
 Wtyczki w Linuksie. Polecenia należy uruchamiać w katalogu `plugins`:
 
@@ -56,11 +64,10 @@ Wtyczki w Linuksie. Polecenia należy uruchamiać w katalogu `plugins`:
 - Linkowanie z `-z defs`: użycie nieprzeniesionego API jest błędem kompilacji lub linkowania.
 
 Uruchamianie (`main.cpp`) w Linuksie:
-- Kompiluje się, ale nie da się go jeszcze zlinkować ani uruchomić: większość wywoływanego kodu jest w nieprzeniesionych plikach, np. `console`, `configdb`, `plugins`, `pathmix`, `exception_handler`.
+- Kompiluje się, ale nie da się go jeszcze zlinkować ani uruchomić: większość wywoływanego kodu jest w nieprzeniesionych plikach, np. `console`, `configdb`, `plugins`, `dirmix`, `exception_handler`.
 - Argumenty są czytane z `/proc/self/cmdline`: mogą być potrzebne jeszcze przed `main()`.
 - Tylko `-` rozpoczyna przełącznik: `/` rozpoczyna ścieżkę. Nazwy zaczynające się od `-` należy podawać jako `./-nazwa`.
-- Ścieżka względna z `:`, np. `katalog/a:b`, nadal jest brana za prefiks wtyczki (`GetPluginPrefixPath` w `pathmix`). Nie dotyczy to ścieżek bezwzględnych.
-- Domyślny profil: `$XDG_CONFIG_HOME/Far Manager/Profile` (`~/.config`), profil lokalny: `$XDG_STATE_HOME/Far Manager/Profile` (`~/.local/state`). Będą użyteczne dopiero po przeniesieniu `path::separator`.
+- Domyślny profil: `$XDG_CONFIG_HOME/Far Manager/Profile` (`~/.config`), profil lokalny: `$XDG_STATE_HOME/Far Manager/Profile` (`~/.local/state`). Ścieżki są poprawne, ale `CreatePath` (`dirmix`), które tworzy te katalogi, nie jest jeszcze przeniesione.
 - `%NAZWA%` jest rozwijana tak samo jak w Windows, ale wielkość liter w nazwach ma znaczenie.
 - Nie dotyczy, tylko Windows: SEH i vectored handlers, raporty CRT i obsługa jego nieprawidłowych parametrów, `SetErrorMode`, low-fragmentation heap, `RegisterApplicationRestart`, `SetConsoleKeyShortcuts`.
 - Jeszcze nieprzeniesione: obsługa awarii, czyli krytyczne sygnały (`unhandled_exception_filter`), `abort()` (`signal_handler`), `new_handler`, `restore_system_exception_handler`. `main.cpp` nadal używa ich wszystkich, więc do czasu implementacji będą to błędy linkera.

@@ -2208,7 +2208,7 @@ namespace help
 
 	string make_link(string_view const Path, string_view const Topic)
 	{
-		return concat(L'<', Path, L"\\>"sv, Topic);
+		return concat(L'<', Path, path::separator, L'>', Topic);
 	}
 
 	string make_topic(const Plugin* const pPlugin, string_view const HelpTopic)

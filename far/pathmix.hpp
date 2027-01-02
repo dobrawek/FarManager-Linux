@@ -54,8 +54,14 @@ struct PluginPanelItem;
 
 namespace path
 {
+#ifdef _WIN32
 	inline constexpr wchar_t separator = L'\\';
 	inline constexpr auto separators = L"\\/"sv;
+#else
+	// A backslash is an ordinary character, as well as a colon
+	inline constexpr wchar_t separator = L'/';
+	inline constexpr auto separators = L"/"sv;
+#endif
 
 	static_assert(separators.front() == separator);
 
@@ -63,9 +69,14 @@ namespace path
 
 	constexpr bool is_separator(wchar_t x) noexcept
 	{
+#ifdef _WIN32
 		static_assert(separators.size() == 2);
 		// Don't use separators.contains(x) here, VS delegates it to a slow library call
 		return x == separator || x == separators[1];
+#else
+		static_assert(separators.size() == 1);
+		return x == separator;
+#endif
 	}
 
 	decltype(is_separator)* get_is_separator(string_view Path);
@@ -109,11 +120,14 @@ namespace path
 	string_view parent_path(string_view Path);
 }
 
+// The full path in the form that the system functions accept
 string nt_path(string_view Path);
 string nt_path(string Path);
 
+#ifdef _WIN32
 string kernel_path(string_view NtPath);
 string kernel_path(string NtPath);
+#endif
 
 enum class root_type
 {
@@ -123,7 +137,11 @@ enum class root_type
 	remote,
 	unc_remote,
 	volume,
-	unknown_rootlike
+	unknown_rootlike,
+#ifndef _WIN32
+	// "/". Here ParsePath returns either this or unknown.
+	posix,
+#endif
 };
 
 root_type ParsePath(string_view Path, size_t* RootSize = {}, bool* RootOnly = {});
@@ -166,7 +184,9 @@ void DeleteEndSlash(string& Path);
 [[nodiscard]] string_view DeleteEndSlash(string_view Path);
 void DeleteEndSlash(wchar_t* Path) = delete;
 
+#ifdef _WIN32
 inline void ReplaceSlashToBackslash(string &strStr) { std::ranges::replace(strStr, L'/', L'\\'); }
+#endif
 inline void ReplaceBackslashToSlash(string &strStr) { std::ranges::replace(strStr, L'\\', L'/'); }
 
 bool ContainsSlash(string_view Str);

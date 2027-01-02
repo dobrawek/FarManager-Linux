@@ -58,6 +58,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 //----------------------------------------------------------------------------
 
+#ifdef _WIN32
 static void MixToFullPath(string& strPath)
 {
 	//Skip all path to root (with slash if exists)
@@ -204,6 +205,83 @@ static void MixToFullPath(const string_view stPath, string& Dest, const string_v
 
 	Dest = std::move(strDest);
 }
+#else
+// "." and ".." are removed only if that does not affect the lookup:
+// - "dir/.." - only if dir is not a link (otherwise ".." is the parent of its target) and the system can look it up.
+//   If dir does not exist, is not a directory or cannot be searched, the lookup fails and must still fail afterwards.
+// - "." at the end - only if the system can look it up: unlike "dir/", "dir/." requires the permission to search dir.
+// - The trailing slash is preserved: "link/" and "link/." are the target, "link" is the link itself.
+// This is a snapshot: if the file system is changed later or at the same time, the source and the result can diverge.
+static void MixToFullPath(string& strPath)
+{
+	size_t RootSize = 0;
+	ParsePath(strPath, &RootSize);
+
+	// Either empty or ends with a separator before each iteration
+	string Result(RootSize? 1 : 0, path::separator);
+	const auto ResultRootSize = Result.size();
+
+	const auto remove_last_directory = [&]
+	{
+		const auto Directory = DeleteEndSlash(string_view(Result));
+		const auto Name = PointToName(Directory);
+
+		if (Name.empty() || Name == L".."sv)
+			return false;
+
+		const auto Attributes = os::fs::get_file_attributes(Directory);
+		if (!os::fs::is_directory(Attributes) || os::fs::is_directory_reparse_point(Attributes))
+			return false;
+
+		// Not a check of the mode: only the system knows about ACLs, privileges etc.
+		if (!os::fs::exists(Result + L".."sv))
+			return false;
+
+		Result.resize(Directory.size() - Name.size());
+		return true;
+	};
+
+	for (auto Pos = RootSize; Pos < strPath.size();)
+	{
+		const auto End = std::min(strPath.find(path::separator, Pos), strPath.size());
+		const auto Name = string_view(strPath).substr(Pos, End - Pos);
+		const auto Next = std::min(strPath.find_first_not_of(path::separator, End), strPath.size());
+		Pos = Next;
+
+		// If there is something else after it, the same permission is required anyway
+		if (Name == L"."sv && (Pos != strPath.size() || os::fs::exists(Result + Name)))
+			continue;
+
+		// "/.." is "/"
+		if (Name == L".."sv && ((ResultRootSize && Result.size() == ResultRootSize) || remove_last_directory()))
+			continue;
+
+		Result += Name;
+
+		if (End != strPath.size())
+			Result += path::separator;
+	}
+
+	// Relative and nothing left, e.g. "."
+	if (!Result.empty())
+		strPath = std::move(Result);
+}
+
+static void MixToFullPath(const string_view stPath, string& Dest, const string_view stCurrentDir)
+{
+	string strDest;
+
+	if (!IsAbsolutePath(stPath) && !stCurrentDir.empty())
+	{
+		strDest = stCurrentDir;
+		AddEndSlash(strDest);
+	}
+
+	strDest += stPath;
+	MixToFullPath(strDest);
+	Dest = std::move(strDest);
+}
+#endif
 
 string ConvertNameToFull(string_view const Object)
 {
@@ -212,6 +290,7 @@ string ConvertNameToFull(string_view const Object)
 	return strDest;
 }
 
+#ifdef _WIN32
 std::optional<wchar_t> get_volume_drive(string_view const VolumePath)
 {
 	const auto SrcVolumeName = extract_root_directory(VolumePath);
@@ -403,11 +482,57 @@ string ConvertNameToUNC(string_view const Object)
 
 	return ConvertNameToReal(strFileName);
 }
+#else
+// TODO: ConvertNameToUNC is not ported, so using it is a linker error.
+
+string ConvertNameToReal(string_view const Object)
+{
+	const auto FullPath = ConvertNameToFull(Object);
+
+	// Object can be partially non-existent
+	string_view Path = FullPath;
+	os::fs::file File;
+
+	while (!File.Open(Path, 0, os::fs::file_share_all, nullptr, OPEN_EXISTING))
+	{
+		if (!CutToParent(Path))
+			return FullPath;
+	}
+
+	string FinalFilePath;
+	if (!File.GetFinalPathName(FinalFilePath))
+		return FullPath;
+
+	// Append the non-existent part as is, including the trailing slash
+	auto Tail = string_view(FullPath).substr(Path.size());
+	Tail.remove_prefix(std::min(Tail.find_first_not_of(path::separator), Tail.size()));
+
+	if (!Tail.empty())
+	{
+		AddEndSlash(FinalFilePath);
+		FinalFilePath += Tail;
+	}
+
+	return FinalFilePath;
+}
+
+// There is only one name here. The result is the same as in Windows when the volume does not have short names.
+string ConvertNameToShort(string_view const Object)
+{
+	return string(Object);
+}
+
+string ConvertNameToLong(string_view const Object)
+{
+	return string(Object);
+}
+#endif
 
 // Косметические преобразования строки пути.
 // CheckFullPath используется в FCTL_SET[ANOTHER]PANELDIR
 void PrepareDiskPath(string &strPath, bool CheckFullPath)
 {
+#ifdef _WIN32
 	if (strPath.size() <= 1 || (strPath[1] != L':' && (!path::is_separator(strPath[0]) || !path::is_separator(strPath[1]))))
 		return;
 
@@ -469,4 +594,271 @@ void PrepareDiskPath(string &strPath, bool CheckFullPath)
 			}
 		}
 	}
+#else
+	if (!IsAbsolutePath(strPath))
+		return;
+
+	// The names are case-sensitive, so there is nothing else to correct
+	string Result;
+	Result.reserve(strPath.size());
+
+	for (const auto Char: strPath)
+	{
+		if (!path::is_separator(Char) || Result.empty() || !path::is_separator(Result.back()))
+			Result += Char;
+	}
+
+	strPath = std::move(Result);
+
+	if (CheckFullPath)
+		strPath = ConvertNameToFull(strPath);
+#endif
 }
+
+#if defined ENABLE_TESTS && !defined _WIN32
+
+#include "testing.hpp"
+
+#include <filesystem>
+
+TEST_CASE("cvtname.posix")
+{
+	// Everything is created in TMPDIR and deleted at the end
+	class test_directory
+	{
+	public:
+		NONCOPYABLE(test_directory);
+
+		test_directory():
+			m_OldDirectory(os::fs::get_current_directory())
+		{
+			string Temp;
+			REQUIRE(os::fs::GetTempPath(Temp));
+			auto Native = os::fs::to_native(path::join(Temp, L"far_cvtname_test_XXXXXX"sv));
+			REQUIRE(mkdtemp(Native.data()));
+			m_Native = std::filesystem::canonical(Native);
+		}
+
+		~test_directory()
+		{
+			if (!m_OldDirectory.empty())
+				os::fs::set_current_directory(m_OldDirectory);
+
+			std::error_code Error;
+			std::filesystem::remove_all(m_Native, Error);
+		}
+
+		string path() const { return os::fs::from_native(m_Native.native()); }
+
+	private:
+		string m_OldDirectory;
+		std::filesystem::path m_Native;
+	};
+
+	test_directory const Dir;
+	const auto Root = Dir.path();
+	const auto in_root = [&](string_view const Name){ return Root + L'/' + Name; };
+
+	// real/target/inner, other/link -> real/target
+	for (const auto& i: { L"real"sv, L"real/target"sv, L"real/target/inner"sv, L"other"sv })
+		REQUIRE(os::fs::create_directory(in_root(i)));
+
+	REQUIRE(os::fs::CreateSymbolicLink(in_root(L"other/link"sv), in_root(L"real/target"sv), SYMBOLIC_LINK_FLAG_DIRECTORY));
+	REQUIRE(os::fs::CreateSymbolicLink(in_root(L"other/dangling"sv), L"nowhere"sv, 0));
+
+	for (const auto& i: { L"real/file"sv, L"other/a:b"sv, L"other/a\\..\\b"sv })
+		REQUIRE(os::fs::file(in_root(i), GENERIC_WRITE, os::fs::file_share_all, nullptr, CREATE_NEW));
+
+	REQUIRE(os::fs::set_current_directory(in_root(L"other"sv)));
+
+	SECTION("full")
+	{
+		static const struct
+		{
+			string_view Input, Result;
+		}
+		Tests[]
+		{
+			{ L""sv,                       L"other/"sv },
+			{ L"."sv,                      L"other/"sv },
+			{ L"name"sv,                   L"other/name"sv },
+			{ L"name/"sv,                  L"other/name/"sv },
+			{ L"./name"sv,                 L"other/name"sv },
+			{ L".//./name/.//x"sv,         L"other/name/x"sv },
+			{ L"a:b"sv,                    L"other/a:b"sv },
+			{ L"a\\..\\b"sv,               L"other/a\\..\\b"sv },
+			{ L"C:\\name"sv,               L"other/C:\\name"sv },
+			{ L"..name/...\\.."sv,         L"other/..name/...\\.."sv },
+
+			// Real directories
+			{ L"../real/file"sv,           L"real/file"sv },
+			{ L"../real/target/.."sv,      L"real/"sv },
+			{ L"../real/target/../file"sv, L"real/file"sv },
+			{ L"../real/target/inner/../../file"sv, L"real/file"sv },
+
+			// Links
+			{ L"link/../file"sv,           L"other/link/../file"sv },
+			{ L"link/.."sv,                L"other/link/.."sv },
+			{ L"link/../../other"sv,       L"other/link/../../other"sv },
+			{ L"link/inner/../../file"sv,  L"other/link/../file"sv },
+			{ L"link/../target/../file"sv, L"other/link/../file"sv },
+			{ L"link/."sv,                 L"other/link/"sv },
+
+			// Invalid
+			{ L"missing/../a:b"sv,         L"other/missing/../a:b"sv },
+			{ L"a:b/../a:b"sv,             L"other/a:b/../a:b"sv },
+			{ L"dangling/../a:b"sv,        L"other/dangling/../a:b"sv },
+		};
+
+		for (const auto& i: Tests)
+		{
+			CAPTURE(&i - Tests);
+			const auto Result = ConvertNameToFull(i.Input);
+			REQUIRE((Result == in_root(i.Result)));
+			REQUIRE((ConvertNameToFull(Result) == Result));
+
+			// An empty path is not valid
+			if (i.Input.empty())
+				continue;
+
+			REQUIRE((nt_path(i.Input) == Result));
+
+			// The system must agree that it is the same object
+			struct stat Source, Destination;
+			const auto SourceResult = lstat(os::fs::to_native(in_root(L"other/"sv) + i.Input).c_str(), &Source);
+			REQUIRE(SourceResult == lstat(os::fs::to_native(Result).c_str(), &Destination));
+			if (!SourceResult)
+			{
+				REQUIRE(Source.st_dev == Destination.st_dev);
+				REQUIRE(Source.st_ino == Destination.st_ino);
+			}
+		}
+
+		REQUIRE((ConvertNameToFull(L"/"sv) == L"/"sv));
+		REQUIRE((ConvertNameToFull(L"//"sv) == L"/"sv));
+		REQUIRE((ConvertNameToFull(L"/.."sv) == L"/"sv));
+		REQUIRE((ConvertNameToFull(L"/../.././a"sv) == L"/a"sv));
+		REQUIRE((ConvertNameToFull(L"//a//b"sv) == L"/a/b"sv));
+	}
+
+	SECTION("search permission")
+	{
+		REQUIRE(os::fs::create_directory(in_root(L"opaque"sv)));
+		REQUIRE(os::fs::file(in_root(L"a"sv), GENERIC_WRITE, os::fs::file_share_all, nullptr, CREATE_NEW));
+
+		const auto NativeOpaque = os::fs::to_native(in_root(L"opaque"sv));
+
+		// Otherwise it cannot be deleted
+		struct mode_guard
+		{
+			NONCOPYABLE(mode_guard);
+			explicit mode_guard(const char* const Name): m_Name(Name) {}
+			~mode_guard() { chmod(m_Name, 0700); }
+			const char* m_Name;
+		}
+		const Guard(NativeOpaque.c_str());
+
+		static const struct
+		{
+			string_view Input, Collapsed;
+		}
+		Tests[]
+		{
+			{ L"opaque/../a"sv,      L"a"sv },
+			{ L"opaque/./../a"sv,    L"a"sv },
+			{ L"opaque/.."sv,        L""sv },
+			{ L"opaque/."sv,         L"opaque/"sv },
+			{ L"opaque/./"sv,        L"opaque/"sv },
+		};
+
+		for (const mode_t Mode: { 0000, 0444, 0111, 0700 })
+		{
+			REQUIRE(chmod(NativeOpaque.c_str(), Mode) == 0);
+
+			for (const auto& i: Tests)
+			{
+				CAPTURE(Mode, &i - Tests);
+
+				const auto Source = in_root(i.Input);
+				struct stat SourceStatus, ResultStatus;
+
+				// Privileged users can search any directory, so ask the system rather than rely on the mode
+				const auto IsFound = lstat(os::fs::to_native(Source).c_str(), &SourceStatus) == 0;
+				if (!IsFound)
+					REQUIRE(errno == EACCES);
+
+				if (Mode & 0100)
+					REQUIRE(IsFound);
+
+				for (const auto& Result: { ConvertNameToFull(Source), ConvertNameToReal(Source) })
+				{
+					REQUIRE(os::fs::exists(Result) == IsFound);
+
+					if (IsFound)
+					{
+						REQUIRE(lstat(os::fs::to_native(Result).c_str(), &ResultStatus) == 0);
+						REQUIRE(SourceStatus.st_dev == ResultStatus.st_dev);
+						REQUIRE(SourceStatus.st_ino == ResultStatus.st_ino);
+					}
+				}
+
+				if (IsFound)
+					REQUIRE((ConvertNameToFull(Source) == in_root(i.Collapsed)));
+			}
+		}
+	}
+
+	SECTION("real")
+	{
+		static const struct
+		{
+			string_view Input, Result;
+		}
+		Tests[]
+		{
+			{ L"."sv,                      L"other"sv },
+			{ L"a:b"sv,                    L"other/a:b"sv },
+			{ L"link"sv,                   L"real/target"sv },
+			{ L"link/"sv,                  L"real/target"sv },
+			{ L"link/inner"sv,             L"real/target/inner"sv },
+			{ L"link/.."sv,                L"real"sv },
+			{ L"link/../file"sv,           L"real/file"sv },
+			{ L"link/missing"sv,           L"real/target/missing"sv },
+			{ L"link/missing/x/"sv,        L"real/target/missing/x/"sv },
+			{ L"link/../missing"sv,        L"real/missing"sv },
+			{ L"missing/../a:b"sv,         L"other/missing/../a:b"sv },
+			{ L"dangling"sv,               L"other/dangling"sv },
+		};
+
+		for (const auto& i: Tests)
+		{
+			CAPTURE(&i - Tests);
+			REQUIRE((ConvertNameToReal(i.Input) == in_root(i.Result)));
+		}
+
+		REQUIRE((ConvertNameToReal(L"/"sv) == L"/"sv));
+		REQUIRE((ConvertNameToReal(L"/far_test_missing/a"sv) == L"/far_test_missing/a"sv));
+	}
+
+	SECTION("disk path")
+	{
+		const auto prepare = [](string Path, bool const CheckFullPath)
+		{
+			PrepareDiskPath(Path, CheckFullPath);
+			return Path;
+		};
+
+		REQUIRE((prepare(L"//a\\\\b///c:/"s, false) == L"/a\\\\b/c:/"sv));
+		REQUIRE((prepare(L"/a/../b"s, false) == L"/a/../b"sv));
+		REQUIRE((prepare(L"a//b"s, true) == L"a//b"sv));
+		REQUIRE((prepare(in_root(L"real//target/.././file"sv), true) == in_root(L"real/file"sv)));
+		REQUIRE((prepare(in_root(L"other/link/../file"sv), true) == in_root(L"other/link/../file"sv)));
+	}
+
+	SECTION("short and long")
+	{
+		REQUIRE((ConvertNameToShort(L"/a b/c.long extension"sv) == L"/a b/c.long extension"sv));
+		REQUIRE((ConvertNameToLong(L"/PROGRA~1"sv) == L"/PROGRA~1"sv));
+	}
+}
+#endif

@@ -87,6 +87,12 @@ path::detail::append_arg::append_arg(const wchar_t& Char):
 void path::detail::append_impl(string& Str, const std::initializer_list<append_arg>& Args)
 {
 	const auto LastCharPos = HasPathPrefix(Str)? Str.find_last_not_of(separator) : Str.find_last_not_of(separators);
+#ifndef _WIN32
+	// The root must survive, otherwise the result is a relative path
+	if (LastCharPos == string::npos && !Str.empty())
+		Str.resize(1);
+	else
+#endif
 	Str.resize(LastCharPos == string::npos? 0 : LastCharPos + 1);
 
 	const auto TotalSize = std::ranges::fold_left(Args, Str.size() + (Args.size() - 1), [](size_t const Value, const append_arg& Element)
@@ -98,17 +104,27 @@ void path::detail::append_impl(string& Str, const std::initializer_list<append_a
 
 	for (const auto& i: Args)
 	{
-		if (!Str.empty() && (!i.empty() || &i + 1 == Args.end()))
+		if (
+			!Str.empty() &&
+#ifndef _WIN32
+			// The root
+			!is_separator(Str.back()) &&
+#endif
+			(!i.empty() || &i + 1 == Args.end())
+		)
 			Str += separators.front();
 
 		Str += i;
 	}
 }
 
-void path::inplace::normalize_separators(string& Path)
+void path::inplace::normalize_separators([[maybe_unused]] string& Path)
 {
+	// There is only one separator in POSIX
+#ifdef _WIN32
 	if (!HasPathPrefix(Path))
 		ReplaceSlashToBackslash(Path);
+#endif
 }
 
 decltype(path::is_separator)* path::get_is_separator(string_view const Path)
@@ -144,6 +160,7 @@ string nt_path(string Path)
 	if (Path.empty())
 		return Path;
 
+#ifdef _WIN32
 	if(!HasPathPrefix(Path))
 	{
 		Path = ConvertNameToFull(Path);
@@ -172,6 +189,9 @@ string nt_path(string Path)
 	}
 
 	return Path;
+#else
+	return ConvertNameToFull(Path);
+#endif
 }
 
 string nt_path(string_view const Path)
@@ -179,6 +199,7 @@ string nt_path(string_view const Path)
 	return nt_path(string(Path));
 }
 
+#ifdef _WIN32
 string kernel_path(string_view const NtPath)
 {
 	return kernel_path(string(NtPath));
@@ -192,10 +213,12 @@ string kernel_path(string NtPath)
 	}
 	return NtPath;
 }
+#endif
 
 
 root_type ParsePath(const string_view Path, size_t* const RootSize, bool* const RootOnly)
 {
+#ifdef _WIN32
 	// Do not use regex::icase here.
 	// The case-insensitive data is minimal here ("unc" / "volume{hex}") and ASCII by definition.
 	// Doing it manually should be way faster than letting wregex delegate it to OS locale facilities.
@@ -265,6 +288,20 @@ root_type ParsePath(const string_view Path, size_t* const RootSize, bool* const 
 		*RootOnly = Path.size() == MatchLength || (Path.size() == MatchLength + 1 && path::is_separator(Path[MatchLength]));
 
 	return ItemIterator->Type;
+#else
+	// "//", "///" etc. are the same as "/"
+	const size_t Size = std::ranges::find_if_not(Path, path::is_separator) - Path.cbegin();
+	if (!Size)
+		return root_type::unknown;
+
+	if (RootSize)
+		*RootSize = Size;
+
+	if (RootOnly)
+		*RootOnly = Path.size() == Size;
+
+	return root_type::posix;
+#endif
 }
 
 bool IsAbsolutePath(const string_view Path)
@@ -276,6 +313,7 @@ bool IsAbsolutePath(const string_view Path)
 		(Type == root_type::drive_letter && (Path.size() > 2 && path::is_separator(Path[2])));
 }
 
+#ifdef _WIN32
 static bool HasPathPrefix(const std::string_view Path)
 {
 	return
@@ -291,11 +329,25 @@ bool HasPathPrefix(const string_view Path)
 		Path.starts_with(L"\\\\.\\"sv) ||
 		Path.starts_with(L"\\??\\"sv);
 }
+#else
+// There are no prefixes in POSIX: everything that looks like one is a valid file name
+static bool HasPathPrefix(std::string_view)
+{
+	return false;
+}
+
+bool HasPathPrefix(string_view)
+{
+	return false;
+}
+#endif
 
 string_view ExtractPathPrefix(const string_view Path)
 {
+#ifdef _WIN32
 	if (starts_with_icase(Path, L"\\\\?\\UNC\\"sv))
 		return Path.substr(0, 8);
+#endif
 
 	return HasPathPrefix(Path)? Path.substr(0, 4) : L""sv;
 }
@@ -315,6 +367,7 @@ std::optional<string_view> GetPluginPrefixPath(string_view const Path) //Max:
 	if (pos == string::npos || !pos)
 		return {};
 
+#ifdef _WIN32
 	if (pos == 1) // односимвольный префикс
 	{
 		if (os::fs::drive::is_standard_letter(Path[0]))
@@ -324,6 +377,12 @@ std::optional<string_view> GetPluginPrefixPath(string_view const Path) //Max:
 		if (os::fs::QueryDosDevice(Path.substr(0,2), dev))
 			return {};
 	}
+#else
+	// A colon is valid in names, so "dir/a:b" is a path. There are no drives, so "c:" is a prefix.
+	// "a:b" is ambiguous and is a prefix too, the file with this name is "./a:b".
+	if (ContainsSlash(Path.substr(0, pos)))
+		return {};
+#endif
 
 	return Path.substr(0, pos);
 }
@@ -464,7 +523,15 @@ string AddEndSlash(string_view const Path)
 
 static auto final_separators_count(string_view const Path)
 {
-	return std::find_if_not(Path.rbegin(), Path.rend(), path::get_is_separator(Path)) - Path.rbegin();
+	const auto Count = std::find_if_not(Path.rbegin(), Path.rend(), path::get_is_separator(Path)) - Path.rbegin();
+
+#ifndef _WIN32
+	// The root is not a trailing slash: "/" and "" are different paths
+	if (Count && static_cast<size_t>(Count) == Path.size())
+		return Count - 1;
+#endif
+
+	return Count;
 }
 
 void legacy::DeleteEndSlash(wchar_t* const Path)
@@ -497,7 +564,12 @@ bool CutToSlash(string_view& Str, bool const RemoveSlash)
 	if (pos == 3 && HasPathPrefix(Str))
 		return false;
 
+#ifdef _WIN32
 	Str.remove_suffix(Str.size() - pos - (RemoveSlash? 0 : 1));
+#else
+	// "/name" -> "/"
+	Str.remove_suffix(Str.size() - pos - (RemoveSlash && pos? 0 : 1));
+#endif
 
 	return true;
 }
@@ -586,8 +658,10 @@ string extract_root_directory(string_view const Path)
 	if (!RootSize)
 		return{};
 
+#ifdef _WIN32
 	if (path::get_is_separator(Path)(Path[RootSize - 1]))
 		return string{ Path.substr(0, RootSize) };
+#endif
 
 	// A fancy way to add a trailing slash
 	return path::join(Path.substr(0, RootSize), L""sv);
@@ -626,7 +700,13 @@ string unique_name()
 	std::erase_if(Date, not_digit);
 	std::erase_if(Time, not_digit);
 
-	return far::format(L"Far_{}_{}_{}"sv, Date, Time, GetCurrentProcessId());
+#ifdef _WIN32
+	const auto ProcessId = GetCurrentProcessId();
+#else
+	const auto ProcessId = getpid();
+#endif
+
+	return far::format(L"Far_{}_{}_{}"sv, Date, Time, ProcessId);
 }
 
 bool IsRootPath(const string_view Path)
@@ -639,6 +719,12 @@ bool IsRootPath(const string_view Path)
 bool PathStartsWith(const string_view Path, const string_view Start)
 {
 	const auto PathPart = DeleteEndSlash(Start);
+
+#ifndef _WIN32
+	if (IsRootPath(PathPart))
+		return Path.starts_with(PathPart);
+#endif
+
 	return Path.starts_with(PathPart) && (Path.size() == PathPart.size() || path::get_is_separator(Path)(Path[PathPart.size()]));
 }
 
@@ -646,6 +732,7 @@ bool PathStartsWith(const string_view Path, const string_view Start)
 
 #include "testing.hpp"
 
+#ifdef _WIN32
 TEST_CASE("path.is_separator")
 {
 	STATIC_REQUIRE(path::is_separator(path::separator));
@@ -1097,4 +1184,280 @@ TEST_CASE("path.DeleteEndSlash")
 		REQUIRE(Buffer == i.Result);
 	}
 }
+#else
+TEST_CASE("path.posix.separator")
+{
+	STATIC_REQUIRE(path::separator == L'/');
+	STATIC_REQUIRE(path::is_separator(L'/'));
+	STATIC_REQUIRE_FALSE(path::is_separator(L'\\'));
+	STATIC_REQUIRE_FALSE(path::is_separator(L':'));
+	STATIC_REQUIRE_FALSE(path::is_separator(L'\0'));
+
+	REQUIRE((path::normalize_separators(L"/a\\b/c"sv) == L"/a\\b/c"sv));
+	REQUIRE(!ContainsSlash(L"a\\b:c"sv));
+	REQUIRE(FindSlash(L"a\\b/c/d"sv) == 3);
+	REQUIRE(FindLastSlash(L"a/b/c\\d"sv) == 3);
+	REQUIRE(FindLastSlash(L"a\\b"sv) == string::npos);
+}
+
+TEST_CASE("path.posix.join")
+{
+	// The default profile, see InitProfile
+	REQUIRE((path::join(L"/home/user/.config"sv, L"Far Manager"sv, L"Profile"sv) == L"/home/user/.config/Far Manager/Profile"sv));
+	REQUIRE((path::join(L"/home/user/"sv, L".local/state"sv) == L"/home/user/.local/state"sv));
+	// HOME=/
+	REQUIRE((path::join(L"/"sv, L".config"sv) == L"/.config"sv));
+	REQUIRE((path::join(L"%FARHOME%"sv, L"Profile"sv) == L"%FARHOME%/Profile"sv));
+
+	REQUIRE((path::join(L""sv, L""sv) == L""sv));
+	REQUIRE((path::join(L""sv, L"foo"sv) == L"foo"sv));
+	REQUIRE((path::join(L"foo"sv, L""sv) == L"foo/"sv));
+	REQUIRE((path::join(L"foo"sv, L'/') == L"foo/"sv));
+	REQUIRE((path::join(L"foo"sv, L'*') == L"foo/*"sv));
+	REQUIRE((path::join(L"foo//"sv, L"//bar//"sv) == L"foo/bar"sv));
+	REQUIRE((path::join(L"foo"sv, L""sv, L"bar"sv) == L"foo/bar"sv));
+	REQUIRE((path::join(L"/"sv, L""sv) == L"/"sv));
+	REQUIRE((path::join(L"//"sv, L"/"sv, L"foo"sv, L""sv) == L"/foo/"sv));
+
+	// Not separators
+	REQUIRE((path::join(L"foo\\"sv, L"\\bar\\"sv) == L"foo\\/\\bar\\"sv));
+	REQUIRE((path::join(L"foo"sv, L'\\') == L"foo/\\"sv));
+	REQUIRE((path::join(L"\\\\?\\foo/"sv, L"bar"sv) == L"\\\\?\\foo/bar"sv));
+
+	// Only the system knows where that is
+	REQUIRE((path::join(L"/a/link"sv, L"../b"sv) == L"/a/link/../b"sv));
+}
+
+TEST_CASE("path.posix.ParsePath")
+{
+	static const struct
+	{
+		string_view Str;
+		root_type Type;
+		size_t RootSize;
+		bool Root;
+	}
+	Tests[]
+	{
+		{ {},                     root_type::unknown, 0, false },
+		{ L"a"sv,                 root_type::unknown, 0, false },
+		{ L"a/b"sv,               root_type::unknown, 0, false },
+		{ L"../a"sv,              root_type::unknown, 0, false },
+		{ L"/"sv,                 root_type::posix,   1, true  },
+		{ L"//"sv,                root_type::posix,   2, true  },
+		{ L"/a"sv,                root_type::posix,   1, false },
+		{ L"/a/"sv,               root_type::posix,   1, false },
+		{ L"//server/share"sv,    root_type::posix,   2, false },
+		// Just names
+		{ L"C:"sv,                root_type::unknown, 0, false },
+		{ L"C:/a"sv,              root_type::unknown, 0, false },
+		{ L"\\"sv,                root_type::unknown, 0, false },
+		{ L"\\\\server\\share"sv, root_type::unknown, 0, false },
+		{ L"\\\\?\\C:\\"sv,       root_type::unknown, 0, false },
+	};
+
+	for (const auto& i: Tests)
+	{
+		CAPTURE(&i - Tests);
+
+		size_t RootSize{};
+		bool Root{};
+		REQUIRE(ParsePath(i.Str, &RootSize, &Root) == i.Type);
+		REQUIRE(RootSize == i.RootSize);
+		REQUIRE(Root == i.Root);
+
+		const auto IsAbsolute = i.Type != root_type::unknown;
+		REQUIRE(IsAbsolutePath(i.Str) == IsAbsolute);
+		REQUIRE(PathCanHoldRegularFile(i.Str) == IsAbsolute);
+		REQUIRE(IsRootPath(i.Str) == i.Root);
+		REQUIRE(!HasPathPrefix(i.Str));
+		REQUIRE(ExtractPathPrefix(i.Str).empty());
+		REQUIRE((extract_root_directory(i.Str) == (IsAbsolute? L"/"sv : L""sv)));
+	}
+}
+
+TEST_CASE("path.posix.GetPluginPrefixPath")
+{
+	static const struct
+	{
+		string_view Path;
+		std::optional<string_view> Prefix;
+	}
+	Tests[]
+	{
+		{ {},                     {} },
+		{ L"a"sv,                 {} },
+		{ L":a"sv,                {} },
+		{ L"/a:b"sv,              {} },
+		{ L"/tmp/a:b"sv,          {} },
+		{ L"dir/a:b"sv,           {} },
+		{ L"./a:b"sv,             {} },
+		{ L"../a:b"sv,            {} },
+		{ L"dir/a:b/c:d"sv,       {} },
+		{ L"far:config"sv,        L"far"sv },
+		{ L"far:"sv,              L"far"sv },
+		{ L"ftp://host/a:b"sv,    L"ftp"sv },
+		{ L"arc:/tmp/a:b"sv,      L"arc"sv },
+		// Not a drive
+		{ L"c:dir"sv,             L"c"sv },
+	};
+
+	for (const auto& i: Tests)
+	{
+		CAPTURE(&i - Tests);
+		REQUIRE((GetPluginPrefixPath(i.Path) == i.Prefix));
+	}
+}
+
+TEST_CASE("path.posix.names")
+{
+	static const struct
+	{
+		string_view Input, FilePath, FileName, FolderName;
+	}
+	Tests[]
+	{
+		{ {},                 {},            {},            {} },
+		{ L"/"sv,             L"/"sv,        {},            {} },
+		{ L"/file"sv,         L"/"sv,        L"file"sv,     L"file"sv },
+		{ L"file"sv,          {},            L"file"sv,     L"file"sv },
+		{ L"path/"sv,         L"path"sv,     {},            L"path"sv },
+		{ L"path/file"sv,     L"path"sv,     L"file"sv,     L"file"sv },
+		{ L"/path/file"sv,    L"/path"sv,    L"file"sv,     L"file"sv },
+		{ L"/path/a\\b"sv,    L"/path"sv,    L"a\\b"sv,     L"a\\b"sv },
+		{ L"/path/C:"sv,      L"/path"sv,    L"C:"sv,       L"C:"sv },
+		{ L"C:\\file"sv,      {},            L"C:\\file"sv, L"C:\\file"sv },
+	};
+
+	for (const auto& i: Tests)
+	{
+		CAPTURE(&i - Tests);
+		REQUIRE((ExtractFilePath(i.Input) == i.FilePath));
+		REQUIRE((ExtractFileName(i.Input) == i.FileName));
+		REQUIRE((PointToName(i.Input) == i.FileName));
+		REQUIRE((PointToFolderNameIfFolder(i.Input) == i.FolderName));
+	}
+
+	REQUIRE((name_ext(L"a.b/file"sv) == std::pair{ L"a.b/file"sv, L""sv }));
+	REQUIRE((name_ext(L"a/file.ext"sv) == std::pair{ L"a/file"sv, L".ext"sv }));
+	REQUIRE((name_ext(L"a.b\\c"sv) == std::pair{ L"a"sv, L".b\\c"sv }));
+
+	REQUIRE(IsParentDirectory(L".."sv));
+	REQUIRE(IsParentDirectory(L"../"sv));
+	REQUIRE(!IsParentDirectory(L"..\\"sv));
+	REQUIRE(IsCurrentDirectory(L"."sv));
+	REQUIRE(IsCurrentDirectory(L"./"sv));
+	REQUIRE(!IsCurrentDirectory(L".\\"sv));
+}
+
+TEST_CASE("path.posix.PathStartsWith")
+{
+	REQUIRE(PathStartsWith(L"/a/b"sv, L"/a"sv));
+	REQUIRE(PathStartsWith(L"/a/b"sv, L"/a/"sv));
+	REQUIRE(PathStartsWith(L"/a"sv, L"/a"sv));
+	REQUIRE(PathStartsWith(L"/a"sv, L"/"sv));
+	REQUIRE(PathStartsWith(L"/"sv, L"/"sv));
+	REQUIRE(!PathStartsWith(L"a"sv, L"/"sv));
+	REQUIRE(!PathStartsWith(L"/ab"sv, L"/a"sv));
+	REQUIRE(!PathStartsWith(L"/a\\b"sv, L"/a"sv));
+	REQUIRE(!PathStartsWith(L"/A/b"sv, L"/a"sv));
+}
+
+TEST_CASE("path.posix.cut")
+{
+	static const struct
+	{
+		string_view Input, Parent, WithSlash, WithoutSlash;
+		bool HasParent, HasSlash;
+	}
+	Tests[]
+	{
+		{ {},               {},            {},            {},           false, false },
+		{ L"a"sv,           L"a"sv,        L"a"sv,        L"a"sv,       false, false },
+		{ L"/"sv,           L"/"sv,        L"/"sv,        L"/"sv,       false, true  },
+		{ L"/a"sv,          L"/"sv,        L"/"sv,        L"/"sv,       true,  true  },
+		{ L"/a/"sv,         L"/"sv,        L"/a/"sv,      L"/a"sv,      true,  true  },
+		{ L"/a/b"sv,        L"/a"sv,       L"/a/"sv,      L"/a"sv,      true,  true  },
+		{ L"/a//b//"sv,     L"/a"sv,       L"/a//b//"sv,  L"/a//b/"sv,  true,  true  },
+		{ L"a/b"sv,         L"a"sv,        L"a/"sv,       L"a"sv,       true,  true  },
+		{ L"/a/b\\c"sv,     L"/a"sv,       L"/a/"sv,      L"/a"sv,      true,  true  },
+		{ L"a\\b"sv,        L"a\\b"sv,     L"a\\b"sv,     L"a\\b"sv,    false, false },
+	};
+
+	for (const auto& i: Tests)
+	{
+		CAPTURE(&i - Tests);
+
+		string Str(i.Input);
+		REQUIRE(CutToParent(Str) == i.HasParent);
+		REQUIRE((Str == i.Parent));
+		REQUIRE((path::parent_path(i.Input) == i.Parent));
+
+		Str = i.Input;
+		REQUIRE(CutToSlash(Str) == i.HasSlash);
+		REQUIRE((Str == i.WithSlash));
+
+		Str = i.Input;
+		REQUIRE(CutToSlash(Str, true) == i.HasSlash);
+		REQUIRE((Str == i.WithoutSlash));
+	}
+}
+
+TEST_CASE("path.posix.end_slash")
+{
+	static const struct
+	{
+		string_view Input, Added, Deleted;
+	}
+	Tests[]
+	{
+		{ {},              L"/"sv,         {} },
+		{ L"/"sv,          L"/"sv,         L"/"sv },
+		{ L"//"sv,         L"//"sv,        L"/"sv },
+		{ L"a"sv,          L"a/"sv,        L"a"sv },
+		{ L"/a//"sv,       L"/a//"sv,      L"/a"sv },
+		{ L"a\\"sv,        L"a\\/"sv,      L"a\\"sv },
+		{ L"/a\\b"sv,      L"/a\\b/"sv,    L"/a\\b"sv },
+		{ L"\\\\?\\a"sv,   L"\\\\?\\a/"sv, L"\\\\?\\a"sv },
+	};
+
+	for (const auto& i: Tests)
+	{
+		CAPTURE(&i - Tests);
+
+		string Str(i.Input);
+		AddEndSlash(Str);
+		REQUIRE((Str == i.Added));
+		REQUIRE((AddEndSlash(i.Input) == i.Added));
+
+		Str = i.Input;
+		DeleteEndSlash(Str);
+		REQUIRE((Str == i.Deleted));
+		REQUIRE((DeleteEndSlash(i.Input) == i.Deleted));
+
+		wchar_t Buffer[64];
+		REQUIRE(i.Input.size() + 1 < std::size(Buffer));
+		*copy_string(i.Input, Buffer) = {};
+		REQUIRE(legacy::AddEndSlash(Buffer));
+		REQUIRE((Buffer == i.Added));
+
+		*copy_string(i.Input, Buffer) = {};
+		legacy::DeleteEndSlash(Buffer);
+		REQUIRE((Buffer == i.Deleted));
+	}
+
+#ifndef NO_WRAPPER
+	char Buffer[16] = "a\\b";
+	REQUIRE(legacy::AddEndSlash(Buffer));
+	REQUIRE(Buffer == "a\\b/"sv);
+#endif
+}
+
+TEST_CASE("path.posix.nt_path")
+{
+	REQUIRE(nt_path(L""sv).empty());
+	REQUIRE((nt_path(L"/"sv) == L"/"sv));
+	REQUIRE((nt_path(L"/a\\b//C:/"sv) == L"/a\\b/C:/"sv));
+}
+#endif
 #endif
