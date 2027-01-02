@@ -76,6 +76,10 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // External:
 #include "format.hpp"
 
+#ifdef __APPLE__
+#include "menu.macos.hpp"
+#endif
+
 //----------------------------------------------------------------------------
 
 bool Manager::window_comparer::operator()(const window_ptr& lhs, const window_ptr& rhs) const
@@ -628,10 +632,22 @@ void Manager::ProcessMainLoop()
 {
 	// Mantis#0000073: Не работает автоскролинг в QView
 	INPUT_RECORD rec;
+#ifdef __APPLE__
+	macos_menu::update(IsPanelsActive());
+#endif
 	const auto Key = GetInputRecord(&rec);
 
 	if (EndLoop)
 		return;
+
+#ifdef __APPLE__
+	if (rec.EventType == MENU_EVENT && rec.Event.MenuEvent.dwCommandId)
+	{
+		if (IsPanelsActive() && macos_menu::input >= 0)
+			Global->Opt->ShellOptions(false, nullptr, rec.Event.MenuEvent.dwCommandId);
+		return;
+	}
+#endif
 
 	const auto BaseKey = Key & ~KEY_CTRLMASK;
 	if (rec.EventType==MOUSE_EVENT && none_of(BaseKey, KEY_MSWHEEL_UP, KEY_MSWHEEL_DOWN, KEY_MSWHEEL_RIGHT, KEY_MSWHEEL_LEFT))

@@ -50,6 +50,10 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // External:
 #include "format.hpp"
 
+#ifdef __APPLE__
+#include "menu.macos.hpp"
+#endif
+
 #include <fcntl.h>
 #include <langinfo.h>
 #include <poll.h>
@@ -2720,10 +2724,26 @@ namespace os::terminal
 				{ s_Session.Event, POLLIN, 0 },
 				// Negative descriptors are ignored
 				{ Event? to_descriptor(Event) : -1, POLLIN, 0 },
+#ifdef __APPLE__
+				{ Event? macos_menu::input : -1, POLLIN, 0 },
+#endif
 			};
 
 			if (poll_descriptors(Poll, PollTimeout) < 0 && errno != EINTR)
 				return wait_result::error;
+#ifdef __APPLE__
+			if (Poll[3].revents & POLLIN)
+			{
+				INPUT_RECORD Record{};
+				Record.EventType = MENU_EVENT;
+				auto& Command = Record.Event.MenuEvent.dwCommandId;
+				if (::read(Poll[3].fd, &Command, sizeof Command) == sizeof Command)
+				{
+					SCOPED_ACTION(std::scoped_lock)(m_Lock);
+					m_Decoder.Records.emplace_back(Record);
+				}
+			}
+#endif
 		}
 	}
 

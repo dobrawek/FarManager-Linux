@@ -4,6 +4,19 @@ import FarTouchBar
 import Darwin
 
 @MainActor
+final class FunctionKeyCell: NSButtonCell {
+    override func drawTitle(_ title: NSAttributedString, withFrame frame: NSRect, in controlView: NSView) -> NSRect {
+        // The rounded bezel's default title frame is positioned for a single line.
+        let bounds = controlView.bounds
+        let height = ceil(title.size().height)
+        let rect = NSRect(x: bounds.minX + 2, y: floor(bounds.midY - height / 2),
+                          width: bounds.width - 4, height: height)
+        title.draw(in: rect)
+        return rect
+    }
+}
+
+@MainActor
 final class FarTerminal: LocalProcessTerminalView, NSTouchBarDelegate {
     let groupID = NSTouchBarItem.Identifier("org.farmanager.native.functions")
     var labels: Labels?
@@ -27,14 +40,18 @@ final class FarTerminal: LocalProcessTerminalView, NSTouchBarDelegate {
         let item = NSCustomTouchBarItem(identifier: identifier)
         if buttons.isEmpty {
             buttons = (1...12).map { number in
-                let button = NSButton(title: "F\(number)", target: self, action: #selector(press(_:)))
+                let button = NSButton(frame: .zero)
+                button.cell = FunctionKeyCell(textCell: "F\(number)")
+                button.setButtonType(.momentaryPushIn)
+                button.target = self
+                button.action = #selector(press(_:))
                 button.tag = number
                 button.bezelStyle = .rounded
                 button.font = .systemFont(ofSize: 9)
                 button.cell?.wraps = true
                 button.cell?.usesSingleLineMode = false
                 button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-                button.widthAnchor.constraint(equalToConstant: 48).isActive = true
+                button.widthAnchor.constraint(equalToConstant: 56).isActive = true
                 button.setAccessibilityLabel("F\(number)")
                 return button
             }
@@ -78,6 +95,7 @@ final class App: NSObject, NSApplicationDelegate, LocalProcessTerminalViewDelega
     var timer: Timer?
     var session: URL!
     var lastIdentity: String?
+    let panelMenu = PanelMenu()
     let smoke = CommandLine.arguments.contains("--smoke-test")
     var stage = 0
     var ticks = 0
@@ -144,6 +162,7 @@ final class App: NSObject, NSApplicationDelegate, LocalProcessTerminalViewDelega
         NSApp.activate(ignoringOtherApps: true)
         var env = ProcessInfo.processInfo.environment
         env["TERM"] = "xterm-256color"
+        env["FAR_NATIVE_MENU"] = "1"
         env["FAR_TOUCHBAR_FILE"] = session.appendingPathComponent("labels.tsv").path
         let home = fm.homeDirectoryForCurrentUser.path
         env["HOME"] = home
@@ -170,6 +189,7 @@ final class App: NSObject, NSApplicationDelegate, LocalProcessTerminalViewDelega
         timer?.tolerance = 0.03
     }
     func poll() {
+        panelMenu.refresh(session: session)
         let url = session.appendingPathComponent("labels.tsv")
         if let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
            let size = attributes[.size] as? NSNumber, size.intValue <= 131072 {
@@ -190,7 +210,7 @@ final class App: NSObject, NSApplicationDelegate, LocalProcessTerminalViewDelega
         stageTicks += 1
         if ticks > 300 { finish(1, "Smoke timed out at stage \(stage): labels, panel output or dispatched F key did not produce the expected result"); return }
         let screen = terminal.terminalStateSnapshot().visibleRows.map(\.text).joined(separator: "\n")
-        if stage == 0, probePassed, screen.contains("touchbar-panel-probe"), let labels = terminal.labels {
+        if stage == 0, panelMenu.active, probePassed, screen.contains("touchbar-panel-probe"), let labels = terminal.labels {
             for row in 0..<8 {
                 terminal.smokeModifiers = flags(row)
                 terminal.refresh()
@@ -201,6 +221,19 @@ final class App: NSObject, NSApplicationDelegate, LocalProcessTerminalViewDelega
                 }
             }
             terminal.smokeModifiers = []
+            guard let main = NSApp.mainMenu, main.items.count >= 6,
+                  let files = main.item(at: 2)?.submenu,
+                  let index = files.items.firstIndex(where: { $0.tag & 0xffff == 0x105 }),
+                  main.item(at: 1)?.submenu?.items.contains(where: { $0.state == .on }) == true else {
+                finish(1, "Missing native menu or panel checkmarks"); return
+            }
+            files.performActionForItem(at: index)
+            stage = 4; stageTicks = 0
+        } else if stage == 4, !panelMenu.active {
+            terminal.send(txt: "menu-created\r")
+            stage = 5; stageTicks = 0
+        } else if stage == 5, panelMenu.active, screen.contains("menu-created"),
+                  FileManager.default.fileExists(atPath: session.appendingPathComponent("fixture/menu-created").path) {
             terminal.buttons[6].performClick(nil) // Actual F7 action -> PTY -> Far's mkdir dialog.
             stage = 1; stageTicks = 0
         } else if stage == 1, stageTicks == 10 {
@@ -214,7 +247,7 @@ final class App: NSObject, NSApplicationDelegate, LocalProcessTerminalViewDelega
         }
     }
     func processTerminated(source: TerminalView, exitCode: Int32?) {
-        finish(smoke && (stage != 3 || exitCode != 0) ? 1 : (exitCode ?? 1), smoke ? "Smoke \(stage == 3 && exitCode == 0 ? "PASS: 96 PTY dispatches, real panels, all caption rows, F7 mkdir and F10 exit" : "FAIL: premature process exit")" : "Far exited")
+        finish(smoke && (stage != 3 || exitCode != 0) ? 1 : (exitCode ?? 1), smoke ? "Smoke \(stage == 3 && exitCode == 0 ? "PASS: 96 PTY dispatches, native menu mkdir, real panels, all caption rows, F7 mkdir and F10 exit" : "FAIL: premature process exit")" : "Far exited")
     }
     func processFailedToStart(source: TerminalView, error: LocalProcessError) { finish(1, "Far failed to start: \(error)") }
     func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}

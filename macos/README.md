@@ -33,6 +33,20 @@ XDG profile behavior (`~/.config/Far Manager/Profile` and
 `~/.local/state/Far Manager/Profile` by default), outside the application bundle.
 Closing the window or quitting terminates the child. Exiting Far closes the app.
 
+## Native menu bar
+
+Far.app mirrors the five F9 menus (Left, Files, Commands, Options and Right)
+in the macOS menu bar. Far supplies the localized names, custom view modes,
+separators, checkmarks and shortcut hints. Keyboard input still goes through
+the terminal. Menu commands are available while the file panels are active.
+
+The app sets `FAR_NATIVE_MENU=1` and uses the same private session directory
+as the Touch Bar. Far atomically replaces `menu.tsv` and listens on `menu.pipe`
+in its terminal input loop. Each selection is a 32-bit little-endian word
+with a 16-bit menu generation followed in significance by the 8-bit group
+and row indices. Far validates the selection against the active F9 menu before
+running its normal handler. Captions never become input or shell commands.
+
 ## Touch Bar
 
 One custom item contains twelve compact buttons. Every button keeps its F number
@@ -63,7 +77,8 @@ optional `;modifier` and final `~` for F5–F12. The xterm modifier parameter is
 Unit tests cover all 96 fixed sequences, all label rows, Unicode, empty captions,
 and malformed or control-containing snapshots. The isolated `--smoke-test` runs
 the actual bundled Far through SwiftTerm's PTY with private HOME, profile and
-panel directories. It requires the Far label writer. It observes a marker in
+panel directories. It invokes Make folder through the native Files menu and
+verifies the resulting directory. It requires the Far label writer. It observes a marker in
 real rendered panels, checks the twelve production buttons against all eight
 caption rows, clicks F7 through the production target/action to create a folder,
 verifies the folder on disk and in rendered panels, then clicks F10 and checks a

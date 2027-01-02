@@ -2598,7 +2598,7 @@ protected:
 						return false;
 				}
 
-				// Don't do CUP here: the viewport origin is too unstable to rely on it, especially since we touch it just above.
+				// On Windows, don't do CUP here: the viewport origin is too unstable to rely on it, especially since we touch it just above.
 				// Saving, restoring and moving down seems to be more reliable.
 				// Words cannot describe how much I despise VT.
 
@@ -2610,7 +2610,10 @@ protected:
 #endif
 					CSI "m"         // Reset colors
 					ESC "#5"        // Anyone can screw up line dimensions at any time
-					ANSISYSSC ""sv; // Save cursor position
+#ifndef __APPLE__
+					ANSISYSSC       // Save cursor position
+#endif
+					""sv;
 
 #ifdef _WIN32
 				foreign_blocks_list ForeignBlocksList;
@@ -2620,11 +2623,16 @@ protected:
 				{
 					if (i != SubRect.top + SubrectOffset)
 					{
+#ifdef __APPLE__
+						// Terminal.app ignores CSI s / CSI u. Address each row in the alternate screen directly.
+						far::format_to(Str, CSI L"{};{}H"sv, WriteRegion.top + (i - SubRect.top) + 1, WriteRegion.left + 1);
+#else
 						Str +=
 							ANSISYSRC // Restore cursor position
 							CSI L"1B" // Move cursor down
-							ANSISYSSC // Save again
-
+							ANSISYSSC ""sv; // Save again
+#endif
+						Str +=
 							ESC "#5" // Anyone can screw up line dimensions at any time
 
 							// conhost used to preserve colors after ANSISYSRC, but it is not the case anymore (see terminal#14612)

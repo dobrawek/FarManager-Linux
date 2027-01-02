@@ -440,7 +440,7 @@ public:
 
 	Options();
 	~Options();
-	void ShellOptions(bool LastCommand, const MOUSE_EVENT_RECORD *MouseEvent);
+	void ShellOptions(bool LastCommand, const MOUSE_EVENT_RECORD *MouseEvent, unsigned NativeCommand = 0);
 	using overrides = unordered_string_map_icase<string_view>;
 	void Load(overrides&& Overrides);
 	void Save(bool Manual);

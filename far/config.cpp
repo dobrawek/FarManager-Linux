@@ -102,6 +102,11 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // External:
 #include "format.hpp"
 
+#ifdef __APPLE__
+#include "menu.macos.hpp"
+#include "session.macos.hpp"
+#endif
+
 //----------------------------------------------------------------------------
 
 static const size_t predefined_panel_modes_count = 10;
@@ -3058,7 +3063,93 @@ static void SetLeftRightMenuChecks(menu_item_data* pMenu, bool bLeft)
 	pMenu[MENU_PANEL_LONGNAMES].set_check(!pPanel->GetShowShortNamesMode());
 }
 
-void Options::ShellOptions(bool LastCommand, const MOUSE_EVENT_RECORD *MouseEvent)
+#ifdef __APPLE__
+namespace macos_menu
+{
+	static macos_session::descriptor Directory, Pipe;
+	static std::string Previous;
+	static unsigned Generation;
+	static bool Active;
+
+	static std::string field(string Text)
+	{
+		for (auto& Ch: Text)
+			if (Ch < 32 || (Ch >= 127 && Ch <= 159) || Ch == 0x2028 || Ch == 0x2029) Ch = L' ';
+		return encoding::utf8::get_bytes(Text);
+	}
+
+	static bool enabled(const menu_item_data& Item)
+	{
+		return !(Item.Flags & (LIF_HIDDEN | LIF_SEPARATOR | LIF_DISABLE | LIF_GRAYED));
+	}
+
+	static void snapshot(std::span<const HMenuData> Menus)
+	{
+		std::string Data;
+		for (const auto& Menu: Menus)
+		{
+			Data += field(remove_highlight(Menu.Name)) + '\n';
+			for (size_t i = 0; i != Menu.SubMenu.size(); ++i)
+			{
+				const auto& Item = Menu.SubMenu[i];
+				if (Item.Flags & LIF_HIDDEN) continue;
+				if (Item.Flags & LIF_SEPARATOR) { Data += "-\n"; continue; }
+				Data += std::to_string(i) + '\t' + (enabled(Item)? "1" : "0") + '\t' +
+					(Item.Flags & LIF_CHECKED? "1" : "0") + '\t' + field(remove_highlight(Item.Name)) + '\t';
+				if (Item.AccelKey) Data += field(KeyToLocalizedText(Item.AccelKey));
+				Data += '\n';
+			}
+			Data += '\n';
+		}
+		if (Active && std::string_view(Previous).substr(Previous.find('\n') + 1) == Data) return;
+		// Upper 16 bits identify the currently displayed menu, lower bytes are group and row.
+		Generation = Generation % 65534 + 1;
+		const auto Header = std::to_string(Generation) + '\n';
+		macos_session::store(Directory.value, "menu.tsv", Header + Data, Previous);
+		Active = Previous.starts_with(Header);
+	}
+
+	void update(bool PanelsActive) noexcept
+	{
+		try
+		{
+			static const auto Connected = []
+			{
+				const auto File = std::getenv("FAR_TOUCHBAR_FILE");
+				if (!File || !std::getenv("FAR_NATIVE_MENU")) return false;
+				Directory.value = macos_session::destination(File);
+				if (Directory.value < 0 || ::mkfifoat(Directory.value, "menu.pipe", 0600)) return false;
+				Pipe.value = ::openat(Directory.value, "menu.pipe", O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+				input = Pipe.value;
+				return input >= 0;
+			}();
+			if (!Connected) return;
+			if (!PanelsActive)
+			{
+				Active = false;
+				macos_session::store(Directory.value, "menu.tsv", "0\n", Previous);
+				return;
+			}
+
+			// Avoid rebuilding the localized menu on every mouse move.
+			const auto State = [](const auto& Panel)
+			{
+				return std::tuple(Panel->GetType(), Panel->GetViewMode(), Panel->GetShowShortNamesMode());
+			};
+			const auto Panels = Global->CtrlObject->Cp();
+			const auto Current = std::tuple(State(Panels->LeftPanel()), State(Panels->RightPanel()),
+				bool(Global->Opt->Tree.Enable), Global->Opt->strLanguage.Get());
+			static auto Last = Current;
+			if (Active && Current == Last) return;
+			Global->Opt->ShellOptions(false, nullptr, publish);
+			Last = Current;
+		}
+		catch (...) { /* The optional AppKit menu must not interrupt terminal input. */ }
+	}
+}
+#endif
+
+void Options::ShellOptions(bool LastCommand, const MOUSE_EVENT_RECORD *MouseEvent, [[maybe_unused]] unsigned NativeCommand)
 {
 	const auto ApplyViewModesNames = [this](menu_item_data* Menu)
 	{
@@ -3095,7 +3186,6 @@ void Options::ShellOptions(bool LastCommand, const MOUSE_EVENT_RECORD *MouseEven
 		{ msg(lng::MMenuChangeDrive), 0, KEY_ALTF1 },
 	};
 	ApplyViewModesNames(LeftMenu);
-	VMenu::DecorateItemsWithHotkeys(LeftMenu);
 
 	menu_item_data FilesMenu[]
 	{
@@ -3121,7 +3211,6 @@ void Options::ShellOptions(bool LastCommand, const MOUSE_EVENT_RECORD *MouseEven
 		{ msg(lng::MMenuInvertSelection), 0, KEY_MULTIPLY },
 		{ msg(lng::MMenuRestoreSelection), 0, KEY_CTRLM },
 	};
-	VMenu::DecorateItemsWithHotkeys(FilesMenu);
 
 	menu_item_data CmdMenu[]
 	{
@@ -3146,7 +3235,6 @@ void Options::ShellOptions(bool LastCommand, const MOUSE_EVENT_RECORD *MouseEven
 		{ msg(lng::MMenuProcessList), 0, KEY_CTRLW },
 		{ msg(lng::MMenuHotPlugList), 0, 0 },
 	};
-	VMenu::DecorateItemsWithHotkeys(CmdMenu);
 
 	menu_item_data OptionsMenu[]
 	{
@@ -3178,7 +3266,6 @@ void Options::ShellOptions(bool LastCommand, const MOUSE_EVENT_RECORD *MouseEven
 		{ string{}, LIF_SEPARATOR },
 		{ msg(lng::MMenuSaveSetup), 0, KEY_SHIFTF9 },
 	};
-	VMenu::DecorateItemsWithHotkeys(OptionsMenu);
 
 	menu_item_data RightMenu[]
 	{
@@ -3204,7 +3291,6 @@ void Options::ShellOptions(bool LastCommand, const MOUSE_EVENT_RECORD *MouseEven
 		{ msg(lng::MMenuChangeDriveRight), 0, KEY_ALTF2 },
 	};
 	ApplyViewModesNames(RightMenu);
-	VMenu::DecorateItemsWithHotkeys(RightMenu);
 
 
 	HMenuData MainMenu[]
@@ -3220,8 +3306,32 @@ void Options::ShellOptions(bool LastCommand, const MOUSE_EVENT_RECORD *MouseEven
 
 	SetLeftRightMenuChecks(LeftMenu, true);
 	SetLeftRightMenuChecks(RightMenu, false);
+
+#ifdef __APPLE__
+	if (NativeCommand == macos_menu::publish)
+	{
+		macos_menu::snapshot(MainMenu);
+		return;
+	}
+	if (NativeCommand)
+	{
+		HItem = (NativeCommand >> 8) & 255;
+		VItem = NativeCommand & 255;
+		if (!macos_menu::Active || (NativeCommand >> 16) != macos_menu::Generation ||
+			HItem >= std::ssize(MainMenu) || VItem >= std::ssize(MainMenu[HItem].SubMenu) ||
+			!macos_menu::enabled(MainMenu[HItem].SubMenu[VItem])) return;
+		macos_menu::update(false);
+	}
+	else
+#endif
 	// Навигация по меню
 	{
+		VMenu::DecorateItemsWithHotkeys(LeftMenu);
+		VMenu::DecorateItemsWithHotkeys(FilesMenu);
+		VMenu::DecorateItemsWithHotkeys(CmdMenu);
+		VMenu::DecorateItemsWithHotkeys(OptionsMenu);
+		VMenu::DecorateItemsWithHotkeys(RightMenu);
+
 		const auto HOptMenu = HMenu::create(MainMenu, std::size(MainMenu));
 		HOptMenu->SetHelp(L"Menus"sv);
 		HOptMenu->SetPosition({ 0, 0, ScrX, 0 });
