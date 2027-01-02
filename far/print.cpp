@@ -124,10 +124,30 @@ static bool run_print_command(char* const* Args, int Input, std::string* Output)
 	SCOPE_EXIT{ posix_spawn_file_actions_destroy(&Actions); };
 
 	int Pipe[2]{ -1, -1 };
+#ifdef __APPLE__
+	if (Output && pipe(Pipe))
+#else
 	if (Output && pipe2(Pipe, O_CLOEXEC))
+#endif
 		return false;
 
 	os::fs::detail::file_descriptor Read(Pipe[0]), Write(Pipe[1]);
+#ifdef __APPLE__
+	if (Output)
+	{
+		for (const auto i: Pipe)
+		{
+			if (fcntl(i, F_SETFD, FD_CLOEXEC) < 0)
+			{
+				const auto Error = errno;
+				Read.close();
+				Write.close();
+				errno = Error;
+				return false;
+			}
+		}
+	}
+#endif
 	const auto Redirect = [&](int Destination, int Source)
 	{
 		return Source == -1?
