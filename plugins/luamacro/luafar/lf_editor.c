@@ -5,6 +5,7 @@
 #include <lua.h>
 #include <lauxlib.h>
 
+#include "lf_common.h"
 #include "lf_flags.h"
 #include "lf_luafar.h"
 #include "lf_service.h"
@@ -229,7 +230,7 @@ static int _EditorSetString(lua_State *L, int is_wide)
 			const char *eol = luaL_checklstring(L, 4, &eol_len);
 			eol_len -= eol_len % sizeof(wchar_t);
 			lua_pushlstring(L, eol, eol_len);
-			lua_pushlstring(L, "\0\0", sizeof(wchar_t));
+			lua_pushlstring(L, LF_WNULL);
 			lua_concat(L, 2);
 			ess.StringEOL = (wchar_t*) lua_tostring(L, -1);
 		}
@@ -275,6 +276,10 @@ static int _EditorInsertText(lua_State *L, int is_wide)
 		size_t len;
 		const char *s = luaL_checklstring(L,2,&len);
 		int needZero = 0;
+#ifndef _WIN32
+		len -= len % sizeof(wchar_t);
+		needZero = len && ((const wchar_t*)s)[len / sizeof(wchar_t) - 1];
+#else
 		if (len % sizeof(wchar_t))
 		{
 			if (s[len-1] && --len)
@@ -282,11 +287,12 @@ static int _EditorInsertText(lua_State *L, int is_wide)
 		}
 		else
 			needZero = len && (s[len-2] || s[len-1]);
+#endif
 
 		if (needZero)
 		{
 			lua_pushlstring(L, s, len);
-			lua_pushlstring(L, "\0\0", sizeof(wchar_t));
+			lua_pushlstring(L, LF_WNULL);
 			lua_concat(L, 2);
 			text = (const wchar_t*)lua_tostring(L, -1);
 		}

@@ -4,7 +4,8 @@
 ** giving it capability of working with Unicode paths.
 ** Same license as Lua 5.1.
 **
-** This modification contains an implementation for Windows only.
+** This modification contains an implementation for Windows and for
+** systems with dlfcn (LUA_DL_DLOPEN).
 */
 
 /*
@@ -30,6 +31,7 @@
 #include "lauxlib.h"
 #include "lualib.h"
 
+#include "lf_common.h"
 #include "lf_string.h"
 int LF_LoadFile(lua_State *L, const wchar_t *filename);
 const wchar_t* LF_Gsub(lua_State *L, const wchar_t *s, const wchar_t *p,
@@ -53,6 +55,8 @@ const wchar_t* LF_Gsub(lua_State *L, const wchar_t *s, const wchar_t *p,
 #undef  LUA_CPATH
 #define LUA_CPATH     L"LUA_CPATH"
 
+#ifdef _WIN32
+
 #undef  LUA_LDIR
 #define LUA_LDIR      L"!\\lua\\"
 
@@ -67,6 +71,25 @@ const wchar_t* LF_Gsub(lua_State *L, const wchar_t *s, const wchar_t *p,
 #undef  LUA_CPATH_DEFAULT
 #define LUA_CPATH_DEFAULT \
 	L".\\?.dll;"  LUA_CDIR L"?.dll;" LUA_CDIR L"loadall.dll"
+
+#else /* the same as in the original luaconf.h; "!" is not supported */
+
+#undef  LUA_LDIR
+#define LUA_LDIR      L"/usr/local/share/lua/5.1/"
+
+#undef  LUA_CDIR
+#define LUA_CDIR      L"/usr/local/lib/lua/5.1/"
+
+#undef  LUA_PATH_DEFAULT
+#define LUA_PATH_DEFAULT  \
+	L"./?.lua;"  LUA_LDIR L"?.lua;"  LUA_LDIR L"?/init.lua;" \
+	LUA_CDIR L"?.lua;"  LUA_CDIR L"?/init.lua"
+
+#undef  LUA_CPATH_DEFAULT
+#define LUA_CPATH_DEFAULT \
+	L"./?.so;"  LUA_CDIR L"?.so;" LUA_CDIR L"loadall.so"
+
+#endif
 
 /* prefix for open functions in C libraries */
 #define LUA_POF		"luaopen_"
@@ -112,9 +135,12 @@ static void ll_unloadlib(void *lib)
 }
 
 
-static void *ll_load(lua_State *L, const char *path)
+static void *ll_load(lua_State *L, const wchar_t *path)
 {
-	void *lib = dlopen(path, RTLD_NOW);
+	void *lib;
+	push_utf8_string(L, path, -1);
+	lib = dlopen(lua_tostring(L, -1), RTLD_NOW);
+	lua_pop(L, 1);
 
 	if (lib == NULL) lua_pushstring(L, dlerror());
 
@@ -444,7 +470,7 @@ static const wchar_t *pushnexttemplate(lua_State *L, const wchar_t *path)
 	if (l == NULL) l = path + wcslen(path);
 
 	lua_pushlstring(L, (const char*)path, sizeof(wchar_t) *(l - path));   /* template */
-	lua_pushlstring(L, "\0\0", 2);
+	lua_pushlstring(L, LF_WNULL);
 	lua_concat(L, 2);
 	return l;
 }
@@ -457,7 +483,7 @@ static const wchar_t *findfile(lua_State *L, const char *name,
 	const wchar_t *wname;
 	lua_pushstring(L, name);
 	wname = utf8_to_utf16(L, -1, NULL);  /* `name' is encoded in UTF-8 */
-	wname = LF_Gsub(L, wname, L".", L"\\");
+	wname = LF_Gsub(L, wname, L".", LF_DIRSEP_W);
 	lua_getfield(L, LUA_ENVIRONINDEX, pname);
 
 	if (lua_tostring(L, -1) == NULL)
@@ -565,8 +591,9 @@ static int loader_Croot(lua_State *L)
 	{
 		if (stat != ERRFUNC) loaderror(L, filename);   /* real error */
 
+		push_utf8_string(L, filename, -1);
 		lua_pushfstring(L, "\n\tno module " LUA_QS " in file " LUA_QS,
-		                name, filename);
+		                name, lua_tostring(L, -1));
 		return 1;  /* function not found */
 	}
 
@@ -775,9 +802,22 @@ static int ll_seeall(lua_State *L)
 static void setpath(lua_State *L, const char *fieldname, const wchar_t *envname,
                     const wchar_t *def)
 {
+#ifdef _WIN32
 	const wchar_t *path = _wgetenv(envname);
+#else
+	const wchar_t *path = NULL;
+	DWORD size = GetEnvironmentVariableW(envname, NULL, 0);
 
-	if (path == NULL)   /* no environment variable? */
+	if (size != 0)   /* including the terminating null */
+	{
+		wchar_t *buf = (wchar_t*)lua_newuserdata(L, size * sizeof(wchar_t));
+		GetEnvironmentVariableW(envname, buf, size);
+		lua_insert(L, -2);  /* below the 'package' table, see the end */
+		path = buf;
+	}
+#endif
+
+	if (path == NULL)  /* no environment variable? */
 		lua_pushlstring(L, (const char*)def, sizeof(wchar_t)*(1+wcslen(def)));  /* use default */
 	else
 	{
@@ -792,6 +832,11 @@ static void setpath(lua_State *L, const char *fieldname, const wchar_t *envname,
 	push_utf8_string(L, (const wchar_t*)lua_tostring(L, -1), -1);
 	lua_remove(L, -2);
 	lua_setfield(L, -2, fieldname);
+
+#ifndef _WIN32
+	if (size != 0)
+		lua_remove(L, -2);  /* remove the buffer */
+#endif
 }
 
 
@@ -843,7 +888,7 @@ LUALIB_API int luaopen_upackage(lua_State *L)
 	setpath(L, "path", LUA_PATH, LUA_PATH_DEFAULT);  /* set field `path' */
 	setpath(L, "cpath", LUA_CPATH, LUA_CPATH_DEFAULT); /* set field `cpath' */
 	/* store config information */
-	push_utf8_string(L, L"\\" L"\n" LUA_PATHSEP L"\n" LUA_PATH_MARK L"\n"
+	push_utf8_string(L, LF_DIRSEP_W L"\n" LUA_PATHSEP L"\n" LUA_PATH_MARK L"\n"
 	LUA_EXECDIR L"\n" LUA_IGMARK, -1);
 	lua_setfield(L, -2, "config");
 	/* set field `loaded' */

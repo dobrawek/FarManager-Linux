@@ -17,4 +17,16 @@
 #define TYPE_TIMER         LUAFAR_PREFIX "Timer"
 #define TYPE_USERCONTROL   LUAFAR_PREFIX "UserControl"
 
-#endif /* LF_COMMON_H */
+/* Directory separator: a narrow character and a wide string literal */
+#ifdef _WIN32
+#define LF_DIRSEP   '\\'
+#define LF_DIRSEP_W L"\\"
+#else
+#define LF_DIRSEP   '/'
+#define LF_DIRSEP_W L"/"
+#endif
+
+/* Terminating null of a wide string as an argument of lua_pushlstring & co */
+#define LF_WNULL    ((const char*)L""), sizeof(wchar_t)
+
+#endif

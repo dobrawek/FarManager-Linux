@@ -1,4 +1,5 @@
 ﻿#include <errno.h>
+#include "lf_common.h"
 #include "lf_string.h"
 #include "lf_luafar.h"
 #include "lf_service.h"
@@ -179,7 +180,7 @@ const wchar_t *LF_Gsub(lua_State *L, const wchar_t *s, const wchar_t *p,
 	}
 
 	luaL_addlstring(&b, (const char*)s, sizeof(wchar_t) * wcslen(s));  /* push last suffix */
-	luaL_addlstring(&b, "\0\0", 2);  /* push L'\0' */
+	luaL_addlstring(&b, LF_WNULL);  /* push L'\0' */
 	luaL_pushresult(&b);
 	return (const wchar_t*) lua_tostring(L, -1);
 }

@@ -2,6 +2,8 @@
 
 #include <stdlib.h>
 #include <windows.h>
+
+#ifdef _WIN32
 #include <shellapi.h>
 #include <winternl.h>
 
@@ -11,6 +13,11 @@ WARNING_DISABLE_MSC(4255)
 WARNING_POP()
 
 #include "lf_reg.h"
+#else
+#include <unistd.h>
+#endif
+
+#include "lf_common.h"
 #include "lf_util.h"
 #include "lf_string.h"
 #include "lf_luafar.h"
@@ -18,6 +25,7 @@ WARNING_POP()
 #include "lf_service.h"
 #include "lf_flags.h"
 
+#ifdef _WIN32
 typedef NTSTATUS(NTAPI* tpNtQueryInformationFile)(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length, FILE_INFORMATION_CLASS FileInformationClass);
 typedef NTSTATUS(NTAPI* tpNtSetInformationFile)(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length, FILE_INFORMATION_CLASS FileInformationClass);
 typedef LSTATUS(* tpRegDeleteKeyExW)(HKEY hKey, LPCWSTR lpSubKey, REGSAM samDesired, DWORD Reserved);
@@ -25,6 +33,7 @@ typedef LSTATUS(* tpRegDeleteKeyExW)(HKEY hKey, LPCWSTR lpSubKey, REGSAM samDesi
 static tpNtQueryInformationFile pNtQueryInformationFile;
 static tpNtSetInformationFile pNtSetInformationFile;
 static tpRegDeleteKeyExW pRegDeleteKeyExW;
+#endif
 
 static BOOL dir_exist(const wchar_t* path)
 {
@@ -63,6 +72,7 @@ static int win_SetEnv(lua_State *L)
 	return lua_pushboolean(L, res), 1;
 }
 
+#ifdef _WIN32 // Registry and console input
 static HKEY CheckHKey(lua_State *L, int pos)
 {
 	const char *str = luaL_checkstring(L, pos);
@@ -391,6 +401,7 @@ static int win_ExtractKeyEx(lua_State *L)
 	lua_pushnil(L);
 	return 1;
 }
+#endif
 
 static void PushWinFindData(lua_State *L, const WIN32_FIND_DATAW *FData)
 {
@@ -401,13 +412,18 @@ static void PushWinFindData(lua_State *L, const WIN32_FIND_DATAW *FData)
 	PutFileTimeToTable(L, "LastAccessTime",    FData->ftLastAccessTime);
 	PutFileTimeToTable(L, "CreationTime",      FData->ftCreationTime);
 	PutWStrToTable(L, "FileName",              FData->cFileName, -1);
+#ifdef _WIN32
 	PutWStrToTable(L, "AlternateFileName",     FData->cAlternateFileName, -1);
+#else
+	PutWStrToTable(L, "AlternateFileName",     L"", -1);
+#endif
 }
 
 static int win_GetFileInfo(lua_State *L)
 {
 	WIN32_FIND_DATAW fd;
 	const wchar_t *fname = check_utf8_string(L, 1, NULL);
+#ifdef _WIN32
 	HANDLE h = FindFirstFileW(fname, &fd);
 
 	if (h == INVALID_HANDLE_VALUE)
@@ -417,6 +433,12 @@ static int win_GetFileInfo(lua_State *L)
 		PushWinFindData(L, &fd);
 		FindClose(h);
 	}
+#else
+	if (!lf_get_find_data(fname, &fd))
+		return SysErrorReturn(L);
+
+	PushWinFindData(L, &fd);
+#endif
 
 	return 1;
 }
@@ -563,6 +585,7 @@ static int win_GetVirtualKeys(lua_State *L)
 	return 1;
 }
 
+#ifdef _WIN32
 static int win_GetConsoleScreenBufferInfo(lua_State* L)
 {
 	CONSOLE_SCREEN_BUFFER_INFO info;
@@ -585,6 +608,7 @@ static int win_GetConsoleScreenBufferInfo(lua_State* L)
 	PutIntToTable(L, "MaximumWindowSizeY", info.dwMaximumWindowSize.Y);
 	return 1;
 }
+#endif
 
 static int win_CopyFile(lua_State *L)
 {
@@ -635,36 +659,43 @@ static int win_DeleteFile(lua_State *L)
 	return SysErrorReturn(L);
 }
 
-static BOOL mkdir(const wchar_t* aPath)
+#ifdef _WIN32
+#define IS_SLASH(c) ((c)==L'\\' || (c)==L'/')
+#else
+#define IS_SLASH(c) ((c)==L'/')
+#endif
+
+static BOOL make_dir_tree(const wchar_t* aPath)
 {
+	const wchar_t Slash = LF_DIRSEP;
 	wchar_t **Ends = NULL;
 	int posexist=-1, posfail=-1, num_ends=0, i;
 	wchar_t *Path = _wcsdup(aPath), *pos;
 
-	// Replace / with \ and count "ends".
+	// Replace / with \ (in Windows) and count "ends".
 	for(pos=Path; *pos; )
 	{
-		if (*pos==L'\\' || *pos==L'/')
+		if (IS_SLASH(*pos))
 		{
 			num_ends++;
-			do *pos++ = L'\\'; while (*pos==L'\\' || *pos==L'/');
+			do *pos++ = Slash; while (IS_SLASH(*pos));
 		}
 		else pos++;
 	}
-	if (pos > Path && pos[-1] != L'\\') num_ends++;
+	if (pos > Path && pos[-1] != Slash) num_ends++;
 
 	// Acquire positions of "ends".
 	Ends = (wchar_t**) malloc(num_ends*sizeof(wchar_t*));
 	for(pos=Path,i=0; *pos; )
 	{
-		if (*pos==L'\\')
+		if (*pos==Slash)
 		{
-			do pos++; while (*pos==L'\\');
+			do pos++; while (*pos==Slash);
 			Ends[i++] = pos;
 		}
 		else pos++;
 	}
-	if (pos > Path && pos[-1] != L'\\') Ends[i] = pos;
+	if (pos > Path && pos[-1] != Slash) Ends[i] = pos;
 
 	// Find end position of the longest existing directory in the given path.
 	for (i=num_ends-1; i>=0; i--)
@@ -727,6 +758,7 @@ static int win_CreateDir(lua_State *L)
 	opt_tolerant = strchr(flags,'t') != NULL;
 	opt_original = strchr(flags,'o') != NULL;
 
+#ifdef _WIN32
 	// prevent CreateDirectoryW() from trimming trailing spaces (add a backslash)
 	if (len && path[len-1]==L' ')
 	{
@@ -735,6 +767,7 @@ static int win_CreateDir(lua_State *L)
 		wcscpy(path2+len, L"\\");
 		path = path2;
 	}
+#endif
 
 	if (dir_exist(path))
 	{
@@ -743,7 +776,7 @@ static int win_CreateDir(lua_State *L)
 		return lua_pushnil(L), lua_pushliteral(L, "directory already exists"), 2;
 	}
 
-	result = opt_original ? CreateDirectoryW(path,NULL) : mkdir(path);
+	result = opt_original ? CreateDirectoryW(path,NULL) : make_dir_tree(path);
 	if (result)
 		return lua_pushboolean(L, 1), 1;
 
@@ -758,6 +791,7 @@ static int win_RemoveDir(lua_State *L)
 	return SysErrorReturn(L);
 }
 
+#ifdef _WIN32
 static int win_ShellExecute(lua_State *L)
 {
 	HWND hwnd = lua_isuserdata(L, 1) ? lua_touserdata(L, 1) : NULL;
@@ -777,6 +811,7 @@ static int win_ShellExecute(lua_State *L)
 	lua_pushinteger(L, (INT_PTR)hinst);
 	return 1;
 }
+#endif
 
 static int win_IsProcess64bit(lua_State *L)
 {
@@ -784,6 +819,65 @@ static int win_IsProcess64bit(lua_State *L)
 	return 1;
 }
 
+#ifndef _WIN32
+int win_WriteConsole(lua_State *L)
+{
+	int i, narg = lua_gettop(L);
+	for (i=0; i<narg; i++)
+	{
+		size_t size;
+		const char *str = safe_luaL_tolstring(L, i+1, &size); //narg+1
+		if (str == NULL) {
+			lua_pushnil(L);
+			lua_insert(L, -2);
+			return 2;
+		}
+		while (size)
+		{
+			const ssize_t written = write(STDOUT_FILENO, str, size);
+			if (written < 0)
+			{
+				if (errno == EINTR)
+					continue;
+				return SysErrorReturn(L);
+			}
+			str += written;
+			size -= written;
+		}
+		lua_pop(L, 1); //narg
+	}
+	lua_pushboolean(L, 1);
+	return 1;
+}
+
+int win_IsWinVersion(lua_State *L)
+{
+	// Same arguments, but this is not Windows of any version
+	if (lua_type(L,1) == LUA_TSTRING)
+	{
+		static const char* const Names[] =
+		{
+			"XP", "XPSP1", "XPSP2", "XPSP3", "Vista", "VistaSP1", "VistaSP2", "W7", "W7SP1", "W8", "W8.1", "W10", "Server",
+		};
+		const char *str = lua_tostring(L,1);
+		size_t i = 0;
+		while (i < ARRSIZE(Names) && _stricmp(Names[i], str))
+			i++;
+		if (i == ARRSIZE(Names))
+			luaL_argerror(L, 1, "invalid argument value");
+	}
+	else if (lua_type(L,1) == LUA_TNUMBER)
+	{
+		luaL_checkinteger(L,2);
+		luaL_checkinteger(L,3);
+	}
+	else
+		luaL_argerror(L, 1, "must be string or integer");
+
+	lua_pushboolean(L, 0);
+	return 1;
+}
+#else
 int win_WriteConsole(lua_State *L)
 {
 	int i, narg = lua_gettop(L);
@@ -856,6 +950,7 @@ int win_IsWinVersion(lua_State *L)
 
 	return 1;
 }
+#endif
 
 static void PutFileTimeToTableEx(lua_State *L, const LARGE_INTEGER *FT, const char *key)
 {
@@ -863,6 +958,63 @@ static void PutFileTimeToTableEx(lua_State *L, const LARGE_INTEGER *FT, const ch
 	lua_setfield(L, -2, key);
 }
 
+#ifndef _WIN32
+static void PutFileTimeEx(lua_State *L, const FILETIME *FT, const char *key)
+{
+	LARGE_INTEGER Time;
+	Time.LowPart = FT->dwLowDateTime;
+	Time.HighPart = (LONG)FT->dwHighDateTime;
+	PutFileTimeToTableEx(L, &Time, key);
+}
+
+static int win_GetFileTimes(lua_State *L)
+{
+	WIN32_FIND_DATAW fd;
+	if (lf_get_find_data(check_utf8_string(L, 1, NULL), &fd))
+	{
+		lua_createtable(L, 0, 4);
+		PutFileTimeEx(L, &fd.ftCreationTime, "CreationTime");
+		PutFileTimeEx(L, &fd.ftLastAccessTime, "LastAccessTime");
+		PutFileTimeEx(L, &fd.ftLastWriteTime, "LastWriteTime");
+		PutFileTimeEx(L, &fd.ftChangeTime, "ChangeTime");
+	}
+	else
+		lua_pushnil(L);
+	return 1;
+}
+
+static int ExtractFileTime(lua_State *L, const char *key, FILETIME *target)
+{
+	int success = 0;
+	lua_getfield(L, 2, key);
+	if (!lua_isnil(L, -1))
+	{
+		const INT64 DateTime = check64(L, -1, &success);
+		if (!success)
+			return luaL_error(L, "invalid value at key '%s'", key);
+		target->dwLowDateTime = (DWORD)(DateTime & 0xFFFFFFFF);
+		target->dwHighDateTime = (DWORD)(DateTime >> 32);
+	}
+	lua_pop(L, 1);
+	return success;
+}
+
+static int win_SetFileTimes(lua_State *L)
+{
+	FILETIME Access, Write, Other;
+	const wchar_t* FileName = check_utf8_string(L, 1, NULL);
+	int has_access, has_write, has_other, res = 0;
+	luaL_checktype(L, 2, LUA_TTABLE);
+	has_access = ExtractFileTime(L, "LastAccessTime", &Access);
+	has_write = ExtractFileTime(L, "LastWriteTime", &Write);
+	// These two cannot be changed here. Do not pretend that they can and do not do half of the work.
+	has_other = ExtractFileTime(L, "CreationTime", &Other) | ExtractFileTime(L, "ChangeTime", &Other);
+	if (!has_other && (has_access || has_write))
+		res = lf_set_file_times(FileName, has_access? &Access : NULL, has_write? &Write : NULL);
+	lua_pushboolean(L, res);
+	return 1;
+}
+#else
 static void SetFunctionPointers(void)
 {
 	HMODULE hNtDll = GetModuleHandleW(L"ntdll.dll");
@@ -972,6 +1124,8 @@ static int win_SetFileTimes(lua_State *L)
 	return 1;
 }
 
+#endif
+
 static int win_ReplaceFile(lua_State *L)
 {
 	const wchar_t* Replaced = check_utf8_string(L, 1, NULL);
@@ -988,7 +1142,7 @@ static int win_ReplaceFile(lua_State *L)
 
 static int win_JoinPath(lua_State *L)
 {
-	const int DELIM = '\\';
+	const int DELIM = LF_DIRSEP;
 	int empty=1, was_slash=0;
 	int top = lua_gettop(L), idx;
 	luaL_Buffer buf;
@@ -1017,6 +1171,19 @@ static int win_JoinPath(lua_State *L)
 
 static int win_GetEnvironmentStrings(lua_State *L)
 {
+#ifndef _WIN32
+	char **env;
+	lua_newtable(L);
+	for (env = lf_environ(); env && *env; env++) {
+		const char *eq = strchr(*env, '=');
+		if (eq && eq != *env) {
+			lua_pushlstring(L, *env, eq - *env);
+			lua_pushstring(L, eq + 1);
+			lua_rawset(L, -3);
+		}
+	}
+	return 1;
+#else
 	wchar_t *buf = GetEnvironmentStringsW();
 	lua_newtable(L);
 	for (wchar_t *ptr=buf; ;) {
@@ -1034,29 +1201,34 @@ static int win_GetEnvironmentStrings(lua_State *L)
 	}
 	FreeEnvironmentStringsW(buf);
 	return 1;
+#endif
 }
 
 const luaL_Reg win_funcs[] =
 {
-	PAIR( win, CompareString),
-	PAIR( win, CopyFile),
-	PAIR( win, CreateDir),
-	PAIR( win, DeleteFile),
+#ifdef _WIN32 // Not available elsewhere
 	PAIR( win, DeleteRegKey),
 	PAIR( win, DeleteRegValue),
 	PAIR( win, EnumRegKey),
 	PAIR( win, EnumRegValue),
 	PAIR( win, ExtractKey),
 	PAIR( win, ExtractKeyEx),
+	PAIR( win, GetConsoleScreenBufferInfo),
+	PAIR( win, GetRegKey),
+	PAIR( win, SetRegKey),
+	PAIR( win, ShellExecute),
+#endif
+	PAIR( win, CompareString),
+	PAIR( win, CopyFile),
+	PAIR( win, CreateDir),
+	PAIR( win, DeleteFile),
 	PAIR( win, FileTimeToLocalFileTime),
 	PAIR( win, FileTimeToSystemTime),
-	PAIR( win, GetConsoleScreenBufferInfo),
 	PAIR( win, GetEnv),
 	PAIR( win, GetEnvironmentStrings),
 	PAIR( win, GetFileInfo),
 	PAIR( win, GetFileTimes),
 	PAIR( win, GetLocalTime),
-	PAIR( win, GetRegKey),
 	PAIR( win, GetSystemTime),
 	PAIR( win, GetSystemTimeAsFileTime),
 	PAIR( win, GetVirtualKeys),
@@ -1069,8 +1241,6 @@ const luaL_Reg win_funcs[] =
 	PAIR( win, ReplaceFile),
 	PAIR( win, SetEnv),
 	PAIR( win, SetFileTimes),
-	PAIR( win, SetRegKey),
-	PAIR( win, ShellExecute),
 	PAIR( win, SystemTimeToFileTime),
 	PAIR( win, WriteConsole),
 	PAIR( win, wcscmp),
@@ -1087,7 +1257,9 @@ LUALIB_API int luaopen_win(lua_State *L)
 	lua_pushvalue(L, -2);
 	lua_call(L, 1, 0);
 
+#ifdef _WIN32
 	SetFunctionPointers();
+#endif
 
 	return 1;
 }

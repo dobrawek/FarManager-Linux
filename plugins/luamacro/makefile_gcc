@@ -1,14 +1,7 @@
 NAME = luamacro
 VERSION_LUASDK = 20260801
 
-SRCS = \
-	luafar/luaplug.c \
-
-DOCS = \
-	luamacro.example.ini \
-
-USERC = \
-	-Iluasdk/include \
+EXPORT_FLAGS = \
 	-DEXPORT_OPEN \
 	-DEXPORT_CONFIGURE \
 	-DEXPORT_PROCESSEDITOREVENT \
@@ -32,6 +25,76 @@ USERC = \
 	-DEXPORT_SETFINDLIST \
 	-DEXPORT_GETCONTENTDATA \
 
+ifeq ($(FAR_POSIX),1)
+# Native Linux and macOS builds.
+# LuaFar and Lua are separate DLLs in Windows. Here they are parts of the plugin.
+# FAR_POSIX, LUA_DIR and LUA are provided and verified by ../makefile_gcc_linux and ../build-mac.py.
+
+# See the rules below
+POSIX_GENERATED = generated
+
+# Everything except luafar/lf_reg.c: there is no registry
+SRCS = \
+	luafar/luaplug.c \
+	luafar/lf_advcontrol.c \
+	luafar/lf_bit64.c \
+	luafar/lf_dialog.c \
+	luafar/lf_editor.c \
+	luafar/lf_exported.c \
+	luafar/lf_farhost.c \
+	luafar/lf_flags.c \
+	luafar/lf_liolib51.c \
+	luafar/lf_loadlib51.c \
+	luafar/lf_lua.c \
+	luafar/lf_luamacro.c \
+	luafar/lf_macro.c \
+	luafar/lf_panel.c \
+	luafar/lf_regex.c \
+	luafar/lf_service.c \
+	luafar/lf_slnunico.c \
+	luafar/lf_string.c \
+	luafar/lf_usercontrol.c \
+	luafar/lf_utf8lib.c \
+	luafar/lf_util.c \
+	luafar/lf_viewer.c \
+	luafar/lf_win.c \
+	luafar/LPeg/lpcap.c \
+	luafar/LPeg/lpcode.c \
+	luafar/LPeg/lpcset.c \
+	luafar/LPeg/lpprint.c \
+	luafar/LPeg/lptree.c \
+	luafar/LPeg/lpvm.c \
+	luafar/flags.c \
+	luafar/keysandcolors.c \
+	posix/lua51.c \
+	posix/posix_api.c \
+
+# "posix" must precede common/posix, see posix/windows.h
+USERC = \
+	-Iposix \
+	-I$(LUA_DIR) \
+	-D_GNU_SOURCE \
+	-DBUILD_STATIC \
+	-DLUA_USE_POSIX \
+	-DLUA_DL_DLOPEN \
+	$(EXPORT_FLAGS) \
+	-Wno-cast-align \
+	-Wno-cast-function-type \
+	-Wno-cast-qual \
+	-Wno-format-nonliteral \
+	-Wno-implicit-fallthrough \
+	-Wno-missing-declarations \
+	-Wno-pedantic \
+
+else
+
+SRCS = \
+	luafar/luaplug.c \
+
+USERC = \
+	-Iluasdk/include \
+	$(EXPORT_FLAGS) \
+
 USERC += \
 	-Wno-cast-align \
 	-Wno-missing-declarations \
@@ -53,8 +116,40 @@ USERTARGETS = lualib lualegacy luatest
 
 DEF_NAME = -
 
+endif
+
+DOCS = \
+	luamacro.example.ini \
+
 include ../makefile_gcc_def_inc
 include ../makefile_gcc_target_inc
+
+ifeq ($(FAR_POSIX),1)
+
+GENERATED_SRCS = luafar/flags.c luafar/keysandcolors.c
+
+# LUA runs on the build machine, so CC must not be used here: it can be a cross compiler.
+# LUA is only in the recipes: it is not needed for anything else, e.g. for clean_native.
+luafar/flags.c: luafar/makeflags.lua $(COMINC)/plugin.hpp
+	@echo Generating $@
+	$(LUA) luafar/makeflags.lua $(COMINC)/plugin.hpp > $@.tmp
+	$(MV) $@.tmp $@
+
+luafar/keysandcolors.c: luafar/makefarkeys.lua $(COMINC)/farcolor.hpp $(FARDIR)/uuids.far.dialogs.hpp
+	@echo Generating $@
+	$(LUA) luafar/makefarkeys.lua $(COMINC)/farcolor.hpp $(FARDIR)/uuids.far.dialogs.hpp $@.tmp
+	$(MV) $@.tmp $@
+
+.PHONY: generated
+generated: $(GENERATED_SRCS)
+
+.PHONY: clean_generated
+clean_generated:
+	$(RM) $(GENERATED_SRCS) $(addsuffix .tmp,$(GENERATED_SRCS))
+
+clean_native: clean_generated
+
+else
 
 ifndef FAR_WORKDIR
 ifndef DEBUG
@@ -88,3 +183,5 @@ clean::
 	-@$(RM) $(DLLDIR)/test/*
 	@$(RM) $(OBJS) $(DEPS) $(DLLDIR)/*
 	@$(MAKE) -f makefile_lib_gcc $(MK_FLAGS) DLLDIR=$(FAR_WORKDIR) clean
+
+endif

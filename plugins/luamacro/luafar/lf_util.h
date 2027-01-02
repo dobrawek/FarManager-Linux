@@ -7,7 +7,9 @@
 #include <lauxlib.h>
 #include <lualib.h>
 
-#ifdef __GNUC__ //FIXME: #include <float.h> works with MinGW64 but does not with MinGW.
+#ifndef _WIN32
+#include <fenv.h>
+#elif defined __GNUC__ //FIXME: #include <float.h> works with MinGW64 but does not with MinGW.
 /* Control word masks for unMask */
 #define	_MCW_EM		0x0008001F	/* Error masks */
 _CRTIMP unsigned int __cdecl __MINGW_NOTHROW _control87 (unsigned int unNew, unsigned int unMask);
@@ -17,7 +19,12 @@ _CRTIMP unsigned int __cdecl __MINGW_NOTHROW _control87 (unsigned int unNew, uns
 
 // Prevent crashes on divide by 0, etc., due to plugins activating FPU exceptions.
 // (it takes approximately 20 nanosec.)
+#ifdef _WIN32
 #define FP_PROTECT() _control87(_MCW_EM,_MCW_EM)
+#else
+// Masks all the exceptions, the previous environment is not needed
+#define FP_PROTECT() do { fenv_t Env_; (void)feholdexcept(&Env_); } while(0)
+#endif
 
 /* convert a stack index to positive */
 #define abs_index(L,i) ((i)>0 || (i)<=LUA_REGISTRYINDEX ? (i):lua_gettop(L)+(i)+1)

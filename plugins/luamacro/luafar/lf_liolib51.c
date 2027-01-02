@@ -30,7 +30,11 @@
 #include "lf_string.h"
 
 #undef lua_popen
+#ifdef _WIN32
 #define lua_popen(L,c,m)	((void)L, _wpopen(c,m))
+#else
+#define lua_popen(L,c,m)	((void)L, fflush(NULL), _wpopen(c,m))
+#endif
 
 
 #define IO_INPUT	1
@@ -595,7 +599,10 @@ static int f_write(lua_State *L)
 }
 
 /* _fseeki64 and _ftelli64 work incorrectly when compiled with MinGW hence the following: */
-#if defined(__MINGW32__)
+#if !defined(_WIN32)
+	#define FSEEK fseeko
+	#define FTELL ftello
+#elif defined(__MINGW32__)
 	#define FSEEK fseeko64
 	#define FTELL ftello64
 #else

@@ -355,8 +355,15 @@ static int str_format(lua_State *L)
 					else
 					{
 						wchar_t buffW[MAX_ITEM];	/* to store the formatted item */
+#ifdef _WIN32
 						lua_pushstring(L, form);
 						_snwprintf(buffW, MAX_ITEM, check_utf8_string(L,-1,NULL), s);
+#else
+						/* "%s" is a multibyte string in the standard wide functions */
+						form[strlen(form) - 1] = '\0';
+						lua_pushfstring(L, "%sls", form);
+						swprintf(buffW, MAX_ITEM, check_utf8_string(L,-1,NULL), s);
+#endif
 						buffW[MAX_ITEM-1] = L'\0';
 						lua_pop(L, 1);
 						push_utf8_string(L, buffW, -1);

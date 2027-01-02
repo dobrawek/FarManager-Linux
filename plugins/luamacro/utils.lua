@@ -467,6 +467,8 @@ end
 local CharNames = { ["."]="Dot", ["<"]="Less", [">"]="More", ["|"]="Pipe", ["/"]="Slash",
                     [":"]="Colon", ["?"]="Question", ["*"]="Asterisk", ['"']="Quote" }
 
+local DirPattern = package.config:sub(1,1)=="\\" and "^.*\\" or "^.*/"
+
 local function AddRecordedMacro (srctable, filename)
   local area = srctable.area:lower()
   if not AllAreaNames[area] then return end
@@ -476,7 +478,7 @@ local function AddRecordedMacro (srctable, filename)
   local key = srctable.key
   -- check correspondence between (a) filename and (b) area_key
   if ("%s_%s"):format(area, (key:gsub(".",CharNames))):lower() ~=
-     filename:gsub("^.*\\",""):sub(1,-5):lower() then return
+     filename:gsub(DirPattern,""):sub(1,-5):lower() then return
   end
 
   if srctable.code and srctable.code:sub(1,1) ~= "@" then
@@ -936,7 +938,7 @@ local function InitMacroSystem()
 end
 
 local function WriteOneMacro (dir, macro)
-  local fname = ("%s\\%s_%s.lua"):format(dir, macro.area, (macro.key:gsub(".", CharNames)))
+  local fname = JoinPath(dir, ("%s_%s.lua"):format(macro.area, (macro.key:gsub(".", CharNames))))
 
   local attr = win.GetFileAttr(fname)
   if attr then win.SetFileAttr(fname, "") end

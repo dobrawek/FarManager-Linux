@@ -418,6 +418,11 @@ end
 local function ShowAndPass(...) far.Show(...) return ... end
 
 local function ShowCmdLineHelp()
+  if not win.ShellExecute then -- no .chm viewer outside of Windows
+    far.Message("lm:about\nlm:browser\nlm:load [<paths>]\nlm:save\nlm:unload\nlua:[@]<code>|<file>\nmoon:[@]<code>|<file>",
+      "LuaMacro", nil, "l")
+    return
+  end
   local windir, fardir = win.GetEnv("WINDIR"), win.GetEnv("FARHOME")
   if windir and fardir then
     local lang = win.GetEnv("FARLANG")
@@ -455,7 +460,7 @@ local function Open_CommandLine (strCmdLine)
         local function errorhandler(err) win.OutputDebugString(debug.traceback(err)) end
         local function Quit(n) actl.Quit(n) Keys("Esc") end
         local OK, R
-        R = win.JoinPath(far.PluginStartupInfo().ModuleDir, "test\\macrotest.lua")
+        R = win.JoinPath(far.PluginStartupInfo().ModuleDir, "test", "macrotest.lua")
         R = loadfile(R) or Quit(1)
         OK, R = pcall(R)
         OK = OK or Quit(2)
@@ -693,7 +698,8 @@ local function Init()
     JoinPath(modules, "?", "init.moon;") ..
     package.moonpath
   package.cpath =
-    JoinPath(macros, win.IsProcess64bit() and "lib64" or "lib32", "?.dll;") ..
+    JoinPath(macros, win.IsProcess64bit() and "lib64" or "lib32",
+             package.config:sub(1,1)=="\\" and "?.dll;" or "?.so;") ..
     package.cpath
 
   PluginIsReady = true

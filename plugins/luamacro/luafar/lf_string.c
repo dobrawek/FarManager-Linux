@@ -1,4 +1,11 @@
-﻿#include <shlobj.h>
+﻿#ifdef _WIN32
+#include <shlobj.h>
+#else
+#include <windows.h>
+#include <ctype.h>
+#include <termios.h>
+#include <unistd.h>
+#endif
 #include "lf_string.h"
 #include "lf_util.h"
 
@@ -101,6 +108,9 @@ const char *safe_luaL_tolstring(lua_State *L, int idx, size_t *len)
 // This function was initially taken from Lua 5.0.2 (loadlib.c)
 void pusherrorcode(lua_State *L, int error)
 {
+#ifndef _WIN32
+	lua_pushstring(L, strerror(error));
+#else
 	wchar_t buffer[256];
 	const int BUFSZ = ARRSIZE(buffer);
 	int num = FormatMessageW(FORMAT_MESSAGE_IGNORE_INSERTS | FORMAT_MESSAGE_FROM_SYSTEM,
@@ -110,6 +120,7 @@ void pusherrorcode(lua_State *L, int error)
 		push_utf8_string(L, buffer, num);
 	else
 		lua_pushfstring(L, "system error %d\n", error);
+#endif
 }
 
 void pusherror(lua_State *L)
@@ -373,6 +384,12 @@ int ustring_WideCharToMultiByte(lua_State *L)
 		}
 	}
 
+#ifndef _WIN32
+	// Only UTF-8 is supported. Do not return an empty string for the rest.
+	if (numchars && !WideCharToMultiByte(codepage, dwFlags, src, (int)numchars, NULL, 0, NULL, NULL))
+		return SysErrorReturn(L);
+#endif
+
 	push_multibyte_string(L, codepage, src, numchars, dwFlags);
 	return 1;
 }
@@ -454,6 +471,7 @@ int ustring_GetOEMCP(lua_State* L)
 	return lua_pushinteger(L, GetOEMCP()), 1;
 }
 
+#ifdef _WIN32 // Console and system code pages, drives
 int ustring_GetConsoleCP(lua_State* L)
 {
 	return lua_pushinteger(L, GetConsoleCP()), 1;
@@ -573,6 +591,7 @@ int ustring_GetDriveType(lua_State *L)
 	lua_pushstring(L, out);
 	return 1;
 }
+#endif
 
 int ustring_Uuid(lua_State* L)
 {
@@ -661,6 +680,7 @@ int ustring_SearchPath(lua_State *L)
 	return 0;
 }
 
+#ifdef _WIN32
 int ustring_GlobalMemoryStatus(lua_State *L)
 {
 	MEMORYSTATUSEX ms;
@@ -680,6 +700,7 @@ int ustring_GlobalMemoryStatus(lua_State *L)
 	PutNumToTable(L, "AvailExtendedVirtual", (double) ms.ullAvailExtendedVirtual);
 	return 1;
 }
+#endif
 
 int ustring_Sleep(lua_State *L)
 {
@@ -801,6 +822,7 @@ int ustring_GetFileAttr(lua_State *L)
 	return 1;
 }
 
+#ifdef _WIN32
 int ustring_SHGetFolderPath(lua_State *L)
 {
 	wchar_t pszPath[MAX_PATH];
@@ -820,6 +842,7 @@ int ustring_SHGetFolderPath(lua_State *L)
 
 	return 1;
 }
+#endif
 
 void push_utf16_string(lua_State* L, const wchar_t* str, intptr_t numchars)
 {
@@ -889,6 +912,16 @@ static int ustring_system(lua_State *L)
 {
 	const wchar_t *str = opt_utf8_string(L, 1, NULL);
 
+#ifndef _WIN32
+	// The command can change the terminal mode, same as in Windows
+	struct termios Mode;
+	const BOOL ModeRead = tcgetattr(STDIN_FILENO, &Mode) == 0;
+
+	lua_pushinteger(L, _wsystem(str));
+
+	if (ModeRead)
+		tcsetattr(STDIN_FILENO, TCSADRAIN, &Mode);
+#else
 	const HANDLE
 		InputHandle = GetStdHandle(STD_INPUT_HANDLE),
 		OutputHandle = GetStdHandle(STD_INPUT_HANDLE);
@@ -908,6 +941,7 @@ static int ustring_system(lua_State *L)
 
 	if (OutputModeRead)
 		SetConsoleMode(OutputHandle, OutputMode);
+#endif
 
 	return 1;
 }
@@ -936,6 +970,7 @@ int ustring_SetCurrentDir (lua_State *L)
 	return SysErrorReturn(L);
 }
 
+#ifdef _WIN32
 int ustring_GetKeyState (lua_State *L)
 {
 	int nVirtKey = (int)luaL_checkinteger(L, 1);
@@ -944,31 +979,34 @@ int ustring_GetKeyState (lua_State *L)
 	lua_pushboolean(L, state&0x0001); // Is key toggled?
 	return 2;
 }
+#endif
 
 const luaL_Reg ustring_funcs[] =
 {
+#ifdef _WIN32 // Not available elsewhere
 	PAIR( ustring, EnumSystemCodePages),
-	PAIR( ustring, GetACP),
 	PAIR( ustring, GetConsoleCP),
 	PAIR( ustring, GetConsoleOutputCP),
 	PAIR( ustring, GetCPInfo),
-	PAIR( ustring, GetCurrentDir),
 	PAIR( ustring, GetDriveType),
-	PAIR( ustring, GetFileAttr),
 	PAIR( ustring, GetKeyState),
 	PAIR( ustring, GetLogicalDriveStrings),
-	PAIR( ustring, GetOEMCP),
 	PAIR( ustring, GlobalMemoryStatus),
+	PAIR( ustring, SetConsoleCP),
+	PAIR( ustring, SetConsoleOutputCP),
+	PAIR( ustring, SHGetFolderPath),
+#endif
+	PAIR( ustring, GetACP),
+	PAIR( ustring, GetCurrentDir),
+	PAIR( ustring, GetFileAttr),
+	PAIR( ustring, GetOEMCP),
 	PAIR( ustring, lenW),
 	PAIR( ustring, MultiByteToWideChar ),
 	PAIR( ustring, OemToUtf8),
 	PAIR( ustring, OutputDebugString),
 	PAIR( ustring, SearchPath),
-	PAIR( ustring, SetConsoleCP),
-	PAIR( ustring, SetConsoleOutputCP),
 	PAIR( ustring, SetCurrentDir),
 	PAIR( ustring, SetFileAttr),
-	PAIR( ustring, SHGetFolderPath),
 	PAIR( ustring, Sleep),
 	PAIR( ustring, subW),
 	PAIR( ustring, system),

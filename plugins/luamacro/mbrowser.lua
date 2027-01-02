@@ -106,7 +106,7 @@ local function GetItems (fcomp, sortmark, onlyactive)
       m.description = m.description and norm_utf8(m.description) or "index="..index
       menuitems[#menuitems+1] = m
       m.title = evalMenuItemTitle(m)
-      local title = m.title or "<"..m.FileName:match("[^%\\]+$")..">"
+      local title = m.title or "<"..m.FileName:match("[^\\/]+$")..">"
       m.shortTitle = shorten(title, maxTitleW)
       local s = ""
       local codes = {"P","C","D"}
@@ -200,7 +200,7 @@ end
 local function LocateFile (fname)
   local attr = win.GetFileAttr(fname)
   if attr and not attr:find"d" then
-    local dir, name = fname:match("^(.*\\)([^\\]*)$")
+    local dir, name = fname:match(package.config:sub(1,1)=="\\" and "^(.*\\)([^\\]*)$" or "^(.*/)([^/]*)$")
     if panel.SetPanelDirectory(nil, 1, dir) then
       local pinfo = panel.GetPanelInfo(nil, 1)
       for i=1, pinfo.ItemsNumber do

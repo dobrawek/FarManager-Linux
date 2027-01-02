@@ -1,7 +1,9 @@
 ﻿//---------------------------------------------------------------------------
 
 #include <windows.h>
+#ifdef _WIN32
 #include <rpc.h>
+#endif
 #include <stdlib.h>
 #include <ctype.h>
 #include <math.h>
@@ -146,6 +148,7 @@ static lua_CFunction luaopen_ffi = NULL;
 static lua_CFunction luaopen_jit = NULL;
 int IsLuaJIT(void) { return luaopen_jit != NULL; }
 
+#ifdef _WIN32 // The native build always uses the built-in Lua 5.1
 BOOL WINAPI DllMain(HANDLE hDll, DWORD dwReason, LPVOID lpReserved)
 {
 	(void) lpReserved;
@@ -163,6 +166,7 @@ BOOL WINAPI DllMain(HANDLE hDll, DWORD dwReason, LPVOID lpReserved)
 	}
 	return TRUE;
 }
+#endif
 
 HANDLE GetLuaStateTimerQueue(lua_State *L)
 {
@@ -385,7 +389,7 @@ static int far_PluginStartupInfo(lua_State *L)
 
 	for(const wchar_t *p = pd->Info->ModuleName; *p; p++)
 	{
-		if (*p == L'\\')
+		if (*p == LF_DIRSEP)
 			len = p - pd->Info->ModuleName;
 	}
 
@@ -1105,7 +1109,7 @@ void LF_Error(lua_State *L, const wchar_t* aMsg)
 	if (!aMsg) aMsg = L"<non-string error message>";
 
 	lua_pushlstring(L, (const char*)Info->ModuleName, wcslen(Info->ModuleName)*sizeof(wchar_t));
-	lua_pushlstring(L, (const char*)L":\n", 4);
+	lua_pushlstring(L, (const char*)L":\n", 2*sizeof(wchar_t));
 	LF_Gsub(L, aMsg, L"\n\t", L"\n   ");
 	lua_concat(L, 3);
 	if (1 == LF_Message(L, (const wchar_t*)lua_tostring(L,-1), L"Error", L"OK;Mute", "wl", NULL, NULL))
@@ -2882,7 +2886,7 @@ static int luaopen_far(lua_State *L)
 
 void LF_RunLuafarInit(lua_State* L)
 {
-	const wchar_t *filename = L"\\luafar_init.lua";
+	const wchar_t *filename = LF_DIRSEP_W L"luafar_init.lua";
 	wchar_t buf[2048];
 	int size;
 

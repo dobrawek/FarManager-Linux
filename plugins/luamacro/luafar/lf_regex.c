@@ -449,7 +449,7 @@ int rx_gsub(lua_State *L, int is_function, int is_wide)
 						else
 						{
 							lua_pushlstring(L, (const char*)Name, NameLen*sizeof(wchar_t));
-							lua_pushlstring(L, "\0\0", sizeof(wchar_t));
+							lua_pushlstring(L, LF_WNULL);
 							lua_concat(L, 2);
 							int r = RegExpControl(fregex->hnd, RECTL_NAMEDGROUPINDEX, 0, (void*)lua_tostring(L,-1));
 							lua_pop(L, 1);

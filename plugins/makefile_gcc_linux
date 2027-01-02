@@ -11,7 +11,7 @@ native:
 
 # Command line variables win over the makefiles and are inherited from the parent make.
 # Most of them would silently redirect the output or drop the required flags, so only the known ones are accepted.
-ALLOWED_ARGS := CC CXX GCC_PREFIX DEBUG USERC USERCPP INSTALL_DIR
+ALLOWED_ARGS := CC CXX GCC_PREFIX DEBUG USERC USERCPP INSTALL_DIR LUA_DIR
 UNKNOWN_ARGS := $(filter-out $(ALLOWED_ARGS),$(foreach i,$(.VARIABLES),$(if $(filter command,$(firstword $(origin $(i)))),$(i))))
 ifneq (,$(strip $(UNKNOWN_ARGS)))
 $(error Unsupported command line variables: $(strip $(UNKNOWN_ARGS)). Supported: $(ALLOWED_ARGS))
@@ -28,6 +28,8 @@ ifneq (,$(findstring t,$(SHORT_FLAGS))$(findstring i,$(SHORT_FLAGS)))
 $(error "-t" and "-i" are not supported)
 endif
 
+comma := ,
+
 # These would be picked up from the environment by the original makefiles
 undefine ADDOUTDIR
 undefine ANSI
@@ -35,6 +37,8 @@ undefine COMMON
 undefine DEF_NAME
 undefine DOCS
 undefine EXT
+undefine POSIX_GENERATED
+undefine POSIX_LIBS
 undefine PRECOMPILED_HEADER
 undefine RC_NAME
 
@@ -57,6 +61,28 @@ override RES =
 # Arclite: include the real rules straight away
 override BUILD = 1
 
+# The contract with makefile_gcc of the plugins, the same as in build-mac.py (where CLANG is also defined):
+# - FAR_POSIX is 1. Everything that is not for Windows must be under "ifeq ($(FAR_POSIX),1)".
+# - USERC, USERCPP: their include directories precede common/posix.
+# - POSIX_LIBS, optional: the libraries for the plugin and for its posix_test.cpp, e.g. -larchive.
+# - POSIX_GENERATED, optional: what to make before the compilation, files or a phony target.
+#   The rules are in makefile_gcc, the results must be in .gitignore.
+# - LUA_DIR: an absolute path to "src" of the original Lua 5.1.5, see prepare-lua.py.
+# - LUA: the Lua 5.1 interpreter for the generators, $(LUA_DIR)/lua or the one from PATH.
+override FAR_POSIX = 1
+
+# Nothing is downloaded here. Nothing is checked until a plugin really uses these variables.
+ifneq (,$(word 2,$(LUA_DIR)))
+$(error LUA_DIR="$(LUA_DIR)": spaces are not supported)
+endif
+LUA_SOURCES := $(abspath $(LUA_DIR))
+lua_error = $(if $(filter clean_native,$(MAKECMDGOALS)),,$(error $(1) Run: export LUA_DIR="$$(python3 $(abspath ../prepare-lua.py))"))
+override LUA_DIR = $(if $(and $(wildcard $(LUA_SOURCES)/lua.h),$(wildcard $(LUA_SOURCES)/lapi.c)),$(LUA_SOURCES),$(call lua_error,LUA_DIR="$(LUA_SOURCES)" is not the "src" directory of Lua 5.1.5.))
+LUA = $(or $(wildcard $(LUA_DIR)/lua),$(shell command -v lua5.1 || command -v luajit),$(call lua_error,The Lua 5.1 interpreter is not found.))
+# They can come from the environment. Exporting would expand them for every plugin.
+unexport LUA_DIR
+unexport LUA
+
 # Everything must stay in a separate directory, not shared with the Windows build.
 # The makefiles included below cannot change these.
 include ../../far/makefile_gcc_linux_arch
@@ -76,7 +102,6 @@ endif
 # CPPFLAGS include CFLAGS.
 # -Wa,-mbig-obj is a COFF option of the assembler.
 # common/posix provides <windows.h> for the plugin API.
-comma := ,
 CFLAGS := $(filter-out -Wa$(comma)-mbig-obj,$(CFLAGS)) -I $(COMMON)/posix -fPIC -Wno-fatal-errors -MMD -MP
 
 SONAME = $(NAME).so
@@ -100,6 +125,8 @@ $(OBJDIR):
 # The flags are a part of the makefiles, so the objects built with the old ones are out of date
 $(OBJS) $(LOAD_TEST).o $(addsuffix .o,$(FUNC_TEST)): $(MAKEFILE_DIR)makefile_gcc_linux ../../far/makefile_gcc_linux_arch $(MAKEFILE_DIR)makefile_gcc_def_inc $(MAKEFILE_DIR)makefile_gcc_target_inc makefile_gcc | $(OBJDIR)
 
+$(OBJS): | $(POSIX_GENERATED)
+
 ifdef PRECOMPILED_HEADER
 PCH = $(OBJDIR)/$(PRECOMPILED_HEADER).gch
 $(PCH): | $(OBJDIR)
@@ -117,7 +144,8 @@ $(SO): $(OBJS) $(VERSION_SCRIPT)
 		-Wl,-soname,$(SONAME) \
 		-Wl,-z,defs \
 		-Wl,--version-script=$(VERSION_SCRIPT) \
-		$(addprefix -Wl$(comma)--require-defined=,$(EXPORTS))
+		$(addprefix -Wl$(comma)--require-defined=,$(EXPORTS)) \
+		$(POSIX_LIBS)
 
 $(DSTDOCS): | $(SO)
 
@@ -145,7 +173,7 @@ $(FUNC_TEST).o: posix_test.cpp | $(SO)
 	$(CXX) -c $(CPPFLAGS) -I . -o $@ $<
 
 $(FUNC_TEST): $(FUNC_TEST).o
-	$(CXX) $(LINUX_LINK_ARCH) -o $@ $< -ldl
+	$(CXX) $(LINUX_LINK_ARCH) -o $@ $< $(POSIX_LIBS) -ldl
 endif
 
 # The library must be a shared ELF object, export exactly what the DLL does, load and describe itself correctly.
@@ -162,7 +190,8 @@ check: native $(LOAD_TEST) $(FUNC_TEST)
 
 # Only the files made by this makefile are removed. The directories are removed only if nothing else is left there.
 NATIVE_FILES = $(OBJS) $(OBJS:.o=.d) $(PCH) $(PCH:.gch=.d) $(VERSION_SCRIPT) $(LOAD_TEST) $(LOAD_TEST).o $(LOAD_TEST).d $(FUNC_TEST) $(addprefix $(FUNC_TEST),$(if $(FUNC_TEST),.o .d)) $(SO) $(DSTDOCS)
-NATIVE_DIRS = $(filter-out $(OBJDIR),$(patsubst %/,%,$(sort $(dir $(OBJS))))) $(OBJDIR) $(BASEDIR)
+# The nested directories go first
+NATIVE_DIRS = $(shell printf '%s\n' $(filter-out $(OBJDIR),$(patsubst %/,%,$(dir $(OBJS)))) | LC_ALL=C sort -ru) $(OBJDIR) $(BASEDIR)
 
 .PHONY: clean_native
 clean_native:

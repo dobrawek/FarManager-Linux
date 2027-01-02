@@ -2,9 +2,11 @@
 #include <windows.h>
 #include <stdlib.h>
 #include <signal.h>
+#include "lf_common.h"
 #include "lf_luafar.h"
 
-#ifdef _MSC_VER
+#if defined _MSC_VER || !defined _WIN32
+// The list of exports is in luamacro.vc.def
 #define LUAPLUG WINAPI
 #else
 #define LUAPLUG WINAPI __declspec(dllexport)
@@ -81,7 +83,12 @@ static intptr_t WINAPI DlgProc(HANDLE hDlg, intptr_t Msg, intptr_t Param1, void 
 static void InitGlobal (Global *g, HINSTANCE hDll)
 {
 	size_t PluginDirSize = sizeof(g->PluginDir) / sizeof(g->PluginDir[0]);
+#ifdef _WIN32
 	size_t RetSize = GetModuleFileNameW(hDll, g->PluginDir, (DWORD)PluginDirSize);
+#else
+	size_t RetSize = lf_get_own_file_name(g->PluginDir, (DWORD)PluginDirSize);
+	(void) hDll;
+#endif
 	TPluginData PD = { NULL,NULL,&g->PluginId,DlgProc,0,NULL,NULL,NULL,laction,SIG_DFL };
 	g->PluginData = PD;
 	g->InitStage = 0;
@@ -89,7 +96,7 @@ static void InitGlobal (Global *g, HINSTANCE hDll)
 	g->LS = NULL;
 	if (RetSize && RetSize < PluginDirSize)
 	{
-		wcsrchr(g->PluginDir, L'\\')[1] = 0;
+		wcsrchr(g->PluginDir, LF_DIRSEP)[1] = 0;
 		g->LS = luaL_newstate();
 	}
 	InitializeCriticalSection(&g->CritSection);
@@ -104,6 +111,7 @@ static void DestroyGlobal (Global *g)
 	DeleteCriticalSection(&g->CritSection);
 }
 
+#ifdef _WIN32
 BOOL WINAPI DllMain(HANDLE hDll, DWORD dwReason, LPVOID lpReserved)
 {
 	(void) lpReserved;
@@ -115,6 +123,17 @@ BOOL WINAPI DllMain(HANDLE hDll, DWORD dwReason, LPVOID lpReserved)
 
 	return TRUE;
 }
+#else
+__attribute__((constructor)) static void OnLoad(void)
+{
+	InitGlobal(&G, NULL);
+}
+
+__attribute__((destructor)) static void OnUnload(void)
+{
+	DestroyGlobal(&G);
+}
+#endif
 
 // This function must have __cdecl calling convention, it is not `LUAPLUG'.
 __declspec(dllexport) int luaopen_luaplug(lua_State *L)
@@ -165,7 +184,14 @@ void LUAPLUG GetGlobalInfoW(struct GlobalInfo *globalInfo)
 		}
 
 		if (LF_GetGlobalInfo(G.LS, globalInfo, G.PluginDir))
+		{
 			G.PluginId = globalInfo->Guid;
+#ifndef _WIN32
+			// The version in _globalinfo.lua is that of the Windows API.
+			// The native API is younger and still changes, so the library works only with the version it was built for.
+			globalInfo->MinFarVersion = FARMANAGERVERSION;
+#endif
+		}
 		else
 		{
 			lua_close(G.LS);
