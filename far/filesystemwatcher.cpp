@@ -40,7 +40,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "elevation.hpp"
 #include "exception_handler.hpp"
 #include "pathmix.hpp"
+#ifdef _WIN32
 #include "log.hpp"
+#endif
 #include "notification.hpp"
 
 // Platform:
@@ -56,9 +58,18 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "common/string_utils.hpp"
 
 // External:
+#ifndef _WIN32
+#include "platform.terminal.hpp"
+
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/inotify.h>
+#include <unistd.h>
+#endif
 
 //----------------------------------------------------------------------------
 
+#ifdef _WIN32
 class background_watcher: public singleton<background_watcher>
 {
 	IMPLEMENTS_SINGLETON;
@@ -359,3 +370,212 @@ void FileSystemWatcher::callback_notify()
 	LOGDEBUG(L"Continue monitoring {}"sv, m_Directory);
 	read_async();
 }
+
+#else
+
+FileSystemWatcher::FileSystemWatcher(const string_view EventId, const string_view Directory):
+	m_EventId(EventId),
+	m_Directory(Directory)
+{
+	restart_if_needed();
+}
+
+FileSystemWatcher::~FileSystemWatcher()
+{
+	m_Stop.set();
+}
+
+void FileSystemWatcher::restart_if_needed()
+{
+	SCOPED_ACTION(std::scoped_lock)(m_CS);
+
+	if (m_Active)
+		return;
+
+	if (m_Thread.joinable())
+		m_Thread.join();
+
+	const auto Path = os::fs::to_native(m_Directory);
+	auto Descriptor = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+	if (Descriptor == -1)
+		return;
+
+	if (Descriptor <= STDERR_FILENO)
+	{
+		const auto Duplicate = fcntl(Descriptor, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+		close(Descriptor);
+		if (Duplicate == -1)
+			return;
+
+		Descriptor = Duplicate;
+	}
+
+	os::handle Handle(os::terminal::to_handle(Descriptor));
+	constexpr auto Mask = IN_ONLYDIR | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO |
+		IN_ATTRIB | IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF;
+	if (inotify_add_watch(Descriptor, Path.c_str(), Mask) == -1)
+		return;
+
+	m_Active = true;
+	SCOPE_FAIL{ m_Active = false; };
+	m_Thread = os::thread(&FileSystemWatcher::process, this, std::move(Handle));
+}
+
+void FileSystemWatcher::process(os::handle Handle)
+{
+	const auto Descriptor = os::terminal::to_descriptor(Handle.native_handle());
+	pollfd Handles[] =
+	{
+		{ os::terminal::to_descriptor(m_Stop.native_handle()), POLLIN, 0 },
+		{ Descriptor, POLLIN, 0 },
+	};
+
+	// Keep draining the queue during the notification interval so a rename or
+	// deletion can invalidate the watch immediately, even during a burst.
+	using clock = std::chrono::steady_clock;
+	auto NextNotification = clock::now();
+	bool Pending = false;
+	char Buffer[4096];
+	for (;;)
+	{
+		const auto Timeout = Pending?
+			static_cast<int>(std::max(0ms, std::chrono::ceil<std::chrono::milliseconds>(NextNotification - clock::now())).count()) :
+			-1;
+		const auto Ready = poll(Handles, std::size(Handles), Timeout);
+		if (Ready == -1 && errno == EINTR)
+			continue;
+
+		if (Handles[0].revents)
+			return;
+
+		if (Ready == -1 || (Ready && Handles[1].revents != POLLIN))
+			break;
+
+		bool Invalidated = false;
+		// Bound each batch so a continuously busy directory cannot starve notifications.
+		for (unsigned Batch = 0; Ready && Batch != 16; ++Batch)
+		{
+			if (m_Stop.is_signaled())
+				return;
+
+			const auto Size = read(Descriptor, Buffer, sizeof(Buffer));
+			if (Size == -1 && errno == EINTR)
+				continue;
+
+			if (Size == -1 && errno == EAGAIN)
+				break;
+
+			if (Size <= 0)
+			{
+				Invalidated = true;
+				break;
+			}
+
+			Pending = true;
+			// A moved directory retains its watch. Reopen the original path on the next refresh.
+			for (ssize_t Offset = 0; Offset < Size;)
+			{
+				inotify_event Event;
+				std::memcpy(&Event, Buffer + Offset, sizeof(Event));
+				if (Event.mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT | IN_Q_OVERFLOW))
+				{
+					Invalidated = true;
+					break;
+				}
+				Offset += sizeof(Event) + Event.len;
+			}
+
+			if (Invalidated)
+				break;
+		}
+
+		if (Invalidated)
+			break;
+
+		if (Pending && clock::now() >= NextNotification)
+		{
+			if (m_Stop.is_signaled())
+				return;
+
+			message_manager::instance().notify(m_EventId);
+			Pending = false;
+			NextNotification = clock::now() + 1s;
+		}
+	}
+
+	Handle = {};
+	m_Active = false;
+	if (!m_Stop.is_signaled())
+		message_manager::instance().notify(m_EventId);
+}
+#endif
+
+#if defined(ENABLE_TESTS) && !defined(_WIN32)
+
+#include "testing.hpp"
+
+#include <filesystem>
+
+TEST_CASE("filesystemwatcher.posix.create_move_restart_teardown")
+{
+	string Temp;
+	REQUIRE(os::fs::GetTempPath(Temp));
+	auto Root = os::fs::to_native(Temp + L"far_watcher_XXXXXX"sv);
+	REQUIRE(mkdtemp(Root.data()));
+	SCOPE_EXIT
+	{
+		std::error_code Error;
+		std::filesystem::remove_all(Root, Error);
+	};
+
+	const auto Directory = Root + "/watched";
+	const auto Moved = Root + "/moved";
+	REQUIRE(std::filesystem::create_directory(Directory));
+
+	constexpr auto EventId = L"filesystemwatcher.posix.changed"sv;
+	auto& Manager = message_manager::instance();
+	unsigned Notifications = 0;
+	listener Listener(EventId, [&]{ ++Notifications; });
+
+	const auto CreateFile = [&](const char* Name)
+	{
+		// Read-only close avoids a second, independent IN_CLOSE_WRITE notification.
+		const auto Descriptor = open((Directory + '/' + Name).c_str(), O_CREAT | O_EXCL | O_RDONLY | O_CLOEXEC, 0600);
+		REQUIRE(Descriptor != -1);
+		REQUIRE(close(Descriptor) == 0);
+	};
+
+	const auto WaitForChange = [&]
+	{
+		using clock = std::chrono::steady_clock;
+		const auto Deadline = clock::now() + 5s;
+		while (!Notifications && clock::now() < Deadline)
+		{
+			Manager.dispatch();
+			if (!Notifications)
+				std::this_thread::sleep_for(10ms);
+		}
+		REQUIRE(Notifications == 1);
+		Notifications = 0;
+	};
+
+	{
+		FileSystemWatcher Watcher(EventId, os::fs::from_native(Directory));
+		CreateFile("first");
+		WaitForChange();
+
+		std::filesystem::rename(Directory, Moved);
+		REQUIRE(std::filesystem::create_directory(Directory));
+		WaitForChange();
+
+		Watcher.restart_if_needed();
+		CreateFile("second");
+		WaitForChange();
+	}
+
+	CreateFile("after_teardown");
+	Manager.dispatch();
+	CHECK(Notifications == 0);
+}
+
+#endif

@@ -1035,9 +1035,10 @@ static int mainImpl(std::span<const wchar_t* const> const Args)
 
 #ifdef _WIN32
 	register_restart(!Args.empty());
-#endif
 
+	// POSIX processes inherit their environment, there is no system-wide reload.
 	SCOPED_ACTION(listener)(update_environment, [] { if (Global->Opt->UpdateEnvironment) ReloadEnvironment(); });
+#endif
 	SCOPED_ACTION(listener)(update_intl, [] { locale.invalidate(); });
 #ifdef _WIN32
 	// In POSIX the mounts are not cached, so there is nothing to update

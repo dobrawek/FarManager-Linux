@@ -45,16 +45,23 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 //----------------------------------------------------------------------------
 
+class message_manager;
+
 class wm_listener: noncopyable
 {
 public:
+#ifdef _WIN32
 	wm_listener();
+#else
+	explicit wm_listener(message_manager& Manager);
+#endif
 	~wm_listener();
 
 	void Check();
 	void enable_power_notifications();
 	void disable_power_notifications();
 
+#ifdef _WIN32
 	static HWND service_window();
 
 private:
@@ -69,6 +76,17 @@ private:
 	};
 	std::unique_ptr<std::remove_pointer_t<HPOWERNOTIFY>, powernotify_deleter> m_PowerNotify;
 	size_t m_PowerNotifyRefCount{};
+#else
+private:
+	struct watches;
+	void listen(message_manager& Manager, watches const& Watches);
+
+	os::event m_Stop{ os::event::type::manual, os::event::state::nonsignaled };
+	std::atomic_size_t m_PowerNotifyRefCount{};
+	std::exception_ptr m_ExceptionPtr;
+	std::atomic_bool m_Failed{};
+	os::thread m_Thread;
+#endif
 };
 
 #endif // WM_LISTENER_HPP_6C668719_5279_4CB7_81B0_448AC5165C00

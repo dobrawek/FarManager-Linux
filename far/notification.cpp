@@ -38,7 +38,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // Internal:
 #include "keyboard.hpp"
 #include "wm_listener.hpp"
+#ifdef _WIN32
 #include "log.hpp"
+#endif
 
 // Platform:
 
@@ -61,7 +63,11 @@ static const string_view EventNames[]
 static_assert(std::size(EventNames) == event_id_count);
 
 message_manager::message_manager():
+#ifdef _WIN32
 	m_Window(std::make_unique<wm_listener>())
+#else
+	m_Window(std::make_unique<wm_listener>(*this))
+#endif
 {
 }
 
@@ -145,16 +151,20 @@ void message_manager::notify(string_view const EventId, std::any&& Payload)
 			// We can safely deduplicate them and reduce spam.
 
 			// Linear, but should be fine. It's not like we have thousands of them here.
+#ifdef _WIN32
 			const auto Size = m_Messages.size();
+#endif
 			std::erase_if(m_Messages, [&](message const& Item)
 			{
 				return !Item.Payload.has_value() && Item.Id == EventId;
 			});
 
+#ifdef _WIN32
 			if (const auto NewSize = m_Messages.size(); NewSize < Size)
 			{
 				LOGTRACE(L"Queue deduplication for {}: {} messages removed"sv, EventId, Size - NewSize);
 			}
+#endif
 		}
 
 		m_Messages.emplace_back(message{ string{ EventId }, std::move(Payload) });
@@ -216,10 +226,12 @@ bool message_manager::dispatch()
 
 		auto HandlerIterator = EligibleHandlers.begin();
 
+#ifdef _WIN32
 		if (EligibleHandlers.empty())
 		{
 			LOGWARNING(L"No handlers for {}"sv, EventId);
 		}
+#endif
 
 		for (;;)
 		{
@@ -278,3 +290,40 @@ string listener::CreateEventName(string_view const ScopeName)
 {
 	return concat(ScopeName, L"::"sv, uuid::str(os::uuid::generate()));
 }
+
+#if defined(ENABLE_TESTS) && !defined(_WIN32)
+#include "testing.hpp"
+
+TEST_CASE("notification.posix.dispatch")
+{
+	auto& Manager = message_manager::instance();
+	std::vector<int> Received;
+	const listener::scope Scope{ L"notification.test"sv };
+	const listener First(Scope, [&](std::any const& Value)
+	{
+		Received.push_back(Value.has_value()? std::any_cast<int>(Value) : 0);
+	});
+	const listener Second(Scope, [&]{ Received.push_back(-1); });
+
+	REQUIRE(First.GetEventName() != Second.GetEventName());
+	const auto Id = uuid::parse(string_view(First.GetEventName()).substr(Scope.ScopeName.size() + 2));
+	REQUIRE((Id.Data3 >> 12) == 4);
+	REQUIRE((Id.Data4[0] >> 6) == 2);
+
+	{
+		const auto Suppress = Manager.suppressor();
+		os::thread Producer([&]
+		{
+			Manager.notify(First.GetEventName());
+			Manager.notify(First.GetEventName(), 1);
+			Manager.notify(First.GetEventName(), 2);
+			Manager.notify(First.GetEventName());
+		});
+		Producer.join();
+		REQUIRE_FALSE(Manager.dispatch());
+		REQUIRE(Received.empty());
+	}
+	REQUIRE(Manager.dispatch());
+	REQUIRE(Received == std::vector<int>{ 1, 2, 0 });
+}
+#endif

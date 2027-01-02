@@ -215,3 +215,9 @@ Startup (`main.cpp`) on Linux:
 - `%NAME%` is expanded in the same way as in Windows, but the names are case-sensitive.
 - Not applicable, Windows only: SEH and vectored handlers, CRT reports and the invalid parameter handler, `SetErrorMode`, the low-fragmentation heap, `RegisterApplicationRestart`, `SetConsoleKeyShortcuts`.
 - Not ported yet: crash handling, i.e. fatal signals (`unhandled_exception_filter`), `abort()` (`signal_handler`), `new_handler`, `restore_system_exception_handler`. `main.cpp` still uses all of them, so they will be linker errors until they are implemented.
+
+### System and directory notifications on Linux
+
+- The original message queue wakes the input loop. Changes to `/proc/self/mountinfo` request a fresh mount list. The listener also watches `/etc/localtime` and `/etc/locale.conf` with inotify to invalidate Far’s locale cache. The process keeps its current locale and inherited environment.
+- Power notifications depend on kernel `power_supply` events while a subscriber is active. There is no periodic battery check. If a container blocks a source, the other sources still work.
+- `FileSystemWatcher` uses inotify for one directory and its immediate entries. It groups ordinary changes into at most one refresh request per second. Moving or removing the directory, unmounting it or overflowing the queue invalidates the watch and requests a refresh immediately. On refresh, `restart_if_needed()` retries the original path.

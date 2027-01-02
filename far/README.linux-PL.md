@@ -215,3 +215,9 @@ Uruchamianie (`main.cpp`) w Linuksie:
 - `%NAZWA%` jest rozwijana tak samo jak w Windows, ale wielkość liter w nazwach ma znaczenie.
 - Nie dotyczy, tylko Windows: SEH i vectored handlers, raporty CRT i obsługa jego nieprawidłowych parametrów, `SetErrorMode`, low-fragmentation heap, `RegisterApplicationRestart`, `SetConsoleKeyShortcuts`.
 - Jeszcze nieprzeniesione: obsługa awarii, czyli krytyczne sygnały (`unhandled_exception_filter`), `abort()` (`signal_handler`), `new_handler`, `restore_system_exception_handler`. `main.cpp` nadal używa ich wszystkich, więc do czasu implementacji będą to błędy linkera.
+
+### Powiadomienia systemowe i zmiany w katalogach w Linuksie
+
+- Oryginalna kolejka komunikatów wybudza pętlę obsługi wejścia. Zmiany w `/proc/self/mountinfo` sygnalizują potrzebę ponownego odczytu listy montowań. Zmiany w `/etc/localtime` i `/etc/locale.conf` wykrywane przez inotify unieważniają pamięć podręczną ustawień regionalnych Fara. Proces zachowuje bieżące ustawienia regionalne i odziedziczone środowisko.
+- Powiadomienia o zasilaniu trafiają do aktywnych odbiorców po zdarzeniach `power_supply` z jądra. Far nie odpytuje okresowo baterii. Jeśli kontener blokuje jedno ze źródeł, pozostałe nadal działają.
+- `FileSystemWatcher` obserwuje przez inotify jeden katalog i jego bezpośrednią zawartość. Łączy zwykłe zmiany w najwyżej jedno żądanie odświeżenia na sekundę. Przeniesienie, usunięcie lub odmontowanie katalogu albo przepełnienie kolejki przerywa obserwację i od razu wywołuje żądanie odświeżenia. Podczas odświeżania `restart_if_needed()` ponawia próbę obserwacji pod pierwotną ścieżką.

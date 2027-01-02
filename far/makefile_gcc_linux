@@ -185,6 +185,7 @@ READY_SRCS = \
 	filemasks.cpp \
 	filepanels.cpp \
 	filestr.cpp \
+	filesystemwatcher.cpp \
 	filetype.cpp \
 	fileview.cpp \
 	flink.cpp \
@@ -215,6 +216,7 @@ READY_SRCS = \
 	modal.cpp \
 	namelist.cpp \
 	network.cpp \
+	notification.cpp \
 	palette.cpp \
 	panel.cpp \
 	panelmix.cpp \
@@ -258,6 +260,7 @@ READY_SRCS = \
 	vmenu.cpp \
 	vmenu2.cpp \
 	window.cpp \
+	wm_listener.cpp \
 	xlat.cpp \
 
 .PHONY: check
@@ -284,9 +287,11 @@ TEST_SRCS = \
 	eol.cpp \
 	filepanels.cpp \
 	filestr.cpp \
+	filesystemwatcher.cpp \
 	flink.cpp \
 	keyboard.cpp \
 	network.cpp \
+	notification.cpp \
 	pathmix.cpp \
 	platform.chrono.cpp \
 	platform.concurrency.cpp \
@@ -299,6 +304,7 @@ TEST_SRCS = \
 	string_utils.cpp \
 	testing.cpp \
 	vmenu.cpp \
+	wm_listener.cpp \
 
 # More tests without editing this file: EXTRA_TEST_SRCS=my_test.cpp
 TEST_SRCS += $(EXTRA_TEST_SRCS)
@@ -342,8 +348,12 @@ test_plugins:
 # All the temporary files stay in the output directory
 .PHONY: test
 ifeq ($(ENABLE_TESTS),1)
+# The message manager keeps a listener thread until process exit.
+# Keep it separate from tests that fork a single-threaded process.
+RUN_TESTS = TMPDIR="$(abspath $(OBJDIR))" $(TEST_RUNNER) --warn NoAssertions
 test: $(TEST_RUNNER) test_plugins
-	TMPDIR="$(abspath $(OBJDIR))" $(TEST_RUNNER) --warn NoAssertions
+	$(RUN_TESTS) '~notification.posix.*' '~filesystemwatcher.posix.*'
+	$(RUN_TESTS) 'notification.posix.*,filesystemwatcher.posix.*'
 
 check: | test
 else

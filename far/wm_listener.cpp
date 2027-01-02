@@ -38,23 +38,38 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // Internal:
 #include "notification.hpp"
+#ifdef _WIN32
 #include "exception_handler.hpp"
 #include "log.hpp"
+#else
+#include "keyboard.hpp"
+#endif
 
 // Platform:
 #include "platform.hpp"
 #include "platform.debug.hpp"
 #include "platform.fs.hpp"
 #include "platform.imports.hpp"
+#ifndef _WIN32
+#include "platform.terminal.hpp"
+#endif
 
 // Common:
 #include "common.hpp"
 #include "common/scope_exit.hpp"
 
 // External:
+#ifndef _WIN32
+#include <fcntl.h>
+#include <linux/netlink.h>
+#include <poll.h>
+#include <sys/inotify.h>
+#include <sys/socket.h>
+#endif
 
 //----------------------------------------------------------------------------
 
+#ifdef _WIN32
 static std::exception_ptr* WndProcExceptionPtr;
 static LRESULT CALLBACK WndProc(HWND Hwnd, UINT Msg, WPARAM wParam, LPARAM lParam)
 {
@@ -256,3 +271,164 @@ void wm_listener::WindowThreadRoutine(const os::event& ReadyEvent)
 
 	m_Hwnd = {};
 }
+#else
+
+static int watch_settings()
+{
+	const auto Descriptor = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+	if (Descriptor < 0)
+		return -1;
+
+	// Watch the parent so that replacing the file or symlink also works.
+	if (inotify_add_watch(Descriptor, "/etc", IN_MOVED_TO | IN_MOVED_FROM | IN_CREATE | IN_DELETE | IN_CLOSE_WRITE) >= 0)
+		return Descriptor;
+
+	close(Descriptor);
+	return -1;
+}
+
+static bool settings_changed(int const Descriptor)
+{
+	alignas(inotify_event) char Buffer[4096];
+	const auto Size = read(Descriptor, Buffer, sizeof(Buffer));
+	if (Size <= 0)
+		return false;
+
+	for (auto Ptr = Buffer; Ptr < Buffer + Size;)
+	{
+		const auto& Event = view_as<inotify_event>(Ptr);
+		if (Event.mask & IN_Q_OVERFLOW)
+			return true;
+
+		if (Event.len && (Event.name == "localtime"sv || Event.name == "locale.conf"sv))
+			return true;
+
+		Ptr += sizeof(Event) + Event.len;
+	}
+
+	return false;
+}
+
+static int watch_power()
+{
+	const auto Descriptor = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT);
+	if (Descriptor < 0)
+		return -1;
+
+	sockaddr_nl Address{};
+	Address.nl_family = AF_NETLINK;
+	Address.nl_groups = 1;
+	if (bind(Descriptor, reinterpret_cast<const sockaddr*>(&Address), sizeof(Address)) == 0)
+		return Descriptor;
+
+	close(Descriptor);
+	return -1;
+}
+
+static bool power_changed(int const Descriptor)
+{
+	char Buffer[8192];
+	sockaddr_nl Sender{};
+	socklen_t Length = sizeof(Sender);
+	const auto Size = recvfrom(Descriptor, Buffer, sizeof(Buffer), 0, reinterpret_cast<sockaddr*>(&Sender), &Length);
+	if (Size < 0)
+		return errno == ENOBUFS;
+
+	// Only kernel-originated events, with an exact NUL-delimited field.
+	return !Sender.nl_pid && std::string_view(Buffer, Size).contains("\0SUBSYSTEM=power_supply\0"sv);
+}
+
+// Register synchronously so that changes right after construction are observed.
+// Individual sources can be unavailable in containers. poll ignores -1.
+struct wm_listener::watches
+{
+	os::fs::detail::file_descriptor Mounts{ open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC) };
+	os::fs::detail::file_descriptor Settings{ watch_settings() };
+	os::fs::detail::file_descriptor Power{ watch_power() };
+};
+
+wm_listener::wm_listener(message_manager& Manager)
+{
+	// Construct the keyboard wake event before the manager finishes construction,
+	// so it outlives the notification thread during static destruction.
+	main_loop_process_messages();
+	m_Thread = os::thread([this, &Manager, Watches = watches{}]
+	{
+		try
+		{
+			listen(Manager, Watches);
+		}
+		catch (...)
+		{
+			m_ExceptionPtr = std::current_exception();
+			m_Failed = true;
+			main_loop_process_messages();
+		}
+	});
+}
+
+wm_listener::~wm_listener()
+{
+	m_Stop.set();
+	// m_Thread joins before any of the state it uses is destroyed.
+}
+
+void wm_listener::Check()
+{
+	if (m_Failed)
+		std::rethrow_exception(m_ExceptionPtr);
+}
+
+void wm_listener::enable_power_notifications()
+{
+	++m_PowerNotifyRefCount;
+}
+
+void wm_listener::disable_power_notifications()
+{
+	assert(m_PowerNotifyRefCount);
+	--m_PowerNotifyRefCount;
+}
+
+void wm_listener::listen(message_manager& Manager, watches const& Watches)
+{
+	pollfd Sources[]
+	{
+		{ os::terminal::to_descriptor(m_Stop.native_handle()), POLLIN, 0 },
+		{ Watches.Mounts.native_handle(), POLLPRI, 0 },
+		{ Watches.Settings.native_handle(), POLLIN, 0 },
+		{ Watches.Power.native_handle(), POLLIN, 0 },
+	};
+	auto& [Stop, Devices, Locale, Supply] = Sources;
+
+	for (;;)
+	{
+		if (poll(Sources, std::size(Sources), -1) < 0)
+		{
+			if (errno == EINTR)
+				continue;
+			throw std::system_error(errno, std::generic_category(), "poll");
+		}
+
+		if (Stop.revents)
+			return;
+
+		// mountinfo reports POLLPRI | POLLERR. POSIX panels reread the
+		// mount list, so no drive letter mask is needed in the payload.
+		if (Devices.revents & POLLPRI)
+			Manager.notify(update_devices);
+
+		if ((Locale.revents & POLLIN) && settings_changed(Locale.fd))
+			Manager.notify(update_intl);
+
+		if ((Supply.revents & (POLLIN | POLLERR)) && power_changed(Supply.fd) && m_PowerNotifyRefCount)
+			Manager.notify(update_power);
+
+		for (auto& Source: Sources)
+		{
+			if (Source.revents & (POLLNVAL | POLLHUP))
+				Source.fd = -1;
+		}
+	}
+}
+#endif

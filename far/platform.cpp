@@ -74,6 +74,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <gelf.h>
 #include <link.h>
 #include <poll.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <systemd/sd-bus.h>
 
@@ -1762,18 +1763,33 @@ namespace rtdl
 #endif
 	}
 
-#ifdef _WIN32
-
 	namespace uuid
 	{
 		UUID generate()
 		{
 			UUID Uuid;
+#ifdef _WIN32
 			UuidCreate(&Uuid);
+#else
+			auto Bytes = std::as_writable_bytes(std::span(&Uuid, 1));
+			while (!Bytes.empty())
+			{
+				const auto Size = getrandom(Bytes.data(), Bytes.size(), 0);
+				if (Size < 0 && errno == EINTR)
+					continue;
+				if (Size <= 0)
+					throw std::system_error(Size? errno : EIO, std::generic_category(), "getrandom");
+
+				Bytes = Bytes.subspan(Size);
+			}
+
+			// RFC 9562 UUIDv4, in the native byte order of the GUID fields.
+			Uuid.Data3 = (Uuid.Data3 & 0x0FFF) | 0x4000;
+			Uuid.Data4[0] = (Uuid.Data4[0] & 0x3F) | 0x80;
+#endif
 			return Uuid;
 		}
 	}
-#endif
 }
 
 #ifdef ENABLE_TESTS
