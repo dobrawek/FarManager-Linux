@@ -19,6 +19,8 @@ override READY := \
 	brackets \
 	drawline \
 	editcase \
+	filecase \
+	hlfviewer \
 	samefolder \
 
 ifneq (,$(filter-out $(ALLDIRS),$(READY)))
@@ -71,7 +73,7 @@ status:
 		if Log=$$($(MAKE) $(PLUGIN_ARGS) -C $$i -B -k check 2>&1); then \
 			Ready=$$((Ready + 1)); echo "OK      $$i"; \
 		else \
-			echo "FAILED  $$i: $$(printf '%s\n' "$$Log" | grep -m1 -E 'error: |undefined reference|\*\*\*|load test failed|unexpected')"; \
+			echo "FAILED  $$i: $$(printf '%s\n' "$$Log" | grep -m1 -E 'error: |undefined reference|\*\*\*|load test failed|functional test failed|unexpected')"; \
 		fi; \
 	done; \
 	echo "$$Ready of $(words $(ALLDIRS)) plugins built"; \

@@ -117,15 +117,18 @@ Wtyczki w Linuksie. Polecenia należy uruchamiać w katalogu `plugins`:
 
 | Polecenie | Działanie |
 | --- | --- |
-| `make -f makefile_all_gcc_linux -j8 check` | Buduje już przeniesione wtyczki i sprawdza, czy każdy plik `.so` eksportuje te same funkcje co DLL, ładuje się z kompletem symboli i zwraca właściwe metadane z `GetGlobalInfoW`. Musi się udać. |
+| `make -f makefile_all_gcc_linux -j8 check` | Buduje już przeniesione wtyczki i sprawdza, czy każdy plik `.so` eksportuje te same funkcje co DLL, ładuje się z kompletem symboli i zwraca właściwe metadane z `GetGlobalInfoW`. Potem uruchamia `posix_test.cpp` wtyczki, jeśli istnieje. Musi się udać. |
 | `make -f makefile_all_gcc_linux status` | Przebudowuje wszystkie wtyczki z `makefile_all_gcc` i wypisuje pierwszy błąd każdej nieudanej. Kończy się błędem, dopóki nie są przeniesione wszystkie. |
 | `make -f makefile_all_gcc_linux clean` | Usuwa pliki utworzone przez tę kompilację. Wszystko inne w katalogach wynikowych pozostaje. |
 
 - Nazwy, źródła, pliki `.def` i dokumentacja pochodzą z oryginalnego `makefile_gcc` każdej wtyczki. Jedna wtyczka: `make -C align -f ../makefile_gcc_linux`. Wyniki trafiają do `<wtyczka>/Release.64.linux.gcc`.
-- Budują się, 6 z 16: `align`, `autowrap`, `brackets`, `drawline`, `editcase`, `samefolder`. Nie ma jeszcze Fara dla Linuksa, w którym można je uruchomić, więc poza ładowaniem i metadanymi nic nie było testowane.
+- Budują się, 8 z 16: `align`, `autowrap`, `brackets`, `drawline`, `editcase`, `filecase`, `hlfviewer`, `samefolder`. Nie ma jeszcze Fara dla Linuksa, w którym można je uruchomić. `filecase` i `hlfviewer` są testowane na prawdziwych plikach przez eksportowane funkcje, ale z hostem testowym (`common/posix/plugin_test_host.hpp`). W pozostałych poza ładowaniem i metadanymi nic nie było testowane.
+- `filecase`: nic nigdy nie jest nadpisywane. Jeśli nowa nazwa już istnieje albo system plików nie obsługuje `RENAME_NOREPLACE`, element bez komunikatu zachowuje nazwę. Najprawdopodobniej dotyczy to każdej zmiany wielkości liter w systemach plików, które jej nie rozróżniają, np. FAT (nietestowane). Nazwy dowiązań są zmieniane, ale ich cele nie są odwiedzane. `\` i kropka na końcu są częścią nazwy.
+- `hlfviewer`: w `%NAZWA%` w wierszu poleceń wielkość liter ma znaczenie. Plik tymczasowy na niezapisany tekst jest w UTF-8 i może go czytać tylko użytkownik.
 - Katalog wynikowy jest stały. Dozwolone zmienne w wierszu poleceń: `CC`, `CXX`, `GCC_PREFIX`, `DEBUG`, `USERC`, `USERCPP`. Wszystkie inne są błędem, podobnie jak `-e`, `-i` i `-t`.
-- Nieprzeniesione, 10 z 16: `arclite`, `compare`, `emenu`, `farcmds`, `filecase`, `hlfviewer`, `luamacro`, `network`, `proclist`, `tmppanel`.
+- Nieprzeniesione, 8 z 16: `arclite`, `compare`, `emenu`, `farcmds`, `luamacro`, `network`, `proclist`, `tmppanel`. `compare` odczytuje Esc bezpośrednio z konsoli. W Linuksie podbierałoby to wejście Farowi, a API wtyczek nie ma zamiennika.
 - `plugins/common/posix/windows.h` zawiera tylko typy i funkcje tekstowe używane przez przeniesione wtyczki. Zakaz zaślepek obowiązuje także tam. Porównywanie jest binarne, nie językowe.
+- Nazwy plików należy konwertować przez `plugins/common/posix/native_name.hpp`: zasady są takie same jak w `os::fs`, także dla nazw niebędących UTF-8.
 - Linkowanie z `-z defs`: użycie nieprzeniesionego API jest błędem kompilacji lub linkowania.
 
 Uruchamianie (`main.cpp`) w Linuksie:

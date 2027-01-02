@@ -117,15 +117,18 @@ Plugins on Linux. Run in the `plugins` directory:
 
 | Command | Action |
 | --- | --- |
-| `make -f makefile_all_gcc_linux -j8 check` | Build the plugins that are already ported and verify that each `.so` exports the same functions as the DLL, loads with all the symbols resolved and returns the right metadata from `GetGlobalInfoW`. Must succeed. |
+| `make -f makefile_all_gcc_linux -j8 check` | Build the plugins that are already ported and verify that each `.so` exports the same functions as the DLL, loads with all the symbols resolved and returns the right metadata from `GetGlobalInfoW`. Then run `posix_test.cpp` of the plugin, if any. Must succeed. |
 | `make -f makefile_all_gcc_linux status` | Rebuild all the plugins from `makefile_all_gcc`, print the first error of each failed one. Fails until all of them are ported. |
 | `make -f makefile_all_gcc_linux clean` | Remove the files made by this build. Anything else in the output directories is kept. |
 
 - The names, sources, `.def` files and docs come from the original `makefile_gcc` of each plugin. One plugin: `make -C align -f ../makefile_gcc_linux`. The output goes to `<plugin>/Release.64.linux.gcc`.
-- Built, 6 of 16: `align`, `autowrap`, `brackets`, `drawline`, `editcase`, `samefolder`. There is no Linux Far to run them in yet, so nothing beyond loading and the metadata has been tested.
+- Built, 8 of 16: `align`, `autowrap`, `brackets`, `drawline`, `editcase`, `filecase`, `hlfviewer`, `samefolder`. There is no Linux Far to run them in yet. `filecase` and `hlfviewer` are tested on real files through their exported functions, but with a test host (`common/posix/plugin_test_host.hpp`). For the rest nothing beyond loading and the metadata has been tested.
+- `filecase`: nothing is ever overwritten. If the new name already exists, or the file system does not support `RENAME_NOREPLACE`, the item silently keeps its name. This most likely includes any change of case on case-insensitive file systems, e.g. FAT (not tested). Links are renamed, but not followed. `\` and the dot at the end are parts of the name.
+- `hlfviewer`: `%NAME%` in the command line is case-sensitive. The temporary file for unsaved text is UTF-8 and readable only by the user.
 - The output directory is fixed. Accepted command line variables: `CC`, `CXX`, `GCC_PREFIX`, `DEBUG`, `USERC`, `USERCPP`. All others are errors, as well as `-e`, `-i` and `-t`.
-- Not ported, 10 of 16: `arclite`, `compare`, `emenu`, `farcmds`, `filecase`, `hlfviewer`, `luamacro`, `network`, `proclist`, `tmppanel`.
+- Not ported, 8 of 16: `arclite`, `compare`, `emenu`, `farcmds`, `luamacro`, `network`, `proclist`, `tmppanel`. `compare` reads Esc directly from the console. In Linux this would steal the input from Far, and the plugin API has no replacement.
 - `plugins/common/posix/windows.h` has only the types and string functions used by the ported plugins. The no stubs rule applies there too. Comparison is ordinal, not linguistic.
+- File names must be converted with `plugins/common/posix/native_name.hpp`: the rules are the same as in `os::fs`, including the names that are not UTF-8.
 - Link with `-z defs`: an API that is not ported is a build error.
 
 Startup (`main.cpp`) on Linux:

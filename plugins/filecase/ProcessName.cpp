@@ -1,5 +1,31 @@
 ﻿#include "FileCase.hpp"
 
+#ifndef _WIN32
+#include <cstdio>
+
+#include <fcntl.h>
+
+#include <posix/native_name.hpp>
+#endif
+
+#ifdef _WIN32
+static const wchar_t PathSeparator = L'\\';
+#else
+static const wchar_t PathSeparator = L'/';
+#endif
+
+// Never overwrites anything
+static bool RenameFile(const wchar_t *OldFullName, const wchar_t *NewFullName)
+{
+#ifdef _WIN32
+	return MoveFile(OldFullName,NewFullName) != FALSE;
+#else
+	// "a" and "A" are different files here. No fallback for the file systems without RENAME_NOREPLACE:
+	// "check, then rename" can destroy someone's data. The same name is EEXIST, i.e. nothing to do.
+	return renameat2(AT_FDCWD, posix::to_native(OldFullName).c_str(), AT_FDCWD, posix::to_native(NewFullName).c_str(), RENAME_NOREPLACE) == 0;
+#endif
+}
+
 //   Process case conversion of single file\directory
 //     ProcessName - convert case of given filename
 //                   use all options from `Opt`
@@ -12,7 +38,7 @@ void ProcessName(const wchar_t *OldFullName, DWORD FileAttributes)
 	wchar_t *ExtPtr;
 
 	// Path
-	ExtPtr = wcsrchr(NewFullName,L'\\');
+	ExtPtr = wcsrchr(NewFullName,PathSeparator);
 
 	if (ExtPtr)
 		ExtPtr[1] = 0;
@@ -42,7 +68,12 @@ void ProcessName(const wchar_t *OldFullName, DWORD FileAttributes)
 		dynExt = false;
 	}
 
+#ifdef _WIN32
 	if (*NewExt==0 && (*NewName==0 || (*NewName==L'.' && NewName[1]==0) || (*NewName==L'.' && NewName[1]==L'.' && NewName[2]==0)))
+#else
+	// "..." is an ordinary name
+	if (*NewExt==0 && (*NewName==0 || (*NewName==L'.' && NewName[1]==0)))
+#endif
 	{
 		if (dynExt)
 			delete[] NewExt;
@@ -55,6 +86,8 @@ void ProcessName(const wchar_t *OldFullName, DWORD FileAttributes)
 	int mN = Opt.ConvertMode!=MODE_NONE && (!Opt.SkipMixedCase || !IsCaseMixed(NewName));
 	int mE = Opt.ConvertModeExt!=MODE_NONE && (!Opt.SkipMixedCase || !IsCaseMixed(NewExt));
 
+	bool Renamed=false;
+
 	//Case single file\dir
 	if ((mN || mE) && (Opt.ProcessDir || (FileAttributes&FILE_ATTRIBUTE_DIRECTORY) == 0))
 	{
@@ -66,35 +99,51 @@ void ProcessName(const wchar_t *OldFullName, DWORD FileAttributes)
 
 		lstrcat(NewFullName,NewName);
 
+#ifdef _WIN32
 		if (NewExt[0])
+#else
+		if (dynExt) // The trailing dot is a part of the name
+#endif
 		{
 			lstrcat(NewFullName,L".");
 			lstrcat(NewFullName,NewExt);
 		}
 
-		MoveFile(OldFullName,NewFullName);
+		Renamed=RenameFile(OldFullName,NewFullName);
 	}
 
 	if (dynExt)
 		delete[] NewExt;
 	delete[] NewName;
-	delete[] NewFullName;
 
 	//Recurce to directories
-	if (Opt.ProcessSubDir && (FileAttributes&FILE_ATTRIBUTE_DIRECTORY))
+	if (Opt.ProcessSubDir && (FileAttributes&FILE_ATTRIBUTE_DIRECTORY)
+#ifndef _WIN32
+		// A link can lead anywhere, including its own parent
+		&& !(FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)
+#endif
+	)
 	{
-		PluginPanelItem *Items;
-		size_t ItemsNumber,DirList;
-		DirList = PsInfo.GetDirList(OldFullName,&Items,&ItemsNumber);
+		PluginPanelItem *Items={};
+		size_t ItemsNumber=0;
 
-		if (DirList && ItemsNumber)
+		// The items must have the actual path
+		if (PsInfo.GetDirList(Renamed?NewFullName:OldFullName,&Items,&ItemsNumber))
 		{
 			for (size_t I=0; I < ItemsNumber; I++)
 			{
+#ifndef _WIN32
+				// The list includes all the subdirectories, and the first item is always at the top level.
+				// The rest is processed recursively: here these names can be already out of date or come from a link.
+				if (FSF.PointToName(Items[I].FileName)-Items[I].FileName != FSF.PointToName(Items[0].FileName)-Items[0].FileName)
+					continue;
+#endif
 				ProcessName(Items[I].FileName,(DWORD)Items[I].FileAttributes);
 			}
-		}
 
-		PsInfo.FreeDirList(Items, ItemsNumber);
+			PsInfo.FreeDirList(Items, ItemsNumber);
+		}
 	}
+
+	delete[] NewFullName;
 }

@@ -97,13 +97,16 @@ VERSION_SCRIPT = $(OBJDIR)/$(NAME).ver
 
 LOAD_TEST = $(OBJDIR)/plugin_load_test
 
+# Optional functional tests of the plugin, see common/posix/plugin_test_host.hpp
+FUNC_TEST := $(if $(wildcard posix_test.cpp),$(OBJDIR)/posix_test)
+
 .DELETE_ON_ERROR:
 
 $(OBJDIR):
 	$(MKDIR) $@
 
 # The flags are a part of the makefiles, so the objects built with the old ones are out of date
-$(OBJS) $(LOAD_TEST).o: $(MAKEFILE_DIR)makefile_gcc_linux $(MAKEFILE_DIR)makefile_gcc_def_inc $(MAKEFILE_DIR)makefile_gcc_target_inc makefile_gcc | $(OBJDIR)
+$(OBJS) $(LOAD_TEST).o $(addsuffix .o,$(FUNC_TEST)): $(MAKEFILE_DIR)makefile_gcc_linux $(MAKEFILE_DIR)makefile_gcc_def_inc $(MAKEFILE_DIR)makefile_gcc_target_inc makefile_gcc | $(OBJDIR)
 
 ifdef PRECOMPILED_HEADER
 PCH = $(OBJDIR)/$(PRECOMPILED_HEADER).gch
@@ -136,18 +139,28 @@ $(LOAD_TEST).o: $(COMMON)/posix/plugin_load_test.cpp | $(SO)
 $(LOAD_TEST): $(LOAD_TEST).o
 	$(CXX) -m$(DIRBIT) -o $@ $< -ldl
 
-# The library must be a shared ELF object, export exactly what the DLL does, load and describe itself correctly
+ifneq (,$(FUNC_TEST))
+$(FUNC_TEST).o: posix_test.cpp | $(SO)
+	$(CXX) -c $(CPPFLAGS) -I . -o $@ $<
+
+$(FUNC_TEST): $(FUNC_TEST).o
+	$(CXX) -m$(DIRBIT) -o $@ $< -ldl
+endif
+
+# The library must be a shared ELF object, export exactly what the DLL does, load and describe itself correctly.
+# The functional tests, if any, must pass too. They create files only in OBJDIR.
 .PHONY: check
-check: native $(LOAD_TEST)
+check: native $(LOAD_TEST) $(FUNC_TEST)
 	@LC_ALL=C readelf -h $(SO) | grep -q 'Type: *DYN' || { echo "$(SO): not a shared ELF object"; exit 1; }
 	@Expected=$$(printf '%s\n' $(EXPORTS) | LC_ALL=C sort); \
 	Actual=$$(nm -D --defined-only $(SO) | $(GAWK) '{ print $$NF }' | LC_ALL=C sort); \
 	[ "$$Expected" = "$$Actual" ] || { echo "$(SO): unexpected exports:" $$Actual; exit 1; }
 	@$(LOAD_TEST) $(SO) $(EXPORTS) || { echo "$(SO): load test failed"; exit 1; }
-	@echo "$(SONAME): $(words $(EXPORTS)) functions exported, load test passed"
+	@$(if $(FUNC_TEST),$(FUNC_TEST) $(SO) $(OBJDIR) || { echo "$(SO): functional test failed"; exit 1; })
+	@echo "$(SONAME): $(words $(EXPORTS)) functions exported, load test passed$(if $(FUNC_TEST),$(comma) functional test passed)"
 
 # Only the files made by this makefile are removed. The directories are removed only if nothing else is left there.
-NATIVE_FILES = $(OBJS) $(OBJS:.o=.d) $(PCH) $(PCH:.gch=.d) $(VERSION_SCRIPT) $(LOAD_TEST) $(LOAD_TEST).o $(LOAD_TEST).d $(SO) $(DSTDOCS)
+NATIVE_FILES = $(OBJS) $(OBJS:.o=.d) $(PCH) $(PCH:.gch=.d) $(VERSION_SCRIPT) $(LOAD_TEST) $(LOAD_TEST).o $(LOAD_TEST).d $(FUNC_TEST) $(addprefix $(FUNC_TEST),$(if $(FUNC_TEST),.o .d)) $(SO) $(DSTDOCS)
 NATIVE_DIRS = $(filter-out $(OBJDIR),$(patsubst %/,%,$(sort $(dir $(OBJS))))) $(OBJDIR) $(BASEDIR)
 
 .PHONY: clean_native
@@ -160,4 +173,4 @@ clean_native:
 		[ ! -d "$$i" ] || rmdir --ignore-fail-on-non-empty "$$i" || exit 1; \
 	done
 
--include $(OBJS:.o=.d) $(LOAD_TEST).d
+-include $(OBJS:.o=.d) $(LOAD_TEST).d $(addsuffix .d,$(FUNC_TEST))

@@ -36,6 +36,7 @@ implementation belong here. Do not add any stubs: a call to an API that has not 
 
 #define ARRAYSIZE(Array) (sizeof(Array) / sizeof(*(Array)))
 
+using INT_PTR = intptr_t;
 using LPWSTR = wchar_t*;
 
 union ULARGE_INTEGER
