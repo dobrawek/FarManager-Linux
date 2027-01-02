@@ -68,10 +68,15 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <filesystem>
 #include <fstream>
 #include <poll.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <mach/mach.h>
+#else
 extern "C"
 {
 #include <sys/pidfd.h>
 }
+#endif
 #include <signal.h>
 #endif
 
@@ -83,6 +88,8 @@ struct menu_data
 	DWORD Pid;
 #ifdef _WIN32
 	HWND Hwnd;
+#elif defined(__APPLE__)
+	std::shared_ptr<mach_port_t> Process;
 #else
 	std::shared_ptr<os::fs::detail::file_descriptor> Process;
 #endif
@@ -188,6 +195,54 @@ static void AddMenuItem(HWND const Window, DWORD const Pid, size_t const PidWidt
 	Menu->AddItem(NewItem);
 }
 
+#elif defined(__APPLE__)
+static bool enumerate_processes(std::vector<menu_data>& Items, bool ShowImage)
+{
+	std::vector<pid_t> Pids;
+	int Count;
+	do
+	{
+		Pids.resize(Pids.empty()? std::max(proc_listallpids(nullptr, 0), 128) * 2 : Pids.size() * 2);
+		Count = proc_listallpids(Pids.data(), static_cast<int>(Pids.size() * sizeof(pid_t)));
+		if (Count < 0) return false;
+	} while (static_cast<size_t>(Count) == Pids.size());
+	Pids.resize(Count);
+	for (const auto Pid: Pids)
+	{
+		if (Pid <= 0) continue;
+		// A task port pins identity; never terminate a potentially reused numeric PID.
+		mach_port_t Task = MACH_PORT_NULL;
+		std::shared_ptr<mach_port_t> Process;
+		if (task_for_pid(mach_task_self(), Pid, &Task) == KERN_SUCCESS)
+			Process = std::shared_ptr<mach_port_t>(new mach_port_t(Task), [](mach_port_t* Port)
+			{
+				mach_port_deallocate(mach_task_self(), *Port);
+				delete Port;
+			});
+		char Name[PROC_PIDPATHINFO_MAXSIZE]{};
+		if (ShowImage) proc_pidpath(Pid, Name, sizeof(Name));
+		if (!*Name) proc_name(Pid, Name, sizeof(Name));
+		if (!*Name) continue;
+		auto Title = os::fs::from_native(Name);
+		for (auto& Char: Title)
+			if (Char < 32 || (Char >= 127 && Char <= 159)) Char = L'?';
+		Items.emplace_back(std::move(Title), static_cast<DWORD>(Pid), std::move(Process));
+	}
+	std::ranges::sort(Items, {}, &menu_data::Pid);
+	return true;
+}
+
+static bool terminate_process(menu_data const& Item)
+{
+	if (Item.Pid == os::get_current_process_id() || Item.Pid == 1 || !Item.Process)
+	{
+		errno = EPERM;
+		return false;
+	}
+	if (task_terminate(*Item.Process) == KERN_SUCCESS) return true;
+	errno = EPERM;
+	return false;
+}
 #else
 static std::optional<pid_t> process_id(std::string_view Name)
 {

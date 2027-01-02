@@ -299,10 +299,17 @@ HANDLE WINAPI OpenW(const OpenInfo *Info)
 
 	if (Info->OpenFrom==OPEN_COMMANDLINE)
 	{
+#ifdef __APPLE__
+		// Help topics are not filesystem paths and can exceed macOS PATH_MAX.
+		std::wstring CommandLine(((OpenCommandLineInfo*)Info->Data)->CommandLine);
+		auto* cmdbuf = CommandLine.data();
+		wchar_t *ptrTopic, *ptrName;
+#else
 		static wchar_t cmdbuf[CMD_BUFFER_SIZE], *ptrTopic, *ptrName;
 
 		// разбор "параметров ком.строки"
 		lstrcpyn(cmdbuf,((OpenCommandLineInfo*)Info->Data)->CommandLine,ARRAYSIZE(cmdbuf));
+#endif
 
 		if (cmdbuf[0])
 		{

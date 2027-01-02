@@ -48,6 +48,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #ifdef _WIN32
 #include "platform.chrono.hpp"
 #include "platform.process.hpp"
+#elif defined __APPLE__
+#include "platform.fs.hpp"
 #else
 #include "platform.concurrency.hpp"
 #include "platform.fs.hpp"
@@ -59,7 +61,17 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "common/string_utils.hpp"
 
 // External:
-#ifndef _WIN32
+#ifdef _WIN32
+#elif defined __APPLE__
+#include <mutex>
+
+#include <limits.h>
+
+// No unprefixed check, verify, require etc.
+#undef __ASSERT_MACROS_DEFINE_VERSIONS_WITHOUT_UNDERSCORES
+#define __ASSERT_MACROS_DEFINE_VERSIONS_WITHOUT_UNDERSCORES 0
+#include <ApplicationServices/ApplicationServices.h>
+#else
 #include <condition_variable>
 #include <mutex>
 
@@ -749,6 +761,554 @@ namespace os::clipboard
 }
 #else
 
+// Common for all POSIX systems
+namespace os::clipboard
+{
+	namespace
+	{
+		bool is_surrogate(wchar_t const Char)
+		{
+			return encoding::utf16::is_high_surrogate(Char) || encoding::utf16::is_low_surrogate(Char);
+		}
+
+		struct utf8_text
+		{
+			std::string Data;
+			// If false, the original string cannot be restored from Data
+			bool IsExact;
+		};
+
+		utf8_text to_utf8_text(string_view const Str)
+		{
+			// Surrogates, i.e. invalid bytes in file names, are not valid in UTF-8, and a NUL at the end can be considered a terminator
+			const auto IsInvalid = [](wchar_t const Char){ return is_surrogate(Char) || static_cast<uint32_t>(Char) > 0x10FFFF; };
+			const auto HasInvalid = std::ranges::any_of(Str, IsInvalid);
+
+			string ValidStr;
+			if (HasInvalid)
+			{
+				ValidStr = Str;
+				std::ranges::replace_if(ValidStr, IsInvalid, encoding::replace_char);
+			}
+
+			return { encoding::utf8::get_bytes(HasInvalid? ValidStr : Str), !HasInvalid && !Str.ends_with(L'\0') };
+		}
+
+		string from_utf8_text(std::string_view Data)
+		{
+			// Some applications include the terminator. Ours use the exact format if it is a part of the text.
+			if (Data.ends_with('\0'))
+				Data.remove_suffix(1);
+
+			return encoding::utf8::get_chars(Data);
+		}
+
+		// Raw wchar_t, only for strings that UTF-8 cannot represent
+		std::string to_exact_text(string_view const Str)
+		{
+			return { static_cast<char const*>(static_cast<void const*>(Str.data())), Str.size() * sizeof(wchar_t) };
+		}
+
+		std::optional<string> from_exact_text(std::string_view const Data)
+		{
+			if (Data.size() % sizeof(wchar_t))
+				return {};
+
+			string Result(Data.size() / sizeof(wchar_t), {});
+			std::memcpy(Result.data(), Data.data(), Data.size());
+			return Result;
+		}
+	}
+}
+
+#ifdef __APPLE__
+
+/*
+The system clipboard is the general pasteboard, accessed through Pasteboard Manager.
+
+- It is the same pasteboard as NSPasteboard, but the API is plain C.
+- The data is sent to the pasteboard server right away, so, unlike X11, there is nothing to serve and it outlives the process.
+- There is no fallback to the internal clipboard: without the server it is an error. The reason is in errno.
+*/
+namespace os::clipboard
+{
+	namespace
+	{
+		namespace flavor
+		{
+			constexpr auto
+				utf8 = "public.utf8-plain-text"sv,
+				file_url = "public.file-url"sv,
+				// Our own
+				exact_text = "com.farmanager.utf32-text"sv,
+				vertical_block = "com.farmanager.vertical-block"sv;
+		}
+
+		struct cf_deleter
+		{
+			void operator()(void const* const Ptr) const noexcept
+			{
+				CFRelease(Ptr);
+			}
+		};
+
+		// T is one of CF*Ref
+		template<typename T>
+		using cf_ptr = std::unique_ptr<std::remove_pointer_t<T>, cf_deleter>;
+
+		struct flavor_data
+		{
+			std::string Flavor;
+			std::string Data;
+		};
+
+		using item = std::vector<flavor_data>;
+		using items = std::vector<item>;
+
+		std::mutex s_Lock;
+
+		bool fail(int const Error)
+		{
+			errno = Error;
+			return false;
+		}
+
+		cf_ptr<CFStringRef> to_cf_string(std::string_view const Str)
+		{
+			return cf_ptr<CFStringRef>(CFStringCreateWithBytes({}, static_cast<UInt8 const*>(static_cast<void const*>(Str.data())), static_cast<CFIndex>(Str.size()), kCFStringEncodingUTF8, false));
+		}
+
+		std::string to_string(CFDataRef const Data)
+		{
+			const auto Size = CFDataGetLength(Data);
+			if (!Size)
+				return {};
+
+			return { static_cast<char const*>(static_cast<void const*>(CFDataGetBytePtr(Data))), static_cast<size_t>(Size) };
+		}
+
+		// Everything below must be called under the lock
+
+		PasteboardRef get_pasteboard()
+		{
+			// Never released: it can be used by the destructors of static objects
+			static PasteboardRef Pasteboard{};
+
+			if (!Pasteboard)
+			{
+				auto Name = kPasteboardClipboard;
+
+#ifdef ENABLE_TESTS
+				cf_ptr<CFStringRef> TestName;
+				if (testing::is_isolated())
+				{
+					TestName = to_cf_string(getenv("FAR_TEST_CLIPBOARD_DISPLAY"));
+					Name = TestName.get();
+				}
+#endif
+
+				if (PasteboardCreate(Name, &Pasteboard) != noErr)
+				{
+					Pasteboard = {};
+					errno = ENXIO;
+				}
+			}
+
+			return Pasteboard;
+		}
+
+		bool clear(PasteboardRef const Pasteboard)
+		{
+			if (PasteboardClear(Pasteboard) != noErr)
+				return fail(EIO);
+
+			// Someone else could have been faster
+			if (!(PasteboardSynchronize(Pasteboard) & kPasteboardClientIsOwner))
+				return fail(EBUSY);
+
+			return true;
+		}
+
+		bool set_items(items const& Items)
+		{
+			SCOPED_ACTION(std::scoped_lock)(s_Lock);
+
+			const auto Pasteboard = get_pasteboard();
+			if (!Pasteboard || !clear(Pasteboard))
+				return false;
+
+			// The identifiers are arbitrary, but not 0
+			uintptr_t Id = 0;
+
+			for (const auto& Item: Items)
+			{
+				++Id;
+
+				for (const auto& [Flavor, Data]: Item)
+				{
+					const auto FlavorName = to_cf_string(Flavor);
+					const cf_ptr<CFDataRef> FlavorData(CFDataCreate({}, static_cast<UInt8 const*>(static_cast<void const*>(Data.data())), static_cast<CFIndex>(Data.size())));
+					if (!FlavorName || !FlavorData)
+						return fail(ENOMEM);
+
+					if (PasteboardPutItemFlavor(Pasteboard, std::bit_cast<PasteboardItemID>(Id), FlavorName.get(), FlavorData.get(), kPasteboardFlavorNoFlags) != noErr)
+					{
+						// Something incomplete is worse than nothing
+						PasteboardClear(Pasteboard);
+						return fail(EIO);
+					}
+				}
+			}
+
+			return true;
+		}
+
+		std::optional<std::vector<PasteboardItemID>> get_item_ids(PasteboardRef const Pasteboard)
+		{
+			// Otherwise we will not see what the others have done
+			PasteboardSynchronize(Pasteboard);
+
+			ItemCount Count;
+			if (PasteboardGetItemCount(Pasteboard, &Count) != noErr)
+			{
+				errno = EIO;
+				return {};
+			}
+
+			std::vector<PasteboardItemID> Result;
+			Result.reserve(Count);
+
+			// The indices start from 1
+			for (ItemCount i = 1; i <= Count; ++i)
+			{
+				if (PasteboardItemID Id; PasteboardGetItemIdentifier(Pasteboard, static_cast<CFIndex>(i), &Id) == noErr)
+					Result.emplace_back(Id);
+			}
+
+			return Result;
+		}
+
+		std::optional<std::string> get_data(PasteboardRef const Pasteboard, PasteboardItemID const Id, CFStringRef const Flavor)
+		{
+			CFDataRef RawData{};
+			if (PasteboardCopyItemFlavorData(Pasteboard, Id, Flavor, &RawData) != noErr || !RawData)
+				return {};
+
+			const cf_ptr<CFDataRef> Data(RawData);
+			return to_string(Data.get());
+		}
+
+		std::optional<std::string> get_data(PasteboardRef const Pasteboard, PasteboardItemID const Id, std::string_view const Flavor)
+		{
+			const auto Name = to_cf_string(Flavor);
+			return Name? get_data(Pasteboard, Id, Name.get()) : std::nullopt;
+		}
+
+		item make_text_item(string_view const Str)
+		{
+			auto [Data, IsExact] = to_utf8_text(Str);
+
+			item Result;
+
+			if (!IsExact)
+				Result.push_back({ std::string(flavor::exact_text), to_exact_text(Str) });
+
+			Result.push_back({ std::string(flavor::utf8), std::move(Data) });
+			return Result;
+		}
+
+		std::optional<items> make_files_items(string_view const NamesData)
+		{
+			items Result;
+
+			for (const auto& i: enum_substrings(NamesData))
+			{
+				const auto Name = os::fs::to_native(i);
+				if (!Name.starts_with('/'))
+				{
+					errno = EINVAL;
+					return {};
+				}
+
+				const cf_ptr<CFURLRef> Url(CFURLCreateFromFileSystemRepresentation({}, static_cast<UInt8 const*>(static_cast<void const*>(Name.data())), static_cast<CFIndex>(Name.size()), false));
+				if (!Url)
+				{
+					errno = EINVAL;
+					return {};
+				}
+
+				const cf_ptr<CFDataRef> Data(CFURLCreateData({}, Url.get(), kCFStringEncodingUTF8, true));
+				if (!Data)
+				{
+					errno = EINVAL;
+					return {};
+				}
+
+				Result.push_back(item{ flavor_data{ std::string(flavor::file_url), to_string(Data.get()) } });
+			}
+
+			if (Result.empty())
+			{
+				errno = EINVAL;
+				return {};
+			}
+
+			return Result;
+		}
+
+		string url_to_text(std::string_view const Str)
+		{
+			if (const cf_ptr<CFURLRef> Url(CFURLCreateWithBytes({}, static_cast<UInt8 const*>(static_cast<void const*>(Str.data())), static_cast<CFIndex>(Str.size()), kCFStringEncodingUTF8, {})); Url)
+			{
+				// Finder provides references, file:///.file/id=...
+				const cf_ptr<CFURLRef> PathUrl(CFURLCreateFilePathURL({}, Url.get(), {}));
+
+				char Buffer[PATH_MAX * 4];
+				if (CFURLGetFileSystemRepresentation(PathUrl? PathUrl.get() : Url.get(), true, static_cast<UInt8*>(static_cast<void*>(Buffer)), std::size(Buffer)))
+					return os::fs::from_native(Buffer);
+			}
+
+			// Whatever it is, it is returned as is
+			return encoding::utf8::get_chars(Str);
+		}
+
+		std::optional<string> read_text(PasteboardRef const Pasteboard, std::vector<PasteboardItemID> const& Ids)
+		{
+			for (const auto& Id: Ids)
+			{
+				if (const auto Data = get_data(Pasteboard, Id, flavor::exact_text))
+				{
+					if (auto Result = from_exact_text(*Data))
+						return Result;
+				}
+			}
+
+			// Before the text: Finder also provides that, but only the names without paths
+			string Files;
+			for (const auto& Id: Ids)
+			{
+				if (const auto Data = get_data(Pasteboard, Id, flavor::file_url))
+					append(Files, url_to_text(*Data), eol::system.str());
+			}
+
+			if (!Files.empty())
+				return Files;
+
+			for (const auto& Id: Ids)
+			{
+				// If there is any other Unicode text, the system converts it
+				if (const auto Data = get_data(Pasteboard, Id, flavor::utf8))
+					return from_utf8_text(*Data);
+			}
+
+			return {};
+		}
+
+		bool get_text(string& Data, bool const Vertical)
+		{
+			SCOPED_ACTION(std::scoped_lock)(s_Lock);
+
+			const auto Pasteboard = get_pasteboard();
+			if (!Pasteboard)
+				return false;
+
+			const auto Ids = get_item_ids(Pasteboard);
+			if (!Ids)
+				return false;
+
+			if (Vertical && std::ranges::none_of(*Ids, [&](PasteboardItemID const Id){ return get_data(Pasteboard, Id, flavor::vertical_block).has_value(); }))
+				return fail(ENODATA);
+
+			auto Result = read_text(Pasteboard, *Ids);
+			if (!Result)
+				return fail(ENODATA);
+
+			Data = std::move(*Result);
+			return true;
+		}
+	}
+
+	bool open()
+	{
+		SCOPED_ACTION(std::scoped_lock)(s_Lock);
+		return get_pasteboard() != nullptr;
+	}
+
+	// The pasteboard cannot be locked, so there is nothing to unlock
+	bool close()
+	{
+		return true;
+	}
+
+	bool clear()
+	{
+		SCOPED_ACTION(std::scoped_lock)(s_Lock);
+
+		const auto Pasteboard = get_pasteboard();
+		return Pasteboard && clear(Pasteboard);
+	}
+
+	bool set_text(string_view const Str)
+	{
+		return set_items({ make_text_item(Str) });
+	}
+
+	bool set_vtext(string_view const Str)
+	{
+		auto Item = make_text_item(Str);
+		// Only its presence matters, but empty data could be considered absent
+		Item.push_back({ std::string(flavor::vertical_block), "1"s });
+		return set_items({ std::move(Item) });
+	}
+
+	// There is no move here: in this system it is up to whoever pastes, e.g. Option+Command+V in Finder
+	bool set_files(string_view const NamesData, bool)
+	{
+		const auto Items = make_files_items(NamesData);
+		return Items && set_items(*Items);
+	}
+
+	bool get_text(string& Data)
+	{
+		return get_text(Data, false);
+	}
+
+	bool get_vtext(string& Data)
+	{
+		return get_text(Data, true);
+	}
+
+#ifdef ENABLE_TESTS
+	namespace testing
+	{
+		class state
+		{
+		public:
+			items Items;
+		};
+
+		state* capture()
+		{
+			SCOPED_ACTION(std::scoped_lock)(s_Lock);
+
+			const auto Pasteboard = get_pasteboard();
+			if (!Pasteboard)
+				return {};
+
+			const auto Ids = get_item_ids(Pasteboard);
+			if (!Ids)
+				return {};
+
+			auto State = std::make_unique<state>();
+
+			for (const auto& Id: *Ids)
+			{
+				CFArrayRef RawFlavors{};
+				if (PasteboardCopyItemFlavors(Pasteboard, Id, &RawFlavors) != noErr || !RawFlavors)
+					continue;
+
+				const cf_ptr<CFArrayRef> Flavors(RawFlavors);
+				item Item;
+
+				for (CFIndex i = 0, Count = CFArrayGetCount(Flavors.get()); i != Count; ++i)
+				{
+					const auto Name = static_cast<CFStringRef>(CFArrayGetValueAtIndex(Flavors.get(), i));
+					const cf_ptr<CFDataRef> NameData(CFStringCreateExternalRepresentation({}, Name, kCFStringEncodingUTF8, 0));
+					auto Data = get_data(Pasteboard, Id, Name);
+
+					if (NameData && Data)
+						Item.push_back({ to_string(NameData.get()), std::move(*Data) });
+				}
+
+				if (!Item.empty())
+					State->Items.push_back(std::move(Item));
+			}
+
+			return State.release();
+		}
+
+		void restore(state* const State)
+		{
+			if (const std::unique_ptr<state> Ptr{ State }; Ptr)
+				set_items(Ptr->Items);
+			else
+				clipboard::clear();
+		}
+
+		// Here it is the name of a private pasteboard, which is used instead of the system one
+		bool is_isolated()
+		{
+			const auto TestName = getenv("FAR_TEST_CLIPBOARD_DISPLAY");
+			return TestName && *TestName;
+		}
+	}
+#endif
+}
+
+#ifdef ENABLE_TESTS
+
+#include "testing.hpp"
+
+TEST_CASE("platform.clipboard.macos.formats")
+{
+	constexpr auto Files = L"/tmp/a b\0/tmp/\x017C%#\0"sv;
+
+	const auto Items = os::clipboard::make_files_items(Files);
+	REQUIRE(Items);
+	REQUIRE(Items->size() == 2);
+	REQUIRE((*Items)[0][0].Data == "file:///tmp/a%20b");
+	REQUIRE(os::clipboard::url_to_text((*Items)[0][0].Data) == L"/tmp/a b"sv);
+	REQUIRE(os::clipboard::url_to_text((*Items)[1][0].Data) == L"/tmp/\x017C%#"sv);
+
+	for (const auto& i: { L""sv, L"\0"sv, L"relative\0"sv, L"/tmp/a\0relative\0"sv, L"/tmp/\xD800\0"sv })
+	{
+		errno = 0;
+		REQUIRE(!os::clipboard::make_files_items(i));
+		REQUIRE(errno == EINVAL);
+	}
+}
+
+TEST_CASE("platform.clipboard.macos.pasteboard")
+{
+	// Never touch the clipboard of the user
+	if (!os::clipboard::testing::is_isolated())
+		SKIP("Requires the name of a private pasteboard in FAR_TEST_CLIPBOARD_DISPLAY");
+
+	REQUIRE(os::clipboard::open());
+
+	string Str;
+
+	for (const auto& i: { L"a"sv, L"\0za\x017C\x00F3 \x1F600\0\r\n\tend"sv, L"/tmp/\xDCFF \xD800 name\0"sv })
+	{
+		REQUIRE(os::clipboard::set_text(i));
+		REQUIRE(os::clipboard::get_text(Str));
+		REQUIRE(Str == i);
+		REQUIRE(!os::clipboard::get_vtext(Str));
+		REQUIRE(errno == ENODATA);
+
+		REQUIRE(os::clipboard::set_vtext(i));
+		REQUIRE(os::clipboard::get_vtext(Str));
+		REQUIRE(Str == i);
+	}
+
+	const auto Eol = eol::system.str();
+	REQUIRE(os::clipboard::set_files(L"/tmp/a b\0/tmp/c\0"sv, false));
+	REQUIRE(os::clipboard::get_text(Str));
+	REQUIRE(Str == concat(L"/tmp/a b"sv, Eol, L"/tmp/c"sv, Eol));
+
+	// An error does not change anything
+	REQUIRE(!os::clipboard::set_files(L"relative\0"sv, false));
+	REQUIRE(os::clipboard::get_text(Str));
+
+	REQUIRE(os::clipboard::clear());
+	REQUIRE(!os::clipboard::get_text(Str));
+	REQUIRE(errno == ENODATA);
+	REQUIRE(os::clipboard::close());
+}
+#endif
+
+#else
+
 /*
 The system clipboard is the CLIPBOARD selection of the X server, accessed through GTK.
 
@@ -1379,30 +1939,15 @@ namespace os::clipboard
 			}
 		}
 
-		bool is_surrogate(wchar_t const Char)
-		{
-			return encoding::utf16::is_high_surrogate(Char) || encoding::utf16::is_low_surrogate(Char);
-		}
-
 		formats make_text_formats(string_view const Str)
 		{
-			// Surrogates, i.e. invalid bytes in file names, are not valid in UTF-8, and a NUL at the end can be considered a terminator
-			const auto IsInvalid = [](wchar_t const Char){ return is_surrogate(Char) || static_cast<uint32_t>(Char) > 0x10FFFF; };
-			const auto HasInvalid = std::ranges::any_of(Str, IsInvalid);
-
-			string ValidStr;
-			if (HasInvalid)
-			{
-				ValidStr = Str;
-				std::ranges::replace_if(ValidStr, IsInvalid, encoding::replace_char);
-			}
-
-			const auto Utf8 = std::make_shared<std::string const>(encoding::utf8::get_bytes(HasInvalid? ValidStr : Str));
+			auto Text = to_utf8_text(Str);
+			const auto Utf8 = std::make_shared<std::string const>(std::move(Text.Data));
 
 			formats Result;
 
-			if (HasInvalid || Str.ends_with(L'\0'))
-				Result.push_back({ .Target{ target::exact_text }, .Data = std::make_shared<std::string const>(static_cast<char const*>(static_cast<void const*>(Str.data())), Str.size() * sizeof(wchar_t)) });
+			if (!Text.IsExact)
+				Result.push_back({ .Target{ target::exact_text }, .Data = std::make_shared<std::string const>(to_exact_text(Str)) });
 
 			for (const auto& i: { target::utf8, target::mime_utf8, target::mime_text })
 				Result.push_back({ .Target{ i }, .Data = Utf8 });
@@ -1503,26 +2048,16 @@ namespace os::clipboard
 				return gtk::get_data(Request, Target);
 			};
 
-			if (const auto Data = get(target::exact_text); Data && !(Data->size() % sizeof(wchar_t)))
+			if (const auto Data = get(target::exact_text))
 			{
-				string Result(Data->size() / sizeof(wchar_t), {});
-				std::memcpy(Result.data(), Data->data(), Data->size());
-				return Result;
+				if (auto Result = from_exact_text(*Data))
+					return Result;
 			}
-
-			const auto from_utf8 = [](std::string_view Data)
-			{
-				// Some applications include the terminator. Ours use exact_text if it is a part of the text.
-				if (Data.ends_with('\0'))
-					Data.remove_suffix(1);
-
-				return encoding::utf8::get_chars(Data);
-			};
 
 			for (const auto& i: { target::utf8, target::mime_utf8, target::mime_utf8_upper })
 			{
 				if (const auto Data = get(i))
-					return from_utf8(*Data);
+					return from_utf8_text(*Data);
 			}
 
 			for (const auto& i: { target::compound_text, target::string, target::text })
@@ -1539,7 +2074,7 @@ namespace os::clipboard
 			}
 
 			if (const auto Data = get(target::mime_text))
-				return from_utf8(*Data);
+				return from_utf8_text(*Data);
 
 			if (const auto Data = get(target::uri_list))
 				return uris_to_text(*Data);
@@ -2357,5 +2892,6 @@ TEST_CASE("platform.clipboard.peer.frozen_server", "[.]")
 	REQUIRE(Str == L"a"sv);
 	REQUIRE(os::clipboard::set_text(L"c"sv));
 }
+#endif
 #endif
 #endif

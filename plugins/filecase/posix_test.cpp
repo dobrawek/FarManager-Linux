@@ -350,6 +350,18 @@ static void test_conflicts(host::plugin const& Plugin, host::temp_directory cons
 {
 	const auto Directory = new_directory(Temp, "conflicts");
 	host::write_file(Directory + "/A.TXT", "upper");
+#ifdef __APPLE__
+	if (fs::exists(Directory + "/a.txt"))
+	{
+		// This volume cannot hold the distinct case-only names below.
+		// Verify that an alias can be renamed without losing the contents.
+		run(Plugin, Directory, {}, { "A.TXT" });
+		CHECK(list(Directory) == names{ "a.txt" });
+		CHECK(host::read_file(Directory + "/a.txt") == "upper");
+		std::fprintf(stderr, "Case-insensitive volume: tested alias rename; distinct case-only conflicts unavailable\n");
+		return;
+	}
+#endif
 	host::write_file(Directory + "/a.txt", "lower");
 	// Only the first one can be renamed
 	host::write_file(Directory + "/B.TXT", "1");

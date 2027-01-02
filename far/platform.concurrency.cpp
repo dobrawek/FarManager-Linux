@@ -66,9 +66,22 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <condition_variable>
 
 #include <sys/file.h>
+
+#ifdef __APPLE__
+#include <sys/event.h>
+#endif
 #endif
 
 //----------------------------------------------------------------------------
+
+#ifdef __APPLE__
+// See platform.cpp
+namespace os::detail
+{
+	void set_event(int Descriptor);
+	bool take_event(int Descriptor);
+}
+#endif
 
 namespace os::concurrency
 {
@@ -395,7 +408,13 @@ namespace os::concurrency
 
 	static fs::detail::file_descriptor open_mutex_directory()
 	{
-		constexpr auto Flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#ifdef __APPLE__
+		// There is no O_PATH. The directories are ours, so they are readable.
+		constexpr auto Access = O_RDONLY;
+#else
+		constexpr auto Access = O_PATH;
+#endif
+		constexpr auto Flags = Access | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
 		const auto User = std::to_string(geteuid());
 
 		const fs::detail::file_descriptor Runtime(open((MutexRoots.Runtime + '/' + User).c_str(), Flags));
@@ -610,6 +629,41 @@ namespace os::concurrency
 	{
 	}
 #else
+#ifdef __APPLE__
+	// There is no eventfd, see os::detail::set_event.
+	// Unlike other descriptors, forked processes do not inherit it, and nobody needs it there.
+	static int make_event()
+	{
+		fs::detail::file_descriptor Queue(kqueue());
+		if (!Queue)
+			throw_errno("kqueue");
+
+		// Not 0, 1 or 2, even if they are free
+		if (Queue.native_handle() <= STDERR_FILENO)
+		{
+			fs::detail::file_descriptor Duplicate(fcntl(Queue.native_handle(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1));
+			if (!Duplicate)
+				throw_errno("fcntl");
+
+			Queue = std::move(Duplicate);
+		}
+		else if (fcntl(Queue.native_handle(), F_SETFD, FD_CLOEXEC) < 0)
+			throw_errno("fcntl");
+
+		// EV_CLEAR: taking the event from the queue resets it
+		struct kevent Change;
+		EV_SET(&Change, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+
+		while (::kevent(Queue.native_handle(), &Change, 1, nullptr, 0, nullptr) < 0)
+		{
+			if (errno != EINTR)
+				throw_errno("kevent");
+		}
+
+		return Queue.release();
+	}
+#endif
+
 	static HANDLE create_event(event::type const Type, string_view const Name)
 	{
 		// Named events are visible to other processes, descriptors are not
@@ -619,9 +673,13 @@ namespace os::concurrency
 			throw_errno("create_event");
 		}
 
+#ifdef __APPLE__
+		const auto Descriptor = make_event();
+#else
 		const auto Descriptor = terminal::make_event();
 		if (Descriptor < 0)
 			throw_errno("eventfd");
+#endif
 
 		const auto Handle = terminal::to_handle(Descriptor);
 		return Type == event::type::automatic? os::detail::make_automatic(Handle) : Handle;
@@ -645,6 +703,8 @@ namespace os::concurrency
 #ifdef _WIN32
 		if (!SetEvent(get()))
 			throw far_fatal_exception(L"SetEvent failed"sv);
+#elif defined __APPLE__
+		os::detail::set_event(terminal::to_descriptor(get()));
 #else
 		const uint64_t Value = 1;
 		while (::write(terminal::to_descriptor(get()), &Value, sizeof(Value)) < 0)
@@ -664,6 +724,8 @@ namespace os::concurrency
 #ifdef _WIN32
 		if (!ResetEvent(get()))
 			throw far_fatal_exception(L"ResetEvent failed"sv);
+#elif defined __APPLE__
+		(void)os::detail::take_event(terminal::to_descriptor(get()));
 #else
 		uint64_t Value;
 		while (::read(terminal::to_descriptor(get()), &Value, sizeof(Value)) < 0)
@@ -833,7 +895,12 @@ namespace
 			bool send() const
 			{
 				const char Value{};
-				return ::send(m_Descriptor.native_handle(), &Value, sizeof(Value), MSG_NOSIGNAL) == sizeof(Value);
+#ifdef __APPLE__
+				constexpr auto Flags = 0; // See SO_NOSIGPIPE below
+#else
+				constexpr auto Flags = MSG_NOSIGNAL;
+#endif
+				return ::send(m_Descriptor.native_handle(), &Value, sizeof(Value), Flags) == sizeof(Value);
 			}
 
 			// False if the other side is gone
@@ -895,7 +962,17 @@ namespace
 		static std::array<int, 2> make_channels()
 		{
 			std::array<int, 2> Result;
+#ifdef __APPLE__
+			REQUIRE(!socketpair(AF_UNIX, SOCK_STREAM, 0, Result.data()));
+			for (const auto i: Result)
+			{
+				const int Value = 1;
+				REQUIRE(!setsockopt(i, SOL_SOCKET, SO_NOSIGPIPE, &Value, sizeof(Value)));
+				REQUIRE(!fcntl(i, F_SETFD, FD_CLOEXEC));
+			}
+#else
 			REQUIRE(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, Result.data()));
+#endif
 			return Result;
 		}
 
@@ -1705,10 +1782,24 @@ TEST_CASE("platform.concurrency.thread.posix")
 
 	SECTION("system id")
 	{
+#ifdef __APPLE__
+		// It is 64-bit there, and we use the lower half
+		std::atomic<uint64_t> SystemId{};
+		os::thread Thread([&]
+		{
+			uint64_t Id{};
+			pthread_threadid_np(nullptr, &Id);
+			SystemId = Id;
+		});
+		const auto ThreadId = Thread.get_id();
+		Thread.join();
+		CHECK(ThreadId == static_cast<unsigned>(SystemId.load()));
+#else
 		os::event const Finish(os::event::type::manual, os::event::state::nonsignaled);
 		os::thread const Thread([&]{ Finish.wait(); });
 		CHECK(!access(("/proc/self/task/" + std::to_string(Thread.get_id())).c_str(), F_OK));
 		Finish.set();
+#endif
 	}
 
 	SECTION("signaled after thread_local destructors")
@@ -1744,7 +1835,11 @@ TEST_CASE("platform.concurrency.thread.posix")
 		{
 			const auto lowest_free_descriptor = []
 			{
+#ifdef __APPLE__
+				const auto Descriptor = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+#else
 				const auto Descriptor = os::terminal::make_event();
+#endif
 				close(Descriptor);
 				return Descriptor;
 			};

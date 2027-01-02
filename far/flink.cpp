@@ -1151,13 +1151,22 @@ TEST_CASE("flink.posix.GetPathRoot")
 	REQUIRE(os::fs::get_mounts(Mounts));
 
 	REQUIRE(GetPathRoot(L"/"sv) == L"/"sv);
-	REQUIRE(GetPathRoot(L"/proc"sv) == L"/proc/"sv);
-	REQUIRE(GetPathRoot(L"/proc/"sv) == L"/proc/"sv);
-	REQUIRE(GetPathRoot(L"/proc/self/status"sv) == L"/proc/"sv);
+
+	// Something that is always mounted and a file there
+#ifdef __APPLE__
+	const auto MountPoint = L"/dev"s, MountedFile = L"/null"s;
+#else
+	const auto MountPoint = L"/proc"s, MountedFile = L"/self/status"s;
+#endif
+	const auto MountRoot = MountPoint + L'/';
+
+	REQUIRE(GetPathRoot(MountPoint) == MountRoot);
+	REQUIRE(GetPathRoot(MountRoot) == MountRoot);
+	REQUIRE(GetPathRoot(MountPoint + MountedFile) == MountRoot);
 	// Does not have to exist, e.g. the destination of copying
-	REQUIRE(GetPathRoot(L"/proc/missing/file"sv) == L"/proc/"sv);
-	// Not "/proc"
-	REQUIRE(GetPathRoot(L"/proc_missing"sv) == L"/"sv);
+	REQUIRE(GetPathRoot(MountPoint + L"/missing/file"sv) == MountRoot);
+	// Only the beginning is the same
+	REQUIRE(GetPathRoot(MountPoint + L"_missing"sv) == L"/"sv);
 
 	const auto Current = GetPathRoot(os::fs::get_current_directory());
 	REQUIRE(GetPathRoot(L"missing"sv) == Current);
@@ -1179,9 +1188,9 @@ TEST_CASE("flink.posix.GetPathRoot")
 		unlink(Link.c_str());
 		rmdir(Directory.c_str());
 	};
-	REQUIRE(symlink("/proc", Link.c_str()) == 0);
-	REQUIRE(GetPathRoot(os::fs::from_native(Link)) == L"/proc/"sv);
-	REQUIRE(GetPathRoot(os::fs::from_native(Link) + L"/self/status"sv) == L"/proc/"sv);
+	REQUIRE(symlink(os::fs::to_native(MountPoint).c_str(), Link.c_str()) == 0);
+	REQUIRE(GetPathRoot(os::fs::from_native(Link)) == MountRoot);
+	REQUIRE(GetPathRoot(os::fs::from_native(Link) + MountedFile) == MountRoot);
 
 	for (const auto& i: { L"/"s, L"/proc"s, L"/sys"s, L"/dev"s, L"/dev/pts"s, L"/dev/shm"s, L"/run"s, L"/tmp"s, L"/home"s, L"/usr/bin"s, Temp })
 	{

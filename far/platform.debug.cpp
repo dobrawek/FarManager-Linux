@@ -66,6 +66,11 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <pthread.h>
+
+#ifdef __APPLE__
+#include <sys/proc.h>
+#include <sys/sysctl.h>
+#endif
 #endif
 
 #if !LIBRARY(MSVC)
@@ -335,9 +340,18 @@ namespace os::debug
 #else
 	bool is_debugger_present()
 	{
-		// Tracing in Linux is per thread.
 		const auto Saved = errno;
 		SCOPE_EXIT{ errno = Saved; };
+#ifdef __APPLE__
+		int Name[]{ CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
+		kinfo_proc Info{};
+		auto Size = sizeof(Info);
+		return
+			!sysctl(Name, static_cast<unsigned>(std::size(Name)), &Info, &Size, nullptr, 0) &&
+			Size == sizeof(Info) &&
+			(Info.kp_proc.p_flag & P_TRACED) != 0;
+#else
+		// Tracing in Linux is per thread.
 		const auto Status = std::fopen("/proc/thread-self/status", "re");
 		if (!Status)
 			return false;
@@ -351,6 +365,7 @@ namespace os::debug
 				return Pid > 0;
 		}
 		return false;
+#endif
 	}
 
 	void breakpoint()
@@ -375,20 +390,31 @@ namespace os::debug
 		print(Str.c_str());
 	}
 
+	// In bytes, including the terminator.
+#ifdef __APPLE__
+	static constexpr auto thread_name_size = 64uz; // MAXTHREADNAMESIZE
+#else
+	static constexpr auto thread_name_size = 16uz; // Linux comm
+#endif
+
 	void set_thread_name(const wchar_t* const Name)
 	{
-		// Linux comm has 16 bytes including the terminator.
 		auto Text = encoding::utf8::get_bytes(Name);
-		if (Text.size() > 15)
+		if (Text.size() > thread_name_size - 1)
 		{
-			auto Size = 15uz;
+			auto Size = thread_name_size - 1;
 			while (Size && (static_cast<unsigned char>(Text[Size]) & 0xC0) == 0x80)
 				--Size;
 			Text.resize(Size);
 		}
 
+#ifdef __APPLE__
+		// Always the current thread. The name is only informational, and the length is already correct.
+		(void)pthread_setname_np(Text.c_str());
+#else
 		if (const auto Error = pthread_setname_np(pthread_self(), Text.c_str()))
 			errno = Error;
+#endif
 	}
 
 	void set_thread_name(string const& Name)
@@ -398,7 +424,7 @@ namespace os::debug
 
 	string get_thread_name()
 	{
-		char Name[16];
+		char Name[thread_name_size];
 		if (const auto Error = pthread_getname_np(pthread_self(), Name, sizeof(Name)))
 		{
 			errno = Error;
@@ -1115,14 +1141,17 @@ namespace os::debug::symbols
 
 TEST_CASE("platform.debug.posix.thread_name")
 {
-	char Saved[16];
-	REQUIRE(!pthread_getname_np(pthread_self(), Saved, sizeof(Saved)));
-	SCOPE_EXIT{ pthread_setname_np(pthread_self(), Saved); };
+	const auto Saved = os::debug::get_thread_name();
+	SCOPE_EXIT{ os::debug::set_thread_name(Saved); };
 
-	os::debug::set_thread_name(L"1234567890123\x105");
-	REQUIRE(os::debug::get_thread_name() == L"1234567890123\x105"sv);
-	os::debug::set_thread_name(L"12345678901234\x105"s);
-	REQUIRE(os::debug::get_thread_name() == L"12345678901234"sv);
+	// The last character takes two bytes
+	const auto Longest = string(os::debug::thread_name_size - 3, L'1') + L'\x105';
+	os::debug::set_thread_name(Longest.c_str());
+	REQUIRE(os::debug::get_thread_name() == Longest);
+
+	const auto Truncated = string(os::debug::thread_name_size - 2, L'1');
+	os::debug::set_thread_name(Truncated + L'\x105');
+	REQUIRE(os::debug::get_thread_name() == Truncated);
 }
 
 TEST_CASE("platform.debug.posix.demangle")

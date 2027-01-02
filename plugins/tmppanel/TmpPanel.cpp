@@ -17,6 +17,9 @@ Temporary panel main plugin code
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#endif
 #endif
 
 #include "TmpLng.hpp"
@@ -286,10 +289,20 @@ static void open_file(const string& Name)
 	if (Path.empty())
 		return;
 
+#ifdef __APPLE__
+	char Program[] = "/usr/bin/open";
+#else
 	char Program[] = "xdg-open";
+#endif
 	char* Args[]{ Program, Path.data(), nullptr };
 	pid_t Child;
-	if (!posix_spawnp(&Child, Program, nullptr, nullptr, Args, environ))
+	if (!posix_spawnp(&Child, Program, nullptr, nullptr, Args,
+#ifdef __APPLE__
+		*_NSGetEnviron()
+#else
+		environ
+#endif
+	))
 		wait_for_process(Child);
 }
 #endif
@@ -449,8 +462,19 @@ static std::optional<std::vector<string>> run_command(const string& Command)
 		return {};
 
 	int Pipe[2];
+#ifdef __APPLE__
+	if (pipe(Pipe) != 0)
+		return {};
+	if (fcntl(Pipe[0], F_SETFD, FD_CLOEXEC) == -1 || fcntl(Pipe[1], F_SETFD, FD_CLOEXEC) == -1)
+	{
+		close(Pipe[0]);
+		close(Pipe[1]);
+		return {};
+	}
+#else
 	if (pipe2(Pipe, O_CLOEXEC) != 0)
 		return {};
+#endif
 
 	pid_t Child;
 	bool Started = false;
@@ -480,7 +504,13 @@ static std::optional<std::vector<string>> run_command(const string& Command)
 		char Shell[] = "/bin/sh";
 		char Option[] = "-c";
 		char* Args[]{ Shell, Option, Script.data(), nullptr };
-		if (posix_spawn(&Child, Shell, &Actions, nullptr, Args, environ))
+		if (posix_spawn(&Child, Shell, &Actions, nullptr, Args,
+#ifdef __APPLE__
+		*_NSGetEnviron()
+#else
+		environ
+#endif
+	))
 			return {};
 	}
 

@@ -1,7 +1,13 @@
 #pragma once
 
+#include <posix/mac_stat.hpp>
+
 // The same time base and attributes as in far/platform.fs.cpp.
+#ifdef __APPLE__
+static FILETIME file_time(timespec const& Time)
+#else
 static FILETIME file_time(statx_timestamp const& Time)
+#endif
 {
 	constexpr int64_t Epoch = 11644473600;
 	if (Time.tv_sec < -Epoch)
@@ -50,14 +56,21 @@ struct directory_list: OwnPanelInfo
 			if (CheckForEsc(Shown))
 				return false;
 
+#ifdef __APPLE__
+			posix::mac_file_status Status;
+			if (posix::mac_read_status(Descriptor, Entry->d_name, Status))
+#else
 			struct statx Status;
 			if (statx(Descriptor, Entry->d_name, AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS | STATX_BTIME, &Status))
+#endif
 				return false;
 
 			auto& Item = Items.emplace_back();
 			Item.FileName = Names.emplace_back(posix::from_native(Name)).c_str();
 			Item.AlternateFileName = L"";
+#ifndef __APPLE__
 			if (Status.stx_mask & STATX_BTIME)
+#endif
 				Item.CreationTime = file_time(Status.stx_btime);
 			Item.LastWriteTime = file_time(Status.stx_mtime);
 			Item.LastAccessTime = file_time(Status.stx_atime);

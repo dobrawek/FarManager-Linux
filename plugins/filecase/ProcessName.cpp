@@ -19,6 +19,10 @@ static bool RenameFile(const wchar_t *OldFullName, const wchar_t *NewFullName)
 {
 #ifdef _WIN32
 	return MoveFile(OldFullName,NewFullName) != FALSE;
+#elif defined(__APPLE__)
+	// Atomically refuse to replace an existing destination, including aliases
+	// on case-insensitive volumes. Never use a check-then-rename fallback.
+	return renameatx_np(AT_FDCWD, posix::to_native(OldFullName).c_str(), AT_FDCWD, posix::to_native(NewFullName).c_str(), RENAME_EXCL) == 0;
 #else
 	// "a" and "A" are different files here. No fallback for the file systems without RENAME_NOREPLACE:
 	// "check, then rename" can destroy someone's data. The same name is EEXIST, i.e. nothing to do.

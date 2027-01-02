@@ -22,6 +22,7 @@ This is a test double, not a part of Far: everything here follows the behaviour 
 #include <vector>
 
 #include <dlfcn.h>
+#include <unistd.h>
 #include <locale.h>
 #include <wctype.h>
 
@@ -76,6 +77,12 @@ namespace host
 	inline bool write_file(std::string const& Name, std::string const& Data)
 	{
 		const auto File = std::fopen(Name.c_str(), "wbxe");
+		#ifdef __APPLE__
+		// APFS reports EPERM for names containing invalid UTF-8 bytes.
+		if (!File && errno == EPERM && std::ranges::any_of(posix::from_native(Name),
+			[](wchar_t Code){ return Code >= 0xdc80 && Code <= 0xdcff; }))
+			return false;
+#endif
 		if (!File && errno == EILSEQ)
 			return false;
 

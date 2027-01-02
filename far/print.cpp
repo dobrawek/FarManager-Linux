@@ -66,6 +66,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "common/scope_exit.hpp"
 
 // External:
+#ifdef __APPLE__
+#include <crt_externs.h>
+#endif
 #include "format.hpp"
 #ifndef _WIN32
 #include "cvtname.hpp"
@@ -141,14 +144,34 @@ static bool run_print_command(char* const* Args, int Input, std::string* Output)
 		}
 	}
 
+
+#ifndef __APPLE__
 	if (const auto Error = posix_spawn_file_actions_addclosefrom_np(&Actions, 3))
 	{
 		errno = Error;
 		return false;
 	}
 
+#endif
+	posix_spawnattr_t Attributes;
+	if (const auto Error = posix_spawnattr_init(&Attributes))
+	{
+		errno = Error;
+		return false;
+	}
+	SCOPE_EXIT{ posix_spawnattr_destroy(&Attributes); };
+#ifdef __APPLE__
+	if (const auto Error = posix_spawnattr_setflags(&Attributes, POSIX_SPAWN_CLOEXEC_DEFAULT))
+	{
+		errno = Error;
+		return false;
+	}
+	const auto Environment = *_NSGetEnviron();
+#else
+	const auto Environment = environ;
+#endif
 	pid_t Child;
-	if (const auto Error = posix_spawnp(&Child, Args[0], &Actions, nullptr, Args, environ))
+	if (const auto Error = posix_spawnp(&Child, Args[0], &Actions, &Attributes, Args, Environment))
 	{
 		errno = Error;
 		return false;

@@ -3,6 +3,7 @@ Functional tests of TmpPanel.so through the Far plugin API. Linux only.
 */
 
 #include <posix/plugin_test_host.hpp>
+#include <span>
 
 #include <sys/stat.h>
 
@@ -146,7 +147,11 @@ static void test_lists(const host::plugin& Plugin, const std::string& Path)
 	fs::create_directory(Path + "/Dir");
 	fs::create_directory_symlink("Dir", Path + "/link");
 	host::write_file(Path + "/A", "A");
-	host::write_file(Path + "/a", "a");
+#ifdef __APPLE__
+	// Still test both panel spellings when the volume aliases A and a.
+	if (!fs::exists(Path + "/a"))
+#endif
+		host::write_file(Path + "/a", "a");
 	const bool Raw = host::write_file(Path + "/raw\xff", "raw");
 	const auto List = "\xef\xbb\xbf|caption| "s + File + "\r\n\n.hidden\rDir\nlink\nA\na\nA\nmissing\n" + (Raw? "raw\xff" : "");
 	host::write_file(Path + "/list.temp", List);

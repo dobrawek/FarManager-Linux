@@ -48,6 +48,17 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "platform.hpp"
 #ifndef _WIN32
 #include <langinfo.h>
+#ifdef __APPLE__
+#include <xlocale.h>
+#define _NL_NUMERIC_THOUSANDS_SEP_WC THOUSEP
+#define _NL_NUMERIC_DECIMAL_POINT_WC RADIXCHAR
+#define _NL_WT_FMT T_FMT
+#define _NL_WD_FMT D_FMT
+#define _NL_WABDAY_1 ABDAY_1
+#define _NL_WDAY_1 DAY_1
+#define _NL_WABMON_1 ABMON_1
+#define _NL_WMON_1 MON_1
+#endif
 #endif
 
 // Common:
@@ -289,11 +300,33 @@ static auto get_month_day_names(int const Language)
 	return Names;
 }
 #else
+#ifdef __APPLE__
+// Darwin exposes multibyte locale data. Decode with that locale's LC_CTYPE.
+static string wide_info(locale_t Locale, nl_item Item)
+{
+	const auto Text = nl_langinfo_l(Item, Locale);
+	string Result;
+	mbstate_t State{};
+	for (auto Cursor = Text; *Cursor;)
+	{
+		wchar_t Character;
+		const auto Count = mbrtowc_l(&Character, Cursor, strlen(Cursor), &State, Locale);
+		if (Count == static_cast<size_t>(-1) || Count == static_cast<size_t>(-2))
+			return {};
+		if (!Count) break;
+		Result += Character;
+		Cursor += Count;
+	}
+	return Result;
+}
+#else
 // glibc provides wide variants, including for locales whose codeset is not UTF-8.
 static string_view wide_info(locale_t Locale, nl_item Item)
 {
 	return std::bit_cast<const wchar_t*>(nl_langinfo_l(Item, Locale));
 }
+
+#endif
 
 static auto get_month_day_names(locale_t Locale)
 {
@@ -386,9 +419,14 @@ static format_info parse_format(string_view Pattern, bool Date)
 
 static wchar_t numeric_separator(locale_t Locale, nl_item Item, wchar_t Default)
 {
+#ifdef __APPLE__
+	const auto Value = wide_info(Locale, Item);
+	return Value.empty()? Default : Value.front();
+#else
 	// These two glibc items return a wide character encoded in the pointer value.
 	const auto Value = reinterpret_cast<uintptr_t>(nl_langinfo_l(Item, Locale));
 	return Value? static_cast<wchar_t>(Value) : Default;
+#endif
 }
 
 #endif
@@ -515,7 +553,7 @@ namespace detail
 		m_LocalNames = get_month_day_names(LANG_NEUTRAL);
 		m_EnglishNames = get_month_day_names(LANG_ENGLISH);
 #else
-		constexpr auto Categories = LC_TIME_MASK | LC_NUMERIC_MASK;
+		constexpr auto Categories = LC_TIME_MASK | LC_NUMERIC_MASK | LC_CTYPE_MASK;
 		auto User = newlocale(Categories, "", {});
 		if (!User)
 			User = newlocale(Categories, "C", {});
@@ -528,7 +566,11 @@ namespace detail
 		m_DateFormat = Date.Order;
 		m_DateSeparator = Date.Separator;
 		m_TimeSeparator = parse_format(wide_info(User, _NL_WT_FMT), false).Separator;
+#ifdef __APPLE__
+		m_DigitsGrouping = get_digits_grouping(localeconv_l(User)->grouping);
+#else
 		m_DigitsGrouping = get_digits_grouping(nl_langinfo_l(GROUPING, User));
+#endif
 		m_DecimalSeparator = numeric_separator(User, _NL_NUMERIC_DECIMAL_POINT_WC, L'.');
 		m_ThousandSeparator = numeric_separator(User, _NL_NUMERIC_THOUSANDS_SEP_WC, L',');
 		if (Global && Global->Opt)

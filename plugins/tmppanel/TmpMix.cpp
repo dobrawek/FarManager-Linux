@@ -17,6 +17,7 @@ Temporary panel miscellaneous utility functions
 
 #ifndef _WIN32
 #include <posix/native_name.hpp>
+#include <posix/mac_stat.hpp>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -338,7 +339,11 @@ static bool isDevice(const string_view Filename, const string_view DevicePrefix)
 
 #else
 
+#ifdef __APPLE__
+static FILETIME file_time(const timespec& Time)
+#else
 static FILETIME file_time(const statx_timestamp& Time)
+#endif
 {
 	constexpr int64_t Epoch = 11644473600;
 	if (Time.tv_sec < -Epoch)
@@ -351,8 +356,13 @@ static FILETIME file_time(const statx_timestamp& Time)
 static bool get_file_info(const string& FullPath, PluginPanelItem& Item)
 {
 	const auto Path = posix::to_native(FullPath);
+#ifdef __APPLE__
+	posix::mac_file_status Status;
+	if (posix::mac_read_status(AT_FDCWD, Path.c_str(), Status))
+#else
 	struct statx Status;
 	if (statx(AT_FDCWD, Path.c_str(), AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS | STATX_BTIME, &Status) != 0)
+#endif
 		return false;
 
 	const auto Mode = Status.stx_mode;
@@ -380,7 +390,11 @@ static bool get_file_info(const string& FullPath, PluginPanelItem& Item)
 		Attributes |= FILE_ATTRIBUTE_HIDDEN;
 
 	Item.FileAttributes = Attributes? Attributes : FILE_ATTRIBUTE_NORMAL;
+#ifdef __APPLE__
+	Item.CreationTime = file_time(Status.stx_btime);
+#else
 	Item.CreationTime = Status.stx_mask & STATX_BTIME? file_time(Status.stx_btime) : FILETIME{};
+#endif
 	Item.LastAccessTime = file_time(Status.stx_atime);
 	Item.LastWriteTime = file_time(Status.stx_mtime);
 	Item.ChangeTime = file_time(Status.stx_ctime);

@@ -54,6 +54,11 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #ifndef _WIN32
 #include <cinttypes>
 #include <cstdio>
+
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 #endif
 
 //----------------------------------------------------------------------------
@@ -102,6 +107,29 @@ namespace os::memory
 		if (Address <= std::numeric_limits<uint16_t>::max())
 			return false;
 
+#ifdef __APPLE__
+		// Check the actual mappings. Do not dereference the pointer.
+		for (natural_t Depth = 0;;)
+		{
+			// Returns the first region that ends after the address
+			mach_vm_address_t Begin = Address;
+			mach_vm_size_t Size{};
+			vm_region_submap_info_data_64_t Info{};
+			mach_msg_type_number_t Count = VM_REGION_SUBMAP_INFO_COUNT_64;
+
+			if (mach_vm_region_recurse(mach_task_self(), &Begin, &Size, &Depth, reinterpret_cast<vm_region_recurse_info_t>(&Info), &Count) != KERN_SUCCESS)
+				return false;
+
+			if (Address < Begin)
+				return false;
+
+			if (!Info.is_submap)
+				return (Info.protection & VM_PROT_READ) != 0;
+
+			// E.g. the shared cache of the loader
+			++Depth;
+		}
+#else
 		// Check the actual mappings, including high addresses on systems with
 		// five-level paging. Do not dereference the pointer or cache the map.
 		const auto SavedError = errno;
@@ -123,6 +151,7 @@ namespace os::memory
 		}
 
 		return false;
+#endif
 #endif
 	}
 

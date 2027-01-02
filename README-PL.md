@@ -36,6 +36,20 @@ Na ARM64 katalog nazywa się `Release.ARM64.linux.notests.gcc`.
 Nie wszystko, co działa w Windows, jest dostępne: przeniesiono na przykład 10 z 16 wtyczek. Zobacz [wymagania, stan testów i ograniczenia](far/README.linux-PL.md).
 
 
+### macOS (wersja eksperymentalna)
+Natywna wersja terminalowa dla Apple Silicon (ARM64). macOS x64 nie jest jeszcze obsługiwany. Wymaga Xcode / Command Line Tools z Apple Clang 21 i obsługą C++23, Pythona 3.9+ oraz pakietów Homebrew `icu4c` i `gawk`.
+
+Uruchom te polecenia z katalogu głównego repozytorium.
+
+```sh
+python3 far/build-mac.py
+python3 plugins/build-mac.py
+./mac-build/Far -s mac-build/profile mac-build/profile
+```
+
+Drugie polecenie buduje i sprawdza 10 przeniesionych wtyczek. Aby używać skrótów z Alt, ustaw w terminalu wysyłanie Option jako Esc. Zobacz [wymagania, opcje terminala, stan testów i ograniczenia](far/README.macos-PL.md).
+
+
 #### Forum wsparcia (po angielsku i rosyjsku)
 https://enforum.farmanager.com/<br/>
 https://forum.farmanager.com/

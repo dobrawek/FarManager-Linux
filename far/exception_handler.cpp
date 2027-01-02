@@ -95,12 +95,20 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <fstream>
 
 #include <fcntl.h>
-#include <link.h>
 #include <poll.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
-#include <ucontext.h>
 #include <unistd.h>
+
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach/mach.h>
+#include <sys/ucontext.h> // <ucontext.h> is only for the deprecated functions
+#else
+#include <link.h>
+#include <ucontext.h>
+#endif
 #endif
 
 #if !LIBRARY(MSVC)
@@ -353,6 +361,23 @@ namespace crash
 		return open(Path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR);
 	}
 
+#ifdef __APPLE__
+	// Unlike in Linux, si_code is not reliable: the kernel fills it as if it were a fault even if someone has sent the signal, and it can be 0 for a real fault.
+	static bool is_sent(int const Signal, [[maybe_unused]] ucontext_t const& Context)
+	{
+		if (Signal == SIGABRT)
+			return true;
+
+#ifdef __aarch64__
+		// The reason of the last transition to the kernel. If it is a system call, there was no fault.
+		constexpr auto ExceptionClassSvc = 0x15;
+		return ((Context.uc_mcontext->__es.__esr >> 26) & 0x3F) == ExceptionClassSvc;
+#else
+		return false;
+#endif
+	}
+#endif
+
 	// Only what the kernel has given to us.
 	// No stack: backtrace() and backtrace_symbols_fd() are not async-signal-safe, they can take the locks of the loader.
 	static void write_report(int const Signal, siginfo_t const& Info, [[maybe_unused]] ucontext_t const& Context)
@@ -365,6 +390,12 @@ namespace crash
 		else
 			Report.number(Info.si_code);
 
+#ifdef __APPLE__
+		if (is_sent(Signal, Context))
+			(Report << "\nSender:  process "sv).number(Info.si_pid);
+		else
+			(Report << "\nAddress: "sv).hex(std::bit_cast<uintptr_t>(Info.si_addr));
+#else
 		// A positive code means that it comes from the kernel. Otherwise someone has sent it, and there is no address.
 		if (Info.si_code == SI_KERNEL)
 			Report << "\nAddress: unknown"sv;
@@ -372,12 +403,24 @@ namespace crash
 			(Report << "\nAddress: "sv).hex(std::bit_cast<uintptr_t>(Info.si_addr));
 		else if (Info.si_code == SI_USER || Info.si_code == SI_TKILL || Info.si_code == SI_QUEUE)
 			(Report << "\nSender:  process "sv).number(Info.si_pid);
+#endif
 
-		(Report << "\nThread:  "sv).number(gettid());
+		(Report << "\nThread:  "sv).number(os::get_current_thread_id());
 		(Report << " of process "sv).number(getpid());
 
-#ifdef __x86_64__
 		// The general purpose registers can hold pieces of user data, e.g. of a password, so only those that cannot
+#ifdef __APPLE__
+		const auto& Registers = Context.uc_mcontext->__ss;
+#ifdef __aarch64__
+		(Report << "\nPC:      "sv).hex(arm_thread_state64_get_pc(Registers));
+		(Report << "\nSP:      "sv).hex(arm_thread_state64_get_sp(Registers));
+		(Report << "\nPSTATE:  "sv).hex(Registers.__cpsr);
+#else
+		(Report << "\nRIP:     "sv).hex(Registers.__rip);
+		(Report << "\nRSP:     "sv).hex(Registers.__rsp);
+		(Report << "\nEFLAGS:  "sv).hex(Registers.__rflags);
+#endif
+#elif defined(__x86_64__)
 		(Report << "\nRIP:     "sv).hex(Context.uc_mcontext.gregs[REG_RIP]);
 		(Report << "\nRSP:     "sv).hex(Context.uc_mcontext.gregs[REG_RSP]);
 		(Report << "\nEFLAGS:  "sv).hex(Context.uc_mcontext.gregs[REG_EFL]);
@@ -411,7 +454,9 @@ namespace crash
 
 	static void handler(int const Signal, siginfo_t* const Info, void* const Context)
 	{
-		if (pid_t Thread{}; s_Thread.compare_exchange_strong(Thread, gettid()))
+		const auto ThisThread = static_cast<pid_t>(os::get_current_thread_id());
+
+		if (pid_t Thread{}; s_Thread.compare_exchange_strong(Thread, ThisThread))
 		{
 			// If nobody reads our stderr or the file is too large, these would be pending until we return,
 			// and then the process could be killed by them rather than by the original signal.
@@ -426,7 +471,7 @@ namespace crash
 			if (HandleSehExceptions)
 				write_report(Signal, *Info, *static_cast<ucontext_t const*>(Context));
 		}
-		else if (Thread != gettid())
+		else if (Thread != ThisThread)
 		{
 			// Another thread is already on it, and the whole process is about to end
 			for (;;)
@@ -438,9 +483,15 @@ namespace crash
 		Default.sa_handler = SIG_DFL;
 		sigaction(Signal, &Default, {});
 
+#ifdef __APPLE__
+		// It is not known for sure if it is a real fault, see is_sent.
+		// The signal is blocked now, so it will be delivered when we return, which is the same as another fault.
+		raise(Signal);
+#else
 		// A real fault will happen again as soon as we return
 		if (Info->si_code <= 0 || Signal == SIGABRT)
 			raise(Signal);
+#endif
 	}
 
 	struct signal_state
@@ -2481,6 +2532,11 @@ static string memory_status()
 	if (getrusage(RUSAGE_SELF, &Usage))
 		return os::last_error().to_string();
 
+#ifdef __APPLE__
+	// In bytes
+	Usage.ru_maxrss /= 1024;
+#endif
+
 	return far::format(L"{} KiB resident at most"sv, Usage.ru_maxrss);
 }
 
@@ -2495,6 +2551,48 @@ static auto format_thread(DWORD const ThreadId, string_view const Name, string_v
 // Only the ids and the names: there is no safe way to get the stack of another thread
 static void read_threads(string& To, string_view const Eol)
 {
+#ifdef __APPLE__
+	const auto Task = mach_task_self();
+
+	thread_act_array_t Threads{};
+	mach_msg_type_number_t ThreadsCount{};
+
+	if (const auto Result = task_threads(Task, &Threads, &ThreadsCount); Result != KERN_SUCCESS)
+	{
+		append(To, encoding::utf8::get_chars(mach_error_string(Result)), Eol);
+		return;
+	}
+
+	const std::span ThreadsSpan(Threads, ThreadsCount);
+
+	SCOPE_EXIT
+	{
+		for (const auto i: ThreadsSpan)
+			mach_port_deallocate(Task, i);
+
+		vm_deallocate(Task, std::bit_cast<vm_address_t>(Threads), ThreadsSpan.size_bytes());
+	};
+
+	for (const auto i: ThreadsSpan)
+	{
+		thread_identifier_info_data_t Id{};
+		mach_msg_type_number_t IdCount = THREAD_IDENTIFIER_INFO_COUNT;
+
+		// The thread could have finished already
+		if (thread_info(i, THREAD_IDENTIFIER_INFO, reinterpret_cast<thread_info_t>(&Id), &IdCount) != KERN_SUCCESS)
+			continue;
+
+		thread_extended_info_data_t Info{};
+		mach_msg_type_number_t InfoCount = THREAD_EXTENDED_INFO_COUNT;
+		if (thread_info(i, THREAD_EXTENDED_INFO, reinterpret_cast<thread_info_t>(&Info), &InfoCount) != KERN_SUCCESS)
+			Info = {};
+
+		const std::string_view Name(Info.pth_name, strnlen(Info.pth_name, std::size(Info.pth_name)));
+
+		// The same as os::get_current_thread_id
+		far::format_to(To, L"{}{}{}{}"sv, static_cast<DWORD>(Id.thread_id), ColumnSeparator, os::fs::from_native(Name), Eol);
+	}
+#else
 	std::error_code Error;
 	for (std::filesystem::directory_iterator Iterator("/proc/self/task", Error), End; !Error && Iterator != End; Iterator.increment(Error))
 	{
@@ -2507,6 +2605,7 @@ static void read_threads(string& To, string_view const Eol)
 
 	if (Error)
 		append(To, os::format_errno(Error.value()), Eol);
+#endif
 }
 
 static void read_modules(string& To, string_view const Eol)
@@ -2519,6 +2618,46 @@ static void read_modules(string& To, string_view const Eol)
 
 	std::vector<module_info> Modules;
 
+#ifdef __APPLE__
+	for (const auto i: std::views::iota(uint32_t{}, _dyld_image_count()))
+	{
+		// Another thread could have unloaded something in the meantime
+		const auto Header = std::bit_cast<mach_header_64 const*>(_dyld_get_image_header(i));
+		const auto Name = _dyld_get_image_name(i);
+		if (!Header || !Name || Header->magic != MH_MAGIC_64)
+			continue;
+
+		const auto Slide = static_cast<uintptr_t>(_dyld_get_image_vmaddr_slide(i));
+		auto Begin = std::numeric_limits<uintptr_t>::max(), End = uintptr_t{};
+
+		auto Command = std::bit_cast<std::byte const*>(Header + 1);
+		for (const auto CommandIndex: std::views::iota(uint32_t{}, Header->ncmds))
+		{
+			(void)CommandIndex;
+
+			load_command Info;
+			std::memcpy(&Info, Command, sizeof(Info));
+
+			if (Info.cmd == LC_SEGMENT_64)
+			{
+				segment_command_64 Segment;
+				std::memcpy(&Segment, Command, sizeof(Segment));
+
+				// Only the code: in the shared cache of the loader the other segments are far away and mixed with those of other libraries
+				if (Segment.initprot & VM_PROT_EXECUTE)
+				{
+					Begin = std::min(Begin, static_cast<uintptr_t>(Segment.vmaddr + Slide));
+					End = std::max(End, static_cast<uintptr_t>(Segment.vmaddr + Slide + Segment.vmsize));
+				}
+			}
+
+			Command += Info.cmdsize;
+		}
+
+		if (End)
+			Modules.emplace_back(Begin, End, Name);
+	}
+#else
 	// The loader is locked inside of the callback, so nothing complex there. Exceptions cannot cross C code.
 	dl_iterate_phdr([](dl_phdr_info* const Info, size_t, void* const Param) -> int
 	{
@@ -2545,6 +2684,7 @@ static void read_modules(string& To, string_view const Eol)
 			return 1;
 		}
 	}, &Modules);
+#endif
 
 	for (const auto& i: Modules)
 	{
@@ -3631,10 +3771,46 @@ namespace detail
 #else
 		std::feclearexcept(FE_ALL_EXCEPT);
 
+#ifdef __APPLE__
+		// There is no feenableexcept
+		std::fenv_t Environment;
+		if (std::fegetenv(&Environment))
+			return;
+
+#ifdef __aarch64__
+		constexpr auto Mask =
+			__fpcr_trap_invalid |
+			__fpcr_trap_divbyzero |
+			__fpcr_trap_overflow |
+			__fpcr_trap_underflow |
+			__fpcr_trap_inexact;
+
+		if (Enable)
+			Environment.__fpcr |= Mask;
+		else
+			Environment.__fpcr &= ~static_cast<unsigned long long>(Mask);
+#else
+		// Here the bits disable the exceptions, separately for x87 and SSE
+		constexpr unsigned Mask = FE_ALL_EXCEPT, SseMask = Mask << 7;
+
+		if (Enable)
+		{
+			Environment.__control &= static_cast<unsigned short>(~Mask);
+			Environment.__mxcsr &= ~SseMask;
+		}
+		else
+		{
+			Environment.__control |= static_cast<unsigned short>(Mask);
+			Environment.__mxcsr |= SseMask;
+		}
+#endif
+		std::fesetenv(&Environment);
+#else
 		if (Enable)
 			feenableexcept(FE_ALL_EXCEPT);
 		else
 			fedisableexcept(FE_ALL_EXCEPT);
+#endif
 #endif
 	}
 }
@@ -3643,12 +3819,36 @@ namespace detail
 
 #include "testing.hpp"
 
+#ifdef __APPLE__
+#include <sys/ioctl.h>
+#include <util.h>
+#else
 #include <pty.h>
 #include <sys/prctl.h>
+#endif
 #include <sys/wait.h>
 
 namespace
 {
+	// 0 on success
+	int make_pipe(int(&Pipe)[2])
+	{
+#ifdef __APPLE__
+		if (pipe(Pipe))
+			return -1;
+
+		for (const auto i: Pipe)
+		{
+			if (fcntl(i, F_SETFD, FD_CLOEXEC) < 0)
+				return -1;
+		}
+
+		return 0;
+#else
+		return pipe2(Pipe, O_CLOEXEC);
+#endif
+	}
+
 	class report_directory
 	{
 	public:
@@ -3703,10 +3903,10 @@ namespace
 	child_result run_child(function_ref<void()> const Callable, bool const Terminal = false, std::string_view const Keys = {})
 	{
 		int Input, Pipe[2]{ -1, -1 };
-		winsize const Size{ 25, 80, 0, 0 };
+		winsize Size{ 25, 80, 0, 0 };
 
 		if (!Terminal)
-			REQUIRE(!pipe2(Pipe, O_CLOEXEC));
+			REQUIRE(!make_pipe(Pipe));
 
 		const auto Pid = Terminal? forkpty(&Input, {}, {}, &Size) : fork();
 
@@ -3721,7 +3921,12 @@ namespace
 			sigaltstack(&Stack, {});
 
 			// No core dumps, regardless of the system settings
+#ifdef __APPLE__
+			rlimit const NoCore{};
+			setrlimit(RLIMIT_CORE, &NoCore);
+#else
 			prctl(PR_SET_DUMPABLE, 0);
+#endif
 			alarm(30);
 
 			if (Terminal)
@@ -3980,7 +4185,11 @@ TEST_CASE("exception_handler.posix.report")
 		L"function, file.cpp(42)"sv,
 		L"/module.so"sv,
 		L"Some plugin"sv,
+#ifdef __APPLE__
+		L"libSystem"sv,
+#else
 		L"libc.so"sv,
+#endif
 	})
 	{
 		REQUIRE(Report.contains(i));
@@ -4167,7 +4376,7 @@ TEST_CASE("exception_handler.posix.signals.broken_output")
 		const auto Result = run_child([&]
 		{
 			int Pipe[2];
-			if (pipe2(Pipe, O_CLOEXEC))
+			if (make_pipe(Pipe))
 				_exit(2);
 
 			dup2(Pipe[1], STDERR_FILENO);

@@ -94,15 +94,30 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "testing.hpp"
 #endif
 
+#ifdef __APPLE__
+#include <crt_externs.h>
+#endif
+
 //----------------------------------------------------------------------------
 
 global *Global = nullptr;
 
 #ifndef _WIN32
 // Same as GetCommandLine, this must be available at any time: e.g. the log needs the run mode and can be used before main().
-// /proc is required anyway, see os::fs::get_current_process_file_name.
+// Obtain the startup arguments even during static initialization.
 static std::string get_native_command_line()
 {
+
+#ifdef __APPLE__
+	std::string Result;
+	const auto Argv = *_NSGetArgv();
+	for (int i = 0; i != *_NSGetArgc(); ++i)
+	{
+		Result.append(Argv[i]);
+		Result.push_back('\0');
+	}
+	return Result;
+#else
 	const os::fs::file File(L"/proc/self/cmdline"sv, GENERIC_READ, os::fs::file_share_all, nullptr, OPEN_EXISTING);
 
 	std::string Result;
@@ -118,6 +133,7 @@ static std::string get_native_command_line()
 	}
 
 	throw far_fatal_exception(L"Cannot read /proc/self/cmdline"sv);
+#endif
 }
 
 class command_line_args

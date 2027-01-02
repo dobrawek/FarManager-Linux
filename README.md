@@ -36,6 +36,20 @@ On ARM64 the directory is `Release.ARM64.linux.notests.gcc`.
 Not everything from Windows is available: for example, 10 of 16 plugins are ported. See [requirements, test status and limitations](far/README.linux.md).
 
 
+### macOS (experimental)
+Native terminal build for Apple Silicon (ARM64). macOS x64 is not supported yet. Requires Xcode / Command Line Tools with Apple Clang 21 and C++23 support, Python 3.9+, and Homebrew `icu4c` and `gawk`.
+
+Run these commands from the repository root.
+
+```sh
+python3 far/build-mac.py
+python3 plugins/build-mac.py
+./mac-build/Far -s mac-build/profile mac-build/profile
+```
+
+The second command builds and verifies the 10 ported plugins. Configure the terminal to send Option as Esc for Alt shortcuts. See [requirements, terminal options, test status and limitations](far/README.macos.md).
+
+
 #### Support forum
 https://enforum.farmanager.com/<br/>
 https://forum.farmanager.com/

@@ -42,3 +42,6 @@ __*.cmd
 #logs
 /plugins/**/*.log
 logs
+
+# Native macOS build
+/mac-build/

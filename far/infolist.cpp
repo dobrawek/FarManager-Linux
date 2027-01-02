@@ -73,6 +73,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // Common:
 #include "common.hpp"
 #include "common/enum_tokens.hpp"
+#include "common/scope_exit.hpp"
 #include "common/view/enumerate.hpp"
 
 // External:
@@ -86,6 +87,12 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <fstream>
 #include <pwd.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#include <IOKit/ps/IOPowerSources.h>
+#include <IOKit/ps/IOPSKeys.h>
+#endif
 
 namespace
 {
@@ -143,6 +150,59 @@ namespace
 		std::vector<battery> Batteries;
 		bool Complete{};
 	};
+
+#ifdef __APPLE__
+	std::optional<memory_info> read_memory()
+	{
+		uint64_t Total{};
+		size_t Size = sizeof(Total);
+		if (sysctlbyname("hw.memsize", &Total, &Size, nullptr, 0)) return {};
+		vm_statistics64_data_t Stats{};
+		mach_msg_type_number_t Count = HOST_VM_INFO64_COUNT;
+		const auto Host = mach_host_self();
+		SCOPE_EXIT{ mach_port_deallocate(mach_task_self(), Host); };
+		vm_size_t PageSize;
+		if (host_page_size(Host, &PageSize) != KERN_SUCCESS ||
+			host_statistics64(Host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&Stats), &Count) != KERN_SUCCESS) return {};
+		return memory_info{Total, std::min(Total, (static_cast<uint64_t>(Stats.free_count) + Stats.inactive_count) * PageSize)};
+	}
+
+	power_info read_power()
+	{
+		power_info Result;
+		const auto Info = IOPSCopyPowerSourcesInfo();
+		if (!Info) return Result;
+		SCOPE_EXIT{ CFRelease(Info); };
+		const auto Sources = IOPSCopyPowerSourcesList(Info);
+		if (!Sources) return Result;
+		SCOPE_EXIT{ CFRelease(Sources); };
+		Result.Complete = true;
+		Result.Online = CFEqual(IOPSGetProvidingPowerSourceType(Info), CFSTR(kIOPSACPowerValue));
+		for (CFIndex i = 0; i != CFArrayGetCount(Sources); ++i)
+		{
+			const auto Description = IOPSGetPowerSourceDescription(Info, CFArrayGetValueAtIndex(Sources, i));
+			if (!Description) continue;
+			const auto Number = [&](CFStringRef Key) -> std::optional<int>
+			{
+				const auto Value = static_cast<CFNumberRef>(CFDictionaryGetValue(Description, Key));
+				int N;
+				if (!Value || CFGetTypeID(Value) != CFNumberGetTypeID() || !CFNumberGetValue(Value, kCFNumberIntType, &N)) return {};
+				return N;
+			};
+			battery Battery{L"Battery", {}, {}, false};
+			const auto Capacity = Number(CFSTR(kIOPSCurrentCapacityKey));
+			const auto Maximum = Number(CFSTR(kIOPSMaxCapacityKey));
+			if (Capacity && Maximum && *Capacity >= 0 && *Maximum > 0)
+				Battery.Capacity = static_cast<unsigned>(std::clamp(100LL * *Capacity / *Maximum, 0LL, 100LL));
+			if (const auto Minutes = Number(CFSTR(kIOPSTimeToEmptyKey)); Minutes && *Minutes >= 0)
+				Battery.Seconds = static_cast<unsigned>(*Minutes) * 60;
+			const auto Charging = CFDictionaryGetValue(Description, CFSTR(kIOPSIsChargingKey));
+			Battery.Charging = Charging && CFEqual(Charging, kCFBooleanTrue);
+			Result.Batteries.emplace_back(std::move(Battery));
+		}
+		return Result;
+	}
+#endif
 
 	power_info read_power(std::filesystem::path const& Root)
 	{
@@ -330,9 +390,9 @@ void InfoList::DisplayObject()
 			// TODO: fallback?
 		}
 #else
-		char Host[HOST_NAME_MAX + 1]{};
-		if (!gethostname(Host, std::size(Host)))
-			strComputerName = os::fs::from_native(Host);
+		std::vector<char> Host(static_cast<size_t>(std::max(255L, sysconf(_SC_HOST_NAME_MAX))) + 1);
+		if (!gethostname(Host.data(), Host.size()))
+			strComputerName = os::fs::from_native(Host.data());
 #endif
 
 		GotoXY(m_Where.left + 2, CurY++);
@@ -633,6 +693,9 @@ void InfoList::DisplayObject()
 				PrintInfo(size2str(TotalMemoryInKilobytes * 1024));
 			}
 		}
+#elif defined(__APPLE__)
+		if (const auto Memory = read_memory())
+			PrintMetric(lng::MInfoMemoryPhysical, Memory->Total, Memory->Available);
 #else
 		std::ifstream Input("/proc/meminfo");
 		if (const auto Memory = read_memory(Input))
@@ -723,7 +786,11 @@ void InfoList::DisplayObject()
 			PrintText(lng::MInfoPowerStatusBCFullTimeRem);
 			PrintInfo(GetBatteryTime(PowerStatus.BatteryFullLifeTime));
 #else
+#ifdef __APPLE__
+			const auto Power = read_power();
+#else
 			const auto Power = read_power("/sys/class/power_supply");
+#endif
 			GotoXY(m_Where.left + 2, CurY++);
 			PrintText(lng::MInfoPowerStatusAC);
 			PrintInfo(!Power.Online? lng::MInfoPowerStatusACUnknown : *Power.Online? lng::MInfoPowerStatusACOnline : lng::MInfoPowerStatusACOffline);

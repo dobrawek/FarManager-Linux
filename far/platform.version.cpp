@@ -60,6 +60,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <fstream>
 
 #include <sys/utsname.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #endif
 
 //----------------------------------------------------------------------------
@@ -395,6 +398,17 @@ WARNING_POP()
 
 	static std::string distribution_name()
 	{
+#ifdef __APPLE__
+		size_t Size{};
+		if (sysctlbyname("kern.osproductversion", nullptr, &Size, nullptr, 0) || !Size)
+			return "macOS";
+		std::string Version(Size, '\0');
+		if (sysctlbyname("kern.osproductversion", Version.data(), &Size, nullptr, 0))
+			return "macOS";
+		Version.resize(Size);
+		if (Version.ends_with('\0')) Version.pop_back();
+		return "macOS " + Version;
+#else
 		for (const auto i: { "/etc/os-release", "/usr/lib/os-release" })
 		{
 			if (std::ifstream Stream(i); Stream)
@@ -402,6 +416,7 @@ WARNING_POP()
 		}
 
 		return {};
+#endif
 	}
 
 	string os_version()

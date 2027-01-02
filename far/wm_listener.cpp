@@ -61,10 +61,15 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // External:
 #ifndef _WIN32
 #include <fcntl.h>
-#include <linux/netlink.h>
 #include <poll.h>
+#ifdef __APPLE__
+#include <notify.h>
+#include <unistd.h>
+#else
+#include <linux/netlink.h>
 #include <sys/inotify.h>
 #include <sys/socket.h>
+#endif
 #endif
 
 //----------------------------------------------------------------------------
@@ -273,6 +278,93 @@ void wm_listener::WindowThreadRoutine(const os::event& ReadyEvent)
 }
 #else
 
+#ifdef __APPLE__
+namespace
+{
+	// System-wide notifications, see notify(3)
+	class notification_source
+	{
+	public:
+		NONCOPYABLE(notification_source);
+
+		explicit notification_source(std::initializer_list<const char*> const Names)
+		{
+			for (const auto& Name: Names)
+			{
+				int Token;
+				if (notify_register_file_descriptor(Name, &m_Descriptor, m_Tokens.empty()? 0 : NOTIFY_REUSE, &Token) == NOTIFY_STATUS_OK)
+					m_Tokens.emplace_back(Token);
+			}
+
+			if (m_Tokens.empty())
+			{
+				m_Descriptor = -1;
+				return;
+			}
+
+			(void)fcntl(m_Descriptor, F_SETFD, FD_CLOEXEC);
+			(void)fcntl(m_Descriptor, F_SETFL, fcntl(m_Descriptor, F_GETFL) | O_NONBLOCK);
+		}
+
+		notification_source(notification_source&& rhs) noexcept:
+			m_Descriptor(std::exchange(rhs.m_Descriptor, -1)),
+			m_Tokens(std::exchange(rhs.m_Tokens, {}))
+		{
+		}
+
+		~notification_source()
+		{
+			// The descriptor belongs to the library and is closed with the last token
+			for (const auto& Token: m_Tokens)
+				notify_cancel(Token);
+		}
+
+		[[nodiscard]]
+		int native_handle() const { return m_Descriptor; }
+
+	private:
+		int m_Descriptor{ -1 };
+		std::vector<int> m_Tokens;
+	};
+}
+
+// Each notification is a token. It does not matter which one and how many of them are there.
+static bool is_notified(int const Descriptor)
+{
+	auto Result = false;
+
+	for (char Buffer[256];;)
+	{
+		const auto Size = read(Descriptor, Buffer, sizeof(Buffer));
+		if (Size > 0)
+			Result = true;
+		else if (!Size || errno != EINTR)
+			return Result;
+	}
+}
+
+static bool settings_changed(int const Descriptor)
+{
+	return is_notified(Descriptor);
+}
+
+static bool power_changed(int const Descriptor)
+{
+	return is_notified(Descriptor);
+}
+
+// Register synchronously so that changes right after construction are observed.
+// Individual sources can be unavailable. poll ignores -1.
+struct wm_listener::watches
+{
+	// kNotifyVFSMount, kNotifyVFSUnmount
+	notification_source Mounts{ "com.apple.system.kernel.mount", "com.apple.system.kernel.unmount" };
+	// kNotifyTimeZoneChange
+	notification_source Settings{ "com.apple.system.timezone" };
+	// kIOPSNotifyPowerSource, kIOPSNotifyPercentChange
+	notification_source Power{ "com.apple.system.powersources.source", "com.apple.system.powersources.percent" };
+};
+#else
 static int watch_settings()
 {
 	const auto Descriptor = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
@@ -346,6 +438,7 @@ struct wm_listener::watches
 	os::fs::detail::file_descriptor Settings{ watch_settings() };
 	os::fs::detail::file_descriptor Power{ watch_power() };
 };
+#endif
 
 wm_listener::wm_listener(message_manager& Manager)
 {
@@ -395,7 +488,11 @@ void wm_listener::listen(message_manager& Manager, watches const& Watches)
 	pollfd Sources[]
 	{
 		{ os::terminal::to_descriptor(m_Stop.native_handle()), POLLIN, 0 },
+#ifdef __APPLE__
+		{ Watches.Mounts.native_handle(), POLLIN, 0 },
+#else
 		{ Watches.Mounts.native_handle(), POLLPRI, 0 },
+#endif
 		{ Watches.Settings.native_handle(), POLLIN, 0 },
 		{ Watches.Power.native_handle(), POLLIN, 0 },
 	};
@@ -415,7 +512,11 @@ void wm_listener::listen(message_manager& Manager, watches const& Watches)
 
 		// mountinfo reports POLLPRI | POLLERR. POSIX panels reread the
 		// mount list, so no drive letter mask is needed in the payload.
+#ifdef __APPLE__
+		if ((Devices.revents & POLLIN) && is_notified(Devices.fd))
+#else
 		if (Devices.revents & POLLPRI)
+#endif
 			Manager.notify(update_devices);
 
 		if ((Locale.revents & POLLIN) && settings_changed(Locale.fd))

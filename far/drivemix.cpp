@@ -97,6 +97,9 @@ os::fs::drives_set os::fs::get_logical_drives()
 static bool is_kernel_interface(string_view const FileSystem)
 {
 	return any_of(FileSystem,
+#ifdef __APPLE__
+		L"devfs"sv,
+#endif
 		L"autofs"sv, L"binder"sv, L"binfmt_misc"sv, L"bpf"sv, L"cgroup"sv, L"cgroup2"sv, L"configfs"sv, L"cpuset"sv, L"debugfs"sv,
 		L"devpts"sv, L"devtmpfs"sv, L"efivarfs"sv, L"fuse.gvfsd-fuse"sv, L"fuse.lxcfs"sv, L"fuse.portal"sv, L"fusectl"sv,
 		L"hugetlbfs"sv, L"mqueue"sv, L"nfsd"sv, L"nsfs"sv, L"proc"sv, L"pstore"sv, L"resctrl"sv, L"rpc_pipefs"sv,
@@ -112,6 +115,9 @@ static bool is_system_location(string_view const Path)
 
 	static constexpr string_view Directories[]
 	{
+#ifdef __APPLE__
+		L"/System"sv, L"/private"sv,
+#endif
 		L"/boot"sv, L"/dev"sv, L"/etc"sv, L"/proc"sv, L"/run"sv, L"/snap"sv, L"/sys"sv, L"/usr"sv, L"/var"sv,
 	};
 
@@ -143,7 +149,11 @@ static std::vector<drive_location> make_drive_locations(
 	// There is always a root
 	add(L"/"sv, os::fs::find_mount(Mounts, L"/"sv));
 
-	for (const auto& i: { DeleteEndSlash(Home), L"/media"sv, L"/mnt"sv, L"/run/media"sv })
+	for (const auto& i: { DeleteEndSlash(Home),
+#ifdef __APPLE__
+		L"/Volumes"sv,
+#endif
+		L"/media"sv, L"/mnt"sv, L"/run/media"sv })
 	{
 		if (i.empty())
 			continue;
@@ -185,7 +195,7 @@ static std::vector<drive_location> make_drive_locations(
 std::vector<drive_location> get_drive_locations(bool const All)
 {
 	std::vector<os::fs::mount> Mounts;
-	// It fails only if there is no /proc. The well-known directories are available anyway.
+	// The well-known directories remain available if mount enumeration fails.
 	(void)os::fs::get_mounts(Mounts);
 
 	return make_drive_locations(Mounts, os::env::get_home_directory(), All, [](string_view const Path, string& RealPath)

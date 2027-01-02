@@ -48,6 +48,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "common/string_utils.hpp"
 
 // External:
+#ifdef __APPLE__
+#include <crt_externs.h>
+#endif
 
 #ifndef _WIN32
 #include <pwd.h>
@@ -142,7 +145,12 @@ namespace os::env
 		{
 			SCOPED_ACTION(std::scoped_lock)(s_EnvironmentLock);
 
-			for (auto i = environ; i && *i; ++i)
+#ifdef __APPLE__
+			const auto Environment = *_NSGetEnviron();
+#else
+			const auto Environment = environ;
+#endif
+			for (auto i = Environment; i && *i; ++i)
 			{
 				Data += fs::from_native(*i);
 				Data += L'\0';

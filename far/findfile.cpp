@@ -1091,7 +1091,13 @@ static os::fs::detail::file_descriptor search_file(string_view const Name)
 	if (!search_path_allowed(Path))
 		return {};
 
-	os::fs::detail::file_descriptor File(open(os::fs::to_native(Path).c_str(), O_PATH | O_CLOEXEC));
+	os::fs::detail::file_descriptor File(open(os::fs::to_native(Path).c_str(),
+#ifdef __APPLE__
+		O_EVTONLY | O_NONBLOCK | O_CLOEXEC
+#else
+		O_PATH | O_CLOEXEC
+#endif
+	));
 	struct stat Status;
 	if (!File || fstat(File.native_handle(), &Status) || !S_ISREG(Status.st_mode))
 		return {};
@@ -1425,7 +1431,12 @@ bool background_searcher::IsFileIncluded(PluginPanelItem* FileItem, string_view 
 	const auto File = search_file(strSearchFileName);
 	if (!File)
 		return false;
-	return LookForString(far::format(L"/proc/self/fd/{}"sv, File.native_handle())) ^ m_Options.NotContaining;
+#ifdef __APPLE__
+	constexpr auto DescriptorPath = L"/dev/fd/{}"sv;
+#else
+	constexpr auto DescriptorPath = L"/proc/self/fd/{}"sv;
+#endif
+	return LookForString(far::format(DescriptorPath, File.native_handle())) ^ m_Options.NotContaining;
 #else
 	return LookForString(strSearchFileName) ^ m_Options.NotContaining;
 #endif

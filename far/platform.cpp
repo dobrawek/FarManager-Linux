@@ -71,15 +71,30 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #ifndef _WIN32
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/stat.h>
+
+#ifdef __APPLE__
+// Otherwise AssertMacros.h can define macros like "check" and "verify"
+#ifndef __ASSERT_MACROS_DEFINE_VERSIONS_WITHOUT_UNDERSCORES
+#define __ASSERT_MACROS_DEFINE_VERSIONS_WITHOUT_UNDERSCORES 0
+#endif
+
+#include <CoreFoundation/CFString.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
+#include <mach-o/fat.h>
+#include <mach-o/ldsyms.h> // _mh_execute_header, our own Mach-O header in the memory, provided by the linker
+#include <mach-o/loader.h>
+#include <sys/event.h>
+#else
 #include <gelf.h>
 #include <link.h>
-#include <poll.h>
 #include <sys/random.h>
-#include <sys/stat.h>
 #include <systemd/sd-bus.h>
 
 // Our own ELF header in the memory, provided by the linker
 extern "C" const ElfW(Ehdr) __ehdr_start __attribute__((visibility("hidden")));
+#endif
 #endif
 
 //----------------------------------------------------------------------------
@@ -222,12 +237,52 @@ namespace os
 			throw std::system_error(errno, std::generic_category(), Function);
 		}
 
+#ifdef __APPLE__
+		// There is no eventfd. An event is a kqueue with a single EVFILT_USER filter, see create_event in platform.concurrency.cpp:
+		// it is also one descriptor that can be duplicated and polled, and taking the event from the queue atomically resets it.
+		// These two are also used in platform.concurrency.cpp.
+		void set_event(int Descriptor);
+		bool take_event(int Descriptor);
+
+		void set_event(int const Descriptor)
+		{
+			struct kevent Change;
+			EV_SET(&Change, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+
+			while (::kevent(Descriptor, &Change, 1, nullptr, 0, nullptr) < 0)
+			{
+				if (errno != EINTR)
+					throw_errno("kevent");
+			}
+		}
+
+		// False if it is not set
+		bool take_event(int const Descriptor)
+		{
+			for (;;)
+			{
+				struct kevent Event;
+				timespec const Timeout{};
+				const auto Result = ::kevent(Descriptor, nullptr, 0, &Event, 1, &Timeout);
+
+				if (Result >= 0)
+					return Result > 0;
+
+				if (errno != EINTR)
+					throw_errno("kevent");
+			}
+		}
+#endif
+
 		// If it is an automatic event, a ready descriptor is not enough: another thread could have been faster
 		static bool acquire(HANDLE const Handle)
 		{
 			if (!is_automatic(Handle))
 				return true;
 
+#ifdef __APPLE__
+			return take_event(terminal::to_descriptor(Handle));
+#else
 			for (;;)
 			{
 				uint64_t Value;
@@ -240,6 +295,7 @@ namespace os
 				if (errno != EINTR)
 					throw_errno("read");
 			}
+#endif
 		}
 
 		// All or nothing
@@ -260,6 +316,9 @@ namespace os
 					if (!is_automatic(Handle))
 						continue;
 
+#ifdef __APPLE__
+					set_event(terminal::to_descriptor(Handle));
+#else
 					const uint64_t Value = 1;
 					while (::write(terminal::to_descriptor(Handle), &Value, sizeof(Value)) < 0)
 					{
@@ -270,6 +329,7 @@ namespace os
 						if (errno != EINTR)
 							throw_errno("write");
 					}
+#endif
 				}
 
 				return false;
@@ -455,12 +515,41 @@ namespace os
 			return Handle == INVALID_HANDLE_VALUE? nullptr : Handle;
 		}
 
+#ifdef __APPLE__
+		// A power assertion is not a descriptor, but it needs the same ownership, see inhibit_sleep.
+		// Its id takes the lower 32 bits. The next bit is automatic_flag.
+		static constexpr auto power_assertion_flag = automatic_flag << 1;
+		static_assert(sizeof(IOPMAssertionID) == 4);
+
+		static HANDLE make_power_assertion(IOPMAssertionID const Id)
+		{
+			return std::bit_cast<HANDLE>(power_assertion_flag | static_cast<intptr_t>(Id));
+		}
+
+		static bool is_power_assertion(HANDLE const Handle)
+		{
+			return (std::bit_cast<intptr_t>(Handle) & power_assertion_flag) != 0;
+		}
+
+		static IOPMAssertionID to_power_assertion(HANDLE const Handle)
+		{
+			return static_cast<IOPMAssertionID>(std::bit_cast<uintptr_t>(Handle));
+		}
+#endif
+
 		void handle_closer::operator()(HANDLE Handle) const noexcept
 		{
 #ifdef _WIN32
 			if (!CloseHandle(Handle))
 				LOGERROR(L"CloseHandle(): {}"sv, last_error());
 #else
+#ifdef __APPLE__
+			if (is_power_assertion(Handle))
+			{
+				IOPMAssertionRelease(to_power_assertion(Handle));
+				return;
+			}
+#endif
 			::close(terminal::to_descriptor(Handle));
 #endif
 		}
@@ -743,6 +832,27 @@ error_state last_error(source_location const& Location)
 }
 
 #ifndef _WIN32
+#ifdef __APPLE__
+handle inhibit_sleep()
+{
+	SCOPED_ACTION(last_error_guard);
+
+	// Only the automatic sleep: an application cannot block the explicit one.
+	// The display is still allowed to sleep. The system releases the assertion if the process dies.
+	IOPMAssertionID Id = kIOPMNullAssertionID;
+	const auto Result = IOPMAssertionCreateWithName(
+		kIOPMAssertPreventUserIdleSystemSleep,
+		kIOPMAssertionLevelOn,
+		CFSTR("Far Manager: an operation is in progress"),
+		&Id
+	);
+
+	if (Result != kIOReturnSuccess || Id == kIOPMNullAssertionID)
+		return {};
+
+	return handle(detail::make_power_assertion(Id));
+}
+#else
 namespace
 {
 	struct bus_closer
@@ -834,6 +944,7 @@ handle inhibit_sleep()
 	const bus_ptr Bus(BusPtr);
 	return inhibit_sleep(Bus.get());
 }
+#endif
 
 static std::optional<string> read_profile(string_view const FileName)
 {
@@ -1560,8 +1671,14 @@ namespace rtdl
 				// RTLD_LOCAL: modules must not see the symbols of each other.
 				// There is no alternative load: where to look for the dependencies is up to the library itself (RUNPATH).
 				const auto NativeName = fs::to_native(m_name);
+#ifdef __APPLE__
+				// RTLD_FIRST: dlsym must not look in the dependencies, see get_proc_address
+				constexpr auto Flags = RTLD_NOW | RTLD_LOCAL | RTLD_FIRST;
+#else
+				constexpr auto Flags = RTLD_NOW | RTLD_LOCAL;
+#endif
 				// An empty name is not an error for dlopen, it is the program itself
-				m_module.emplace(NativeName.empty()? nullptr : static_cast<HMODULE>(dlopen(NativeName.c_str(), RTLD_NOW | RTLD_LOCAL)));
+				m_module.emplace(NativeName.empty()? nullptr : static_cast<HMODULE>(dlopen(NativeName.c_str(), Flags)));
 
 				if (!*m_module)
 					m_LoadError = NativeName.empty()? L"Invalid file name"s : fs::from_native(dlerror());
@@ -1593,6 +1710,7 @@ namespace rtdl
 
 			// dlsym also looks in the dependencies of the module, GetProcAddress does not.
 			// A function with the same name in some other library is not an export of this one.
+#ifndef __APPLE__ // RTLD_FIRST does the same. Besides, libraries can re-export each other there, so the address can legitimately be in another one.
 			link_map* ModuleMap;
 			if (dlinfo(Module, RTLD_DI_LINKMAP, &ModuleMap) != 0)
 				return nullptr;
@@ -1601,6 +1719,7 @@ namespace rtdl
 			void* SymbolMap;
 			if (!dladdr1(Symbol, &Info, &SymbolMap, RTLD_DL_LINKMAP) || SymbolMap != ModuleMap)
 				return nullptr;
+#endif
 
 			return std::bit_cast<FARPROC>(Symbol);
 #endif
@@ -1635,6 +1754,338 @@ namespace rtdl
 #ifndef _WIN32
 		namespace
 		{
+#ifdef __APPLE__
+			class macho_error: public std::runtime_error
+			{
+			public:
+				using std::runtime_error::runtime_error;
+			};
+
+			[[noreturn]]
+			void throw_damaged()
+			{
+				throw macho_error("the file is damaged");
+			}
+
+			// A part of a file. Not a mapping: if somebody truncates the file, it must be an error, not SIGBUS
+			class macho_slice
+			{
+			public:
+				macho_slice(int const Descriptor, uint64_t const Offset, uint64_t const Size):
+					m_Descriptor(Descriptor),
+					m_Offset(Offset),
+					m_Size(Size)
+				{
+				}
+
+				[[nodiscard]]
+				bool contains(uint64_t const Offset, uint64_t const Size) const
+				{
+					return Offset <= m_Size && Size <= m_Size - Offset;
+				}
+
+				[[nodiscard]]
+				macho_slice slice(uint64_t const Offset, uint64_t const Size) const
+				{
+					if (!contains(Offset, Size))
+						throw_damaged();
+
+					return { m_Descriptor, m_Offset + Offset, Size };
+				}
+
+				void read_to(uint64_t Offset, std::span<std::byte> Buffer) const
+				{
+					if (!contains(Offset, Buffer.size()))
+						throw_damaged();
+
+					while (!Buffer.empty())
+					{
+						const auto Size = pread(m_Descriptor, Buffer.data(), Buffer.size(), static_cast<off_t>(m_Offset + Offset));
+
+						if (Size < 0)
+						{
+							if (errno == EINTR)
+								continue;
+
+							throw macho_error(strerror(errno));
+						}
+
+						if (!Size)
+							throw_damaged();
+
+						Buffer = Buffer.subspan(static_cast<size_t>(Size));
+						Offset += static_cast<uint64_t>(Size);
+					}
+				}
+
+				template<typename type>
+				[[nodiscard]]
+				type read_as(uint64_t const Offset) const
+				{
+					type Value;
+					read_to(Offset, std::as_writable_bytes(std::span(&Value, 1)));
+					return Value;
+				}
+
+				[[nodiscard]]
+				std::vector<std::byte> read(uint64_t const Offset, uint64_t const Size) const
+				{
+					// Before the allocation
+					if (!contains(Offset, Size))
+						throw_damaged();
+
+					std::vector<std::byte> Data(Size);
+					read_to(Offset, Data);
+					return Data;
+				}
+
+			private:
+				int m_Descriptor;
+				uint64_t m_Offset;
+				uint64_t m_Size;
+			};
+
+			// The load commands are not necessarily aligned
+			template<typename type>
+			type macho_copy_as(std::span<std::byte const> const Data, size_t const Offset = 0)
+			{
+				if (Offset > Data.size() || sizeof(type) > Data.size() - Offset)
+					throw_damaged();
+
+				type Value;
+				std::memcpy(&Value, Data.data() + Offset, sizeof(Value));
+				return Value;
+			}
+
+			bool is_compatible_cpu(cpu_type_t const Type, cpu_subtype_t const Subtype)
+			{
+				if (Type != _mh_execute_header.cputype)
+					return false;
+
+				if (Type != CPU_TYPE_ARM64)
+					return true;
+
+				// arm64e has a different ABI
+				const auto is_arm64e = [](cpu_subtype_t const Value)
+				{
+					return (static_cast<uint32_t>(Value) & ~static_cast<uint32_t>(CPU_SUBTYPE_MASK)) == static_cast<uint32_t>(CPU_SUBTYPE_ARM64E);
+				};
+
+				return is_arm64e(Subtype) == is_arm64e(_mh_execute_header.cpusubtype);
+			}
+
+			template<typename arch_type>
+			std::optional<macho_slice> find_macho_slice(macho_slice const& File, uint32_t const Count)
+			{
+				// Everything there is big-endian
+				static_assert(std::endian::native == std::endian::little);
+
+				for (const auto i: std::views::iota(uint32_t{}, Count))
+				{
+					const auto Arch = File.read_as<arch_type>(sizeof(fat_header) + uint64_t{ i } * sizeof(arch_type));
+					if (is_compatible_cpu(std::byteswap(Arch.cputype), std::byteswap(Arch.cpusubtype)))
+						return File.slice(std::byteswap(Arch.offset), std::byteswap(Arch.size));
+				}
+
+				return {};
+			}
+
+			struct macho_exports
+			{
+				struct range
+				{
+					uint64_t Begin, End;
+				};
+
+				std::vector<std::byte> Trie;
+				// Relative to the header, same as the addresses in the trie
+				std::vector<range> Code;
+			};
+
+			macho_exports read_macho_exports(macho_slice const& Object, mach_header_64 const& Header)
+			{
+				const auto Commands = Object.read(sizeof(Header), Header.sizeofcmds);
+				std::span<std::byte const> Rest(Commands);
+
+				macho_exports Result;
+				uint64_t Base{};
+
+				for (uint32_t i = 0; i != Header.ncmds; ++i)
+				{
+					const auto Info = macho_copy_as<load_command>(Rest);
+					if (Info.cmdsize < sizeof(Info) || Info.cmdsize > Rest.size())
+						throw_damaged();
+
+					const auto Command = Rest.first(Info.cmdsize);
+					Rest = Rest.subspan(Info.cmdsize);
+
+					switch (Info.cmd)
+					{
+					case LC_SEGMENT_64:
+						{
+							const auto Segment = macho_copy_as<segment_command_64>(Command);
+
+							// The last one ends where the file does, so this is also how we know that nothing is missing
+							if (!Object.contains(Segment.fileoff, Segment.filesize))
+								throw_damaged();
+
+							// The one with the header
+							if (!Segment.fileoff && Segment.filesize)
+								Base = Segment.vmaddr;
+
+							for (uint32_t Index = 0; Index != Segment.nsects; ++Index)
+							{
+								const auto Section = macho_copy_as<section_64>(Command, sizeof(Segment) + size_t{ Index } * sizeof(section_64));
+								if (Section.flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS))
+									Result.Code.push_back({ Section.addr, Section.addr + Section.size });
+							}
+						}
+						break;
+
+					case LC_DYLD_INFO:
+					case LC_DYLD_INFO_ONLY:
+						if (const auto DyldInfo = macho_copy_as<dyld_info_command>(Command); DyldInfo.export_size)
+							Result.Trie = Object.read(DyldInfo.export_off, DyldInfo.export_size);
+						break;
+
+					case LC_DYLD_EXPORTS_TRIE:
+						if (const auto TrieInfo = macho_copy_as<linkedit_data_command>(Command); TrieInfo.datasize)
+							Result.Trie = Object.read(TrieInfo.dataoff, TrieInfo.datasize);
+						break;
+
+					default:
+						break;
+					}
+				}
+
+				for (auto& i: Result.Code)
+				{
+					i.Begin -= Base;
+					i.End -= Base;
+				}
+
+				return Result;
+			}
+
+			class trie_reader
+			{
+			public:
+				trie_reader(std::span<std::byte const> const Data, size_t const Position):
+					m_Data(Data),
+					m_Position(Position)
+				{
+				}
+
+				void skip(uint64_t const Size)
+				{
+					if (Size > m_Data.size() - m_Position)
+						throw_damaged();
+
+					m_Position += Size;
+				}
+
+				uint8_t read_byte()
+				{
+					if (m_Position >= m_Data.size())
+						throw_damaged();
+
+					return std::to_integer<uint8_t>(m_Data[m_Position++]);
+				}
+
+				uint64_t read_uleb128()
+				{
+					uint64_t Value{};
+
+					for (unsigned Shift = 0; Shift < 64; Shift += 7)
+					{
+						const auto Byte = read_byte();
+						Value |= static_cast<uint64_t>(Byte & 0x7F) << Shift;
+						if (!(Byte & 0x80))
+							return Value;
+					}
+
+					throw_damaged();
+				}
+
+				std::string read_string()
+				{
+					std::string Value;
+					while (const auto Byte = read_byte())
+						Value += static_cast<char>(Byte);
+					return Value;
+				}
+
+			private:
+				std::span<std::byte const> m_Data;
+				size_t m_Position;
+			};
+
+			// This is where dlsym looks. The ordinary symbol table can be stripped.
+			bool enumerate_macho_exports(macho_exports const& Exports, function_ref<bool(std::string_view)> const Callback)
+			{
+				struct node
+				{
+					uint64_t Offset;
+					std::string Name;
+				};
+
+				std::vector<node> Nodes;
+				Nodes.push_back({});
+
+				// It is supposed to be a tree. If it is not, do not walk in circles.
+				std::vector<bool> Visited(Exports.Trie.size());
+
+				while (!Nodes.empty())
+				{
+					const auto Node = std::move(Nodes.back());
+					Nodes.pop_back();
+
+					if (Node.Offset >= Visited.size() || Visited[Node.Offset])
+						throw_damaged();
+
+					Visited[Node.Offset] = true;
+
+					trie_reader Reader(Exports.Trie, Node.Offset);
+
+					if (const auto InfoSize = Reader.read_uleb128())
+					{
+						auto InfoReader = Reader;
+						Reader.skip(InfoSize);
+
+						const auto is_function = [&]
+						{
+							const auto Flags = InfoReader.read_uleb128();
+
+							if ((Flags & EXPORT_SYMBOL_FLAGS_KIND_MASK) != EXPORT_SYMBOL_FLAGS_KIND_REGULAR)
+								return false;
+
+							// It is in another library, so there is no way to know what it is
+							if (Flags & EXPORT_SYMBOL_FLAGS_REEXPORT)
+								return true;
+
+							const auto Address = InfoReader.read_uleb128();
+							return std::ranges::any_of(Exports.Code, [&](macho_exports::range const& i)
+							{
+								return Address >= i.Begin && Address < i.End;
+							});
+						};
+
+						// All C names start with an underscore, and dlsym adds it itself
+						if (Node.Name.starts_with('_') && is_function() && Callback(std::string_view(Node.Name).substr(1)))
+							return true;
+					}
+
+					for (auto Count = Reader.read_byte(); Count; --Count)
+					{
+						auto Name = Node.Name + Reader.read_string();
+						const auto Offset = Reader.read_uleb128();
+						Nodes.push_back({ Offset, std::move(Name) });
+					}
+				}
+
+				return false;
+			}
+#else
 			struct elf_closer
 			{
 				void operator()(Elf* const Object) const noexcept
@@ -1642,6 +2093,7 @@ namespace rtdl
 					elf_end(Object);
 				}
 			};
+#endif
 		}
 
 		bool find_export(string_view const FileName, function_ref<bool(std::string_view)> const Callback, string& Reason)
@@ -1657,10 +2109,12 @@ namespace rtdl
 				return fail(format_errno(errno));
 			};
 
+#ifndef __APPLE__
 			const auto fail_elf = [&]
 			{
 				return fail(fs::from_native(elf_errmsg(-1)));
 			};
+#endif
 
 			const auto NativeName = fs::to_native(FileName);
 			if (NativeName.empty())
@@ -1678,6 +2132,65 @@ namespace rtdl
 			if (!S_ISREG(Status.st_mode))
 				return fail(L"not a regular file"sv);
 
+#ifdef __APPLE__
+			try
+			{
+				macho_slice const Whole(File.native_handle(), 0, static_cast<uint64_t>(Status.st_size));
+				auto Object = Whole;
+
+				if (!Whole.contains(0, sizeof(uint32_t)))
+					return fail(L"not a Mach-O file"sv);
+
+				// A universal binary, i.e. several files for different architectures in one
+				if (const auto Magic = Whole.read_as<uint32_t>(0); Magic == FAT_CIGAM || Magic == FAT_CIGAM_64)
+				{
+					const auto Count = std::byteswap(Whole.read_as<fat_header>(0).nfat_arch);
+
+					// Java classes have the same signature, followed by the version, which is at least 45
+					if (Count >= 45)
+						return fail(L"not a Mach-O file"sv);
+
+					const auto Slice = Magic == FAT_CIGAM?
+						find_macho_slice<fat_arch>(Whole, Count) :
+						find_macho_slice<fat_arch_64>(Whole, Count);
+
+					if (!Slice)
+						return fail(far::format(L"no suitable machine type, expected {}"sv, _mh_execute_header.cputype));
+
+					Object = *Slice;
+				}
+
+				if (Object.read_as<uint32_t>(0) != MH_MAGIC_64)
+					return fail(L"not a Mach-O file"sv);
+
+				const auto Header = Object.read_as<mach_header_64>(0);
+
+				if (!is_compatible_cpu(Header.cputype, Header.cpusubtype))
+					return fail(far::format(L"machine type is {} ({}), expected {} ({})"sv,
+						Header.cputype,
+						Header.cpusubtype,
+						_mh_execute_header.cputype,
+						_mh_execute_header.cpusubtype
+					));
+
+				if (Header.filetype == MH_EXECUTE)
+					return fail(L"not a shared library, but an executable"sv);
+
+				if (Header.filetype != MH_DYLIB && Header.filetype != MH_BUNDLE)
+					return fail(far::format(L"not a shared library ({})"sv, Header.filetype));
+
+				const auto Exports = read_macho_exports(Object, Header);
+				if (Exports.Trie.empty())
+					return fail(L"no dynamic symbols"sv);
+
+				if (enumerate_macho_exports(Exports, Callback))
+					return true;
+			}
+			catch (macho_error const& e)
+			{
+				return fail(fs::from_native(e.what()));
+			}
+#else
 			if (elf_version(EV_CURRENT) == EV_NONE)
 				return fail_elf();
 
@@ -1757,6 +2270,7 @@ namespace rtdl
 				if (Callback(Name))
 					return true;
 			}
+#endif
 
 			return fail(L"no known exports found"sv);
 		}
@@ -1771,6 +2285,10 @@ namespace rtdl
 #ifdef _WIN32
 			UuidCreate(&Uuid);
 #else
+#ifdef __APPLE__
+			// Never fails
+			arc4random_buf(&Uuid, sizeof(Uuid));
+#else
 			auto Bytes = std::as_writable_bytes(std::span(&Uuid, 1));
 			while (!Bytes.empty())
 			{
@@ -1782,6 +2300,7 @@ namespace rtdl
 
 				Bytes = Bytes.subspan(Size);
 			}
+#endif
 
 			// RFC 9562 UUIDv4, in the native byte order of the GUID fields.
 			Uuid.Data3 = (Uuid.Data3 & 0x0FFF) | 0x4000;
@@ -1875,10 +2394,19 @@ TEST_CASE("platform.rtdl")
 	}
 }
 #else
+#ifdef __APPLE__
+// These are not files, they exist only in the shared cache of the loader, but it knows them by their paths
+#define TEST_LIBC L"/usr/lib/libSystem.B.dylib"
+#define TEST_LIBCXX L"/usr/lib/libc++.1.dylib"
+#else
+#define TEST_LIBC L"libc.so.6"
+#define TEST_LIBCXX L"libstdc++.so.6"
+#endif
+
 TEST_CASE("platform.rtdl.posix")
 {
 	{
-		os::rtdl::module const Module(L"libc.so.6"sv);
+		os::rtdl::module const Module(TEST_LIBC L""sv);
 		REQUIRE(Module);
 		REQUIRE(Module.load_error().empty());
 		REQUIRE(Module.GetProcAddress<void*>("strlen"));
@@ -1899,13 +2427,13 @@ TEST_CASE("platform.rtdl.posix")
 
 	{
 		// It depends on libc and dlsym finds its functions too, but they are not exported from here
-		os::rtdl::module const Module(L"libstdc++.so.6"sv);
+		os::rtdl::module const Module(TEST_LIBCXX L""sv);
 		REQUIRE(Module);
 		REQUIRE(Module.GetProcAddress<void*>("__cxa_throw"));
 		REQUIRE(!Module.GetProcAddress<void*>("toupper"));
 	}
 
-	for (const auto& i: { L"/dev/null"sv, L"/nonexistent/module.so"sv, L"libc.so.6\0"sv })
+	for (const auto& i: { L"/dev/null"sv, L"/nonexistent/module.so"sv, TEST_LIBC L"\0"sv })
 	{
 		os::rtdl::module const Module(i);
 		REQUIRE(!Module);
@@ -1918,6 +2446,9 @@ TEST_CASE("platform.rtdl.posix")
 		REQUIRE_THROWS_AS(Pointer(), std::runtime_error);
 	}
 }
+
+#undef TEST_LIBCXX
+#undef TEST_LIBC
 
 // native_plugin_factory cannot be linked until log.cpp and the user interface are ported.
 // These tests cover what it consists of: find_export with the same condition and the original native_plugin_module.
@@ -1938,7 +2469,13 @@ static bool is_loaded(string_view const FileName)
 	return true;
 }
 
+#ifdef __APPLE__
 #ifdef __aarch64__
+#define TEST_PLUGIN_DIR L"Release.ARM64.macos.clang/"
+#else
+#define TEST_PLUGIN_DIR L"Release.64.macos.clang/"
+#endif
+#elif defined __aarch64__
 #define TEST_PLUGIN_DIR L"Release.ARM64.linux.gcc/"
 #else
 #define TEST_PLUGIN_DIR L"Release.64.linux.gcc/"
@@ -2014,7 +2551,9 @@ TEST_CASE("platform.rtdl.posix.plugins")
 			REQUIRE(*Info.Author);
 		}
 
+#ifndef __APPLE__ // dyld never unloads libraries with thread-local variables or Objective-C code
 		REQUIRE(!is_loaded(i.FileName));
+#endif
 	}
 }
 
@@ -2035,16 +2574,26 @@ TEST_CASE("platform.rtdl.posix.not_plugins")
 	check(L"/dev/null"sv);
 	check(L"/"sv);
 
+#ifdef __APPLE__
+	check(os::fs::get_current_process_file_name());
+#else
 	check(L"/proc/self/exe"sv);
+#endif
 	REQUIRE(Reason == L"not a shared library, but an executable"sv);
 
 	// A library, but not a plugin
+#ifdef __APPLE__
+	// The system ones are not files, see above
+	REQUIRE(!os::rtdl::find_export(TestPlugins[0].FileName, [](std::string_view){ return false; }, Reason));
+	REQUIRE(Reason == L"no known exports found"sv);
+#else
 	{
 		Dl_info Info;
 		REQUIRE(dladdr(std::bit_cast<void*>(&dlopen), &Info));
 		check(os::fs::from_native(Info.dli_fname));
 		REQUIRE(Reason == L"no known exports found"sv);
 	}
+#endif
 
 	const auto Root = std::getenv("TMPDIR");
 	auto Directory = std::string(Root? Root : "/tmp") + "/far_rtdl_XXXXXX";
@@ -2065,8 +2614,20 @@ TEST_CASE("platform.rtdl.posix.not_plugins")
 	REQUIRE(Reason == L"not a regular file"sv);
 	REQUIRE(unlink(NativeName.c_str()) == 0);
 
+#ifdef __APPLE__
+	using native_header = mach_header_64;
+	constexpr auto NotNative = L"not a Mach-O file"sv;
+#else
+	using native_header = Elf64_Ehdr;
+	constexpr auto NotNative = L"not an ELF file"sv;
+#endif
+
 	const auto write = [&](std::string_view const Data)
 	{
+#ifdef __APPLE__
+		// The system remembers the code signatures of the files it has seen, so it has to be a new one every time
+		unlink(NativeName.c_str());
+#endif
 		std::ofstream Stream(NativeName, std::ios::binary | std::ios::trunc);
 		Stream.write(Data.data(), Data.size());
 		Stream.close();
@@ -2078,13 +2639,13 @@ TEST_CASE("platform.rtdl.posix.not_plugins")
 
 	write("GetGlobalInfoW"sv);
 	check(FileName);
-	REQUIRE(Reason == L"not an ELF file"sv);
+	REQUIRE(Reason == NotNative);
 
 	std::string Plugin;
 	{
 		std::ifstream Stream(os::fs::to_native(TestPlugins[0].FileName), std::ios::binary);
 		Plugin.assign(std::istreambuf_iterator<char>(Stream), {});
-		REQUIRE(Plugin.size() > sizeof(Elf64_Ehdr));
+		REQUIRE(Plugin.size() > sizeof(native_header));
 	}
 
 	write(Plugin);
@@ -2098,7 +2659,7 @@ TEST_CASE("platform.rtdl.posix.not_plugins")
 		check(FileName);
 	}
 
-	const auto check_header = [&](size_t const Offset, Elf64_Half const Value)
+	const auto check_header = [&](size_t const Offset, auto const Value)
 	{
 		auto Copy = Plugin;
 		std::memcpy(Copy.data() + Offset, &Value, sizeof(Value));
@@ -2111,8 +2672,41 @@ TEST_CASE("platform.rtdl.posix.not_plugins")
 		REQUIRE(!Module.load_error().empty());
 	};
 
-	check_header(offsetof(Elf64_Ehdr, e_machine), __ehdr_start.e_machine == EM_AARCH64? EM_X86_64 : EM_AARCH64);
-	check_header(offsetof(Elf64_Ehdr, e_type), ET_REL);
+#ifdef __APPLE__
+	check_header(offsetof(native_header, cputype), static_cast<cpu_type_t>(_mh_execute_header.cputype == CPU_TYPE_ARM64? CPU_TYPE_X86_64 : CPU_TYPE_ARM64));
+	check_header(offsetof(native_header, filetype), static_cast<uint32_t>(MH_OBJECT));
+
+	// The same plugin in a universal binary
+	const auto make_universal = [&](cpu_type_t const CpuType)
+	{
+		constexpr uint32_t Offset = 0x4000;
+
+		fat_header Header{};
+		Header.magic = FAT_CIGAM;
+		Header.nfat_arch = std::byteswap(uint32_t{ 1 });
+
+		fat_arch Arch{};
+		Arch.cputype = std::byteswap(CpuType);
+		Arch.cpusubtype = std::byteswap(_mh_execute_header.cpusubtype);
+		Arch.offset = std::byteswap(Offset);
+		Arch.size = std::byteswap(static_cast<uint32_t>(Plugin.size()));
+		Arch.align = std::byteswap(uint32_t{ 14 });
+
+		std::string Data(Offset, '\0');
+		std::memcpy(Data.data(), &Header, sizeof(Header));
+		std::memcpy(Data.data() + sizeof(Header), &Arch, sizeof(Arch));
+		return Data + Plugin;
+	};
+
+	write(make_universal(_mh_execute_header.cputype));
+	REQUIRE(is_native_plugin(FileName, Reason));
+
+	write(make_universal(CPU_TYPE_POWERPC));
+	check(FileName);
+#else
+	check_header(offsetof(native_header, e_machine), static_cast<Elf64_Half>(__ehdr_start.e_machine == EM_AARCH64? EM_X86_64 : EM_AARCH64));
+	check_header(offsetof(native_header, e_type), static_cast<Elf64_Half>(ET_REL));
+#endif
 }
 #endif
 
@@ -2297,6 +2891,36 @@ TEST_CASE("platform.posix.private_profile")
 	}
 }
 
+#ifdef __APPLE__
+TEST_CASE("platform.posix.inhibit_sleep")
+{
+	const auto is_active = [](IOPMAssertionID const Id)
+	{
+		const auto Properties = IOPMAssertionCopyProperties(Id);
+		if (!Properties)
+			return false;
+
+		CFRelease(Properties);
+		return true;
+	};
+
+	errno = E2BIG;
+	auto Lock = os::inhibit_sleep();
+	REQUIRE(errno == E2BIG);
+	REQUIRE(Lock);
+	REQUIRE(os::detail::is_power_assertion(Lock.native_handle()));
+
+	const auto Id = os::detail::to_power_assertion(Lock.native_handle());
+	REQUIRE(is_active(Id));
+
+	auto Other = std::move(Lock);
+	REQUIRE(!Lock);
+	REQUIRE(is_active(Id));
+
+	Other.close();
+	REQUIRE(!is_active(Id));
+}
+#else
 #include <sys/socket.h>
 #include <thread>
 
@@ -2503,6 +3127,7 @@ TEST_CASE("platform.posix.inhibit_sleep")
 		REQUIRE(errno == E2BIG);
 	}
 }
+#endif
 #endif
 
 #ifdef _WIN32

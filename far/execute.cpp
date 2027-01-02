@@ -957,7 +957,11 @@ int execute_posix(execute_info const& Info, string_view const Shell, string_view
 	default:
 		if (Command.starts_with('-'))
 			Command.insert(0, "./");
+#ifdef __APPLE__
+		Args = { "/usr/bin/open", std::move(Command) };
+#else
 		Args = { "xdg-open", std::move(Command) };
+#endif
 		break;
 	}
 
@@ -993,8 +997,14 @@ int execute_posix(execute_info const& Info, string_view const Shell, string_view
 
 	if (const auto Error = posix_spawn_file_actions_addchdir_np(&Actions, Directory.c_str()))
 		return fail(Error);
+#ifndef __APPLE__
 	if (const auto Error = posix_spawn_file_actions_addclosefrom_np(&Actions, 3))
 		return fail(Error);
+#else
+	for (int Fd = 0; Fd != 3; ++Fd)
+		if (const auto Error = posix_spawn_file_actions_addinherit_np(&Actions, Fd))
+			return fail(Error);
+#endif
 
 	sigset_t Empty, Defaults;
 	sigemptyset(&Empty);
@@ -1007,6 +1017,9 @@ int execute_posix(execute_info const& Info, string_view const Shell, string_view
 	const auto Background = Info.WaitMode == execute_info::wait_mode::no_wait;
 	const auto Foreground = !Background && tcgetpgrp(STDIN_FILENO) == getpgrp();
 	short Flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+#ifdef __APPLE__
+	Flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
 	termios Saved{};
 	std::array<int, 3> FileFlags{};
 	if (Background)
@@ -1029,8 +1042,13 @@ int execute_posix(execute_info const& Info, string_view const Shell, string_view
 		Flags |= POSIX_SPAWN_SETPGROUP;
 		if (const auto Error = posix_spawnattr_setpgroup(&Attributes, 0))
 			return fail(Error);
+#ifdef __APPLE__
+		// Darwin can suspend before the first instruction, allowing a safe terminal handoff.
+		Flags |= POSIX_SPAWN_START_SUSPENDED;
+#else
 		if (const auto Error = posix_spawn_file_actions_addtcsetpgrp_np(&Actions, STDIN_FILENO))
 			return fail(Error);
+#endif
 	}
 	if (const auto Error = posix_spawnattr_setflags(&Attributes, Flags))
 		return fail(Error);
@@ -1059,6 +1077,26 @@ int execute_posix(execute_info const& Info, string_view const Shell, string_view
 	if (const auto Error = posix_spawnp(&Pid, Argv.front(), &Actions, &Attributes, Argv.data(), Envp.data()))
 		return fail(Error);
 
+#ifdef __APPLE__
+	if (Foreground)
+	{
+		sigset_t Block, Previous;
+		sigemptyset(&Block);
+		sigaddset(&Block, SIGTTOU);
+		pthread_sigmask(SIG_BLOCK, &Block, &Previous);
+		int Result;
+		do { Result = tcsetpgrp(STDIN_FILENO, Pid); } while (Result == -1 && errno == EINTR);
+		const auto Error = errno;
+		pthread_sigmask(SIG_SETMASK, &Previous, nullptr);
+		if (Result == -1)
+		{
+			kill(Pid, SIGKILL);
+			wait_for_child(Pid, false);
+			return fail(Error);
+		}
+		kill(Pid, SIGCONT);
+	}
+#endif
 	if (!Background)
 		return wait_for_child(Pid, Foreground);
 

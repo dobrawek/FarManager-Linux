@@ -63,7 +63,11 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <fcntl.h>
 #include <poll.h>
+#ifdef __APPLE__
+#include <sys/event.h>
+#else
 #include <sys/inotify.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -396,7 +400,18 @@ void FileSystemWatcher::restart_if_needed()
 		m_Thread.join();
 
 	const auto Path = os::fs::to_native(m_Directory);
+#ifdef __APPLE__
+	// O_EVTONLY does not prevent unmounting
+	os::fs::detail::file_descriptor Directory(open(Path.c_str(), O_EVTONLY | O_DIRECTORY | O_CLOEXEC));
+	if (!Directory)
+		return;
+
+	auto Descriptor = kqueue();
+	if (Descriptor != -1)
+		(void)fcntl(Descriptor, F_SETFD, FD_CLOEXEC);
+#else
 	auto Descriptor = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+#endif
 	if (Descriptor == -1)
 		return;
 
@@ -411,14 +426,31 @@ void FileSystemWatcher::restart_if_needed()
 	}
 
 	os::handle Handle(os::terminal::to_handle(Descriptor));
+#ifdef __APPLE__
+	// It is about the directory itself: items are created, deleted or renamed.
+	// Changes in the content of the existing files are not reported.
+	struct kevent Change;
+	EV_SET(&Change, Directory.native_handle(), EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_WRITE | NOTE_ATTRIB | NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE, 0, nullptr);
+	if (kevent(Descriptor, &Change, 1, nullptr, 0, nullptr) == -1)
+		return;
+#else
 	constexpr auto Mask = IN_ONLYDIR | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO |
 		IN_ATTRIB | IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF;
 	if (inotify_add_watch(Descriptor, Path.c_str(), Mask) == -1)
 		return;
+#endif
 
 	m_Active = true;
 	SCOPE_FAIL{ m_Active = false; };
+#ifdef __APPLE__
+	// The queue does not own the directory, so it has to stay open as long as the thread is running
+	m_Thread = os::thread([this, Directory = std::move(Directory), Handle = std::move(Handle)]() mutable
+	{
+		process(std::move(Handle));
+	});
+#else
 	m_Thread = os::thread(&FileSystemWatcher::process, this, std::move(Handle));
+#endif
 }
 
 void FileSystemWatcher::process(os::handle Handle)
@@ -435,7 +467,9 @@ void FileSystemWatcher::process(os::handle Handle)
 	using clock = std::chrono::steady_clock;
 	auto NextNotification = clock::now();
 	bool Pending = false;
+#ifndef __APPLE__
 	char Buffer[4096];
+#endif
 	for (;;)
 	{
 		const auto Timeout = Pending?
@@ -458,6 +492,25 @@ void FileSystemWatcher::process(os::handle Handle)
 			if (m_Stop.is_signaled())
 				return;
 
+#ifdef __APPLE__
+			struct kevent Event;
+			const timespec NoWait{};
+			const auto Count = kevent(Descriptor, nullptr, 0, &Event, 1, &NoWait);
+			if (Count == -1 && errno == EINTR)
+				continue;
+
+			if (!Count)
+				break;
+
+			// A moved directory is still watched. Reopen the original path on the next refresh.
+			if (Count == -1 || Event.flags & EV_ERROR || Event.fflags & (NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE))
+			{
+				Invalidated = true;
+				break;
+			}
+
+			Pending = true;
+#else
 			const auto Size = read(Descriptor, Buffer, sizeof(Buffer));
 			if (Size == -1 && errno == EINTR)
 				continue;
@@ -487,6 +540,7 @@ void FileSystemWatcher::process(os::handle Handle)
 
 			if (Invalidated)
 				break;
+#endif
 		}
 
 		if (Invalidated)

@@ -47,6 +47,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "common/utility.hpp"
 
 // External:
+#ifdef __APPLE__
+#include <pthread.h>
+#endif
 
 //----------------------------------------------------------------------------
 
@@ -376,6 +379,8 @@ namespace os
 	{
 #ifdef _WIN32
 		return GetCurrentThreadId();
+#elif defined(__APPLE__)
+		return pthread_mach_thread_np(pthread_self());
 #else
 		return gettid();
 #endif

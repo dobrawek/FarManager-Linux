@@ -54,8 +54,15 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <langinfo.h>
 #include <poll.h>
 #include <signal.h>
-#include <sys/eventfd.h>
 #include <sys/ioctl.h>
+
+#ifdef __APPLE__
+#include <stdlib.h>
+#include <sys/select.h>
+#include <xlocale.h>
+#else
+#include <sys/eventfd.h>
+#endif
 
 //----------------------------------------------------------------------------
 
@@ -89,9 +96,109 @@ namespace os::terminal
 		return Result;
 	}
 
+#ifdef __APPLE__
+	// There is no eventfd. An event is a single descriptor that is read, written, polled, duplicated and inherited on fork.
+	// A pipe has two descriptors and kqueue can be neither written nor inherited, so it is a nameless FIFO, open for both.
+	// Unlike eventfd, it does not merge the values: to reset it, read until EAGAIN.
+	static int open_event()
+	{
+		// Only we can access the directory, so nobody can replace anything there
+		char Directory[] = "/tmp/far-event-XXXXXX";
+		if (!mkdtemp(Directory))
+			return -1;
+
+		const auto Path = std::string(Directory) + "/event";
+
+		const auto Result = mkfifo(Path.c_str(), 0600)? -1 : open(Path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+
+		const auto Errno = errno;
+		unlink(Path.c_str());
+		rmdir(Directory);
+		errno = Errno;
+
+		return Result;
+	}
+#else
+	static int open_event()
+	{
+		return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	}
+#endif
+
 	int make_event()
 	{
-		return avoid_standard_descriptors(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+		return avoid_standard_descriptors(open_event());
+	}
+
+	// Used in signal handlers
+	static int poll_descriptors(std::span<pollfd> const Poll, int const Timeout)
+	{
+		const auto Result = ::poll(Poll.data(), static_cast<nfds_t>(Poll.size()), Timeout);
+
+#ifdef __APPLE__
+		// poll does not support /dev/tty and immediately returns POLLNVAL, but select does
+		if (Result <= 0 || std::ranges::none_of(Poll, [](pollfd const& i){ return i.revents & POLLNVAL && fcntl(i.fd, F_GETFD) >= 0; }))
+			return Result;
+
+		fd_set Read, Write;
+		FD_ZERO(&Read);
+		FD_ZERO(&Write);
+		int Max = -1;
+
+		for (auto& i: Poll)
+		{
+			i.revents = 0;
+
+			if (i.fd < 0)
+				continue;
+
+			if (i.fd >= FD_SETSIZE)
+			{
+				errno = EINVAL;
+				return -1;
+			}
+
+			if (i.events & POLLIN)
+				FD_SET(i.fd, &Read);
+
+			if (i.events & POLLOUT)
+				FD_SET(i.fd, &Write);
+
+			Max = std::max(Max, i.fd);
+		}
+
+		timeval Time{};
+		if (Timeout > 0)
+		{
+			Time.tv_sec = Timeout / 1000;
+			Time.tv_usec = Timeout % 1000 * 1000;
+		}
+
+		const auto SelectResult = select(Max + 1, &Read, &Write, {}, Timeout < 0? nullptr : &Time);
+		if (SelectResult <= 0)
+			return SelectResult;
+
+		int Count = 0;
+
+		for (auto& i: Poll)
+		{
+			if (i.fd < 0)
+				continue;
+
+			if (FD_ISSET(i.fd, &Read))
+				i.revents |= POLLIN;
+
+			if (FD_ISSET(i.fd, &Write))
+				i.revents |= POLLOUT;
+
+			if (i.revents)
+				++Count;
+		}
+
+		return Count;
+#else
+		return Result;
+#endif
 	}
 
 	bool open_terminal(int const Descriptor, int& Original)
@@ -146,7 +253,7 @@ namespace os::terminal
 			if (errno == EAGAIN)
 			{
 				pollfd Poll{ Descriptor, POLLOUT, 0 };
-				if (poll(&Poll, 1, -1) >= 0 || errno == EINTR)
+				if (poll_descriptors({ &Poll, 1 }, -1) >= 0 || errno == EINTR)
 					continue;
 			}
 
@@ -299,7 +406,12 @@ namespace os::terminal
 
 		static const auto Locale = []
 		{
+#ifdef __APPLE__
+			// C.UTF-8 does not exist in older versions
+			for (const auto& Name: { "C.UTF-8", "UTF-8", "en_US.UTF-8", "" })
+#else
 			for (const auto& Name: { "C.UTF-8", "" })
+#endif
 			{
 				const auto Result = newlocale(LC_CTYPE_MASK, Name, {});
 				if (!Result)
@@ -1616,9 +1728,20 @@ namespace os::terminal
 
 		void reset_event()
 		{
+#ifdef __APPLE__
+			// See open_event
+			for (;;)
+			{
+				uint64_t Values[64];
+				const auto Result = ::read(s_Session.Event, Values, sizeof(Values));
+				if (!Result || (Result < 0 && errno != EINTR))
+					return;
+			}
+#else
 			uint64_t Value;
 			// The only possible error is that it is not set
 			[[maybe_unused]] const auto Result = ::read(s_Session.Event, &Value, sizeof(Value));
+#endif
 		}
 
 		int set_attributes(int const Action, termios const& Attributes)
@@ -1783,7 +1906,12 @@ namespace os::terminal
 			sigaction(Signal, &Default, {});
 
 			// A real fault will happen again as soon as we return
+#ifdef __APPLE__
+			// Here SI_USER & co are positive, but still greater than the codes of real faults
+			if (Info->si_code <= 0 || Info->si_code >= SI_USER || none_of(Signal, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP))
+#else
 			if (Info->si_code <= 0 || none_of(Signal, SIGBUS, SIGFPE, SIGILL, SIGSEGV))
+#endif
 				raise(Signal);
 		}
 
@@ -1798,6 +1926,10 @@ namespace os::terminal
 			{ SIGWINCH }, { SIGCONT }, { SIGTSTP },
 			{ SIGHUP }, { SIGINT }, { SIGQUIT }, { SIGTERM },
 			{ SIGABRT }, { SIGBUS }, { SIGFPE }, { SIGILL }, { SIGSEGV },
+#ifdef __APPLE__
+			// __builtin_trap, including the assertions in libc++
+			{ SIGTRAP },
+#endif
 		};
 
 		void install_handlers()
@@ -1889,7 +2021,7 @@ namespace os::terminal
 			for (;;)
 			{
 				pollfd Poll{ STDIN_FILENO, POLLIN, 0 };
-				const auto PollResult = poll(&Poll, 1, Timeout);
+				const auto PollResult = poll_descriptors({ &Poll, 1 }, Timeout);
 
 				if (!PollResult)
 					return read_result::nothing;
@@ -1920,7 +2052,7 @@ namespace os::terminal
 		bool is_disconnected()
 		{
 			pollfd Poll{ STDIN_FILENO, POLLIN, 0 };
-			return poll(&Poll, 1, 0) > 0 && Poll.revents & (POLLHUP | POLLERR | POLLNVAL);
+			return poll_descriptors({ &Poll, 1 }, 0) > 0 && Poll.revents & (POLLHUP | POLLERR | POLLNVAL);
 		}
 
 		DWORD termios_to_mode(termios const& Attributes)
@@ -2242,7 +2374,7 @@ namespace os::terminal
 			// In small steps: another thread can read the answer first
 			const auto Step = std::min(std::chrono::ceil<std::chrono::milliseconds>(End - Now), std::chrono::milliseconds{ 50 });
 			pollfd Poll{ STDIN_FILENO, POLLIN, 0 };
-			if (poll(&Poll, 1, static_cast<int>(Step.count())) < 0 && errno != EINTR)
+			if (poll_descriptors({ &Poll, 1 }, static_cast<int>(Step.count())) < 0 && errno != EINTR)
 				return false;
 		}
 
@@ -2590,7 +2722,7 @@ namespace os::terminal
 				{ Event? to_descriptor(Event) : -1, POLLIN, 0 },
 			};
 
-			if (poll(Poll, std::size(Poll), PollTimeout) < 0 && errno != EINTR)
+			if (poll_descriptors(Poll, PollTimeout) < 0 && errno != EINTR)
 				return wait_result::error;
 		}
 	}
@@ -2664,13 +2796,34 @@ namespace os::terminal
 
 #include <source_location>
 
+#ifdef __APPLE__
+#include <util.h>
+#else
 #include <pty.h>
-#include <sys/resource.h>
+#endif
 #include <sys/resource.h>
 #include <sys/wait.h>
 
 namespace
 {
+	int make_pipe(int (&Pipe)[2])
+	{
+#ifdef __APPLE__
+		if (pipe(Pipe))
+			return -1;
+
+		for (const auto i: Pipe)
+		{
+			if (fcntl(i, F_SETFD, FD_CLOEXEC) < 0)
+				return -1;
+		}
+
+		return 0;
+#else
+		return pipe2(Pipe, O_CLOEXEC);
+#endif
+	}
+
 	std::string describe(INPUT_RECORD const& Record)
 	{
 		switch (Record.EventType)
@@ -3157,12 +3310,13 @@ namespace
 		template<typename callable>
 		explicit terminal_process(callable const& Code, char const* const Term = "xterm-256color")
 		{
-			winsize const Size{ 25, 80, 0, 0 };
+			// Not const in all systems
+			winsize Size{ 25, 80, 0, 0 };
 			REQUIRE(!openpty(&m_Master, &m_Slave, {}, {}, &Size));
 			REQUIRE(!tcgetattr(m_Slave, &m_Initial));
 
 			int Pipe[2];
-			REQUIRE(!pipe2(Pipe, O_CLOEXEC));
+			REQUIRE(!make_pipe(Pipe));
 			m_Report = Pipe[0];
 
 			m_Pid = fork();
@@ -3203,6 +3357,10 @@ namespace
 			if (m_Pid > 0)
 			{
 				kill(m_Pid, SIGKILL);
+#ifdef __APPLE__
+				// Otherwise the system waits until someone reads the output
+				hang_up();
+#endif
 				waitpid(m_Pid, {}, 0);
 			}
 
@@ -3266,8 +3424,22 @@ namespace
 		std::string report(size_t const Size)
 		{
 			const auto End = os::terminal::clock::now() + pty_timeout;
+#ifdef __APPLE__
+			// TCSADRAIN and TCSAFLUSH really wait until the output is read, so the process can report nothing before that
+			while (m_Reported.size() < Size && os::terminal::clock::now() < End)
+			{
+				if (!read_some(m_Report, m_Reported, os::terminal::clock::now() + 5ms))
+				{
+					if (is_closed(m_Report))
+						break;
+
+					pump_output();
+				}
+			}
+#else
 			while (m_Reported.size() < Size && read_some(m_Report, m_Reported, End))
 				;
+#endif
 
 			auto Result = m_Reported.substr(0, Size);
 			m_Reported.erase(0, Result.size());
@@ -3301,6 +3473,10 @@ namespace
 
 				REQUIRE(!Result);
 				REQUIRE(os::terminal::clock::now() < End);
+#ifdef __APPLE__
+				// It cannot exit until someone reads everything
+				pump_output();
+#endif
 				usleep(1000);
 			}
 
@@ -3336,14 +3512,18 @@ namespace
 		bool is_raw() const
 		{
 			termios Attributes;
-			REQUIRE(!tcgetattr(m_Slave, &Attributes));
+			REQUIRE(!tcgetattr(attributes_descriptor(), &Attributes));
 			return !(Attributes.c_lflag & (ICANON | ECHO | ISIG));
 		}
 
 		bool is_restored() const
 		{
 			termios Attributes;
-			REQUIRE(!tcgetattr(m_Slave, &Attributes));
+			REQUIRE(!tcgetattr(attributes_descriptor(), &Attributes));
+#ifdef __APPLE__
+			// The state of the driver rather than a setting: the pending input will be processed again in the new mode
+			Attributes.c_lflag = (Attributes.c_lflag & ~static_cast<tcflag_t>(PENDIN)) | (m_Initial.c_lflag & PENDIN);
+#endif
 			return
 				Attributes.c_iflag == m_Initial.c_iflag &&
 				Attributes.c_oflag == m_Initial.c_oflag &&
@@ -3371,6 +3551,31 @@ namespace
 		}
 
 	private:
+		int attributes_descriptor() const
+		{
+#ifdef __APPLE__
+			// The slave is revoked when the session leader exits
+			return m_Master;
+#else
+			return m_Slave;
+#endif
+		}
+
+#ifdef __APPLE__
+		void pump_output()
+		{
+			if (m_Master >= 0)
+				read_some(m_Master, m_Output, os::terminal::clock::now());
+		}
+
+		static bool is_closed(int const Descriptor)
+		{
+			pollfd Poll{ Descriptor, POLLIN, 0 };
+			int Available;
+			return poll(&Poll, 1, 0) > 0 && Poll.revents & POLLHUP && !ioctl(Descriptor, FIONREAD, &Available) && !Available;
+		}
+#endif
+
 		static bool read_some(int const Descriptor, std::string& Str, os::terminal::clock::time_point const End)
 		{
 			for (;;)
@@ -4600,6 +4805,7 @@ TEST_CASE("terminal.pty.screen.resize")
 		}
 		checkpoint();
 
+#ifndef __APPLE__ // RLIMIT_DATA does not affect malloc there
 		// Acceptable, but there is no memory
 		rlimit Limit;
 		verify(!getrlimit(RLIMIT_DATA, &Limit));
@@ -4612,6 +4818,7 @@ TEST_CASE("terminal.pty.screen.resize")
 			verify(!console.ReadOutput(Cells, { 0, 0, 0, 0 }) && errno == ENOMEM);
 		}
 		verify(!setrlimit(RLIMIT_DATA, &Limit));
+#endif
 		checkpoint();
 
 		// The size is the same as before all that, but the contents are not known anymore
@@ -5214,7 +5421,7 @@ TEST_CASE("terminal.pty.redirected")
 		terminal_process Process([]
 		{
 			int Input[2], Output[2];
-			verify(!pipe2(Input, O_CLOEXEC) && !pipe2(Output, O_CLOEXEC));
+			verify(!make_pipe(Input) && !make_pipe(Output));
 			verify(::write(Input[1], "data", 4) == 4 && !close(Input[1]));
 			verify(dup2(Input[0], STDIN_FILENO) == STDIN_FILENO && dup2(Output[1], STDOUT_FILENO) == STDOUT_FILENO);
 			verify(!close(Input[0]) && !close(Output[1]));
@@ -5276,7 +5483,20 @@ TEST_CASE("terminal.pty.redirected")
 		terminal_process Process([]
 		{
 			verify(signal(SIGHUP, SIG_IGN) != SIG_ERR);
+#ifdef __APPLE__
+			// The session leader cannot give up its terminal, but another session does not have it
+			const auto Pid = fork();
+			verify(Pid >= 0);
+			if (Pid)
+			{
+				int Status;
+				verify(waitpid(Pid, &Status, 0) == Pid && !Status);
+				return;
+			}
+			verify(setsid() > 0);
+#else
 			verify(!ioctl(STDIN_FILENO, TIOCNOTTY));
+#endif
 
 			const auto OriginalInput = console.GetOriginalInputHandle();
 			const auto Null = open("/dev/null", O_RDWR | O_CLOEXEC);

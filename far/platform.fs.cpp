@@ -76,12 +76,28 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #ifdef _WIN32
 #include <share.h>
 #else
-#include <linux/fs.h>
 #include <pwd.h>
 #include <sys/ioctl.h>
 #include <sys/statvfs.h>
-#include <sys/sysmacros.h>
 #include <sys/xattr.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <limits.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/acl.h>
+#include <sys/attr.h>
+#include <sys/disk.h>
+#include <sys/mount.h>
+
+// The same fields, but the names predate POSIX.1-2008
+#define st_atim st_atimespec
+#define st_mtim st_mtimespec
+#define st_ctim st_ctimespec
+#else
+#include <linux/fs.h>
+#include <sys/sysmacros.h>
+#endif
 #endif
 
 //----------------------------------------------------------------------------
@@ -411,10 +427,120 @@ namespace os::fs
 		return Mask.find_first_not_of(L'*', MaskPos) == Mask.npos;
 	}
 
+#ifdef __APPLE__
+	// There is no statx in Darwin, but its stat has everything we need, including the creation time.
+	// This is the common representation for the code below.
+	using statx_timestamp = timespec;
+
+	static constexpr unsigned STATX_BTIME = 1;
+
+	struct statx
+	{
+		unsigned stx_mask;
+		mode_t stx_mode;
+		uid_t stx_uid;
+		gid_t stx_gid;
+		uint64_t stx_ino;
+		uint64_t stx_size;
+		uint64_t stx_blocks;
+		unsigned stx_dev_major;
+		unsigned stx_dev_minor;
+		statx_timestamp stx_atime;
+		statx_timestamp stx_btime;
+		statx_timestamp stx_ctime;
+		statx_timestamp stx_mtime;
+		// UF_*, SF_*
+		unsigned stx_flags;
+	};
+
+	static void from_stat(struct stat const& Native, struct statx& Status)
+	{
+		Status = {};
+		// 0 or -1 if the file system does not have it
+		Status.stx_mask = Native.st_birthtimespec.tv_sec > 0? STATX_BTIME : 0;
+		Status.stx_mode = Native.st_mode;
+		Status.stx_uid = Native.st_uid;
+		Status.stx_gid = Native.st_gid;
+		Status.stx_ino = Native.st_ino;
+		Status.stx_size = Native.st_size;
+		Status.stx_blocks = Native.st_blocks;
+		Status.stx_dev_major = major(Native.st_dev);
+		Status.stx_dev_minor = minor(Native.st_dev);
+		Status.stx_atime = Native.st_atimespec;
+		Status.stx_btime = Native.st_birthtimespec;
+		Status.stx_ctime = Native.st_ctimespec;
+		Status.stx_mtime = Native.st_mtimespec;
+		Status.stx_flags = Native.st_flags;
+	}
+
+	static bool has_trailing_slash(std::string_view const Path)
+	{
+		return Path.size() > 1 && Path.ends_with('/');
+	}
+
+	static std::string remove_trailing_slashes(std::string const& Path)
+	{
+		return Path.substr(0, std::max(Path.find_last_not_of('/') + 1, size_t{ 1 }));
+	}
+
+	// See full_path. Darwin is less strict than Linux: it can ignore the slash or follow the link even when deleting or renaming.
+	// So "name/" has to be verified explicitly. Follow: whether a link to a directory is good enough.
+	static bool check_trailing_slash(std::string const& Path, bool const Follow)
+	{
+		if (!has_trailing_slash(Path))
+			return true;
+
+		const auto Name = remove_trailing_slashes(Path);
+
+		struct stat Status;
+		if ((Follow? ::stat(Name.c_str(), &Status) : ::lstat(Name.c_str(), &Status)) != 0)
+			return false;
+
+		if (S_ISDIR(Status.st_mode))
+			return true;
+
+		errno = ENOTDIR;
+		return false;
+	}
+
+	static bool get_status(int const Directory, const char* const Name, int Flags, struct statx& Status)
+	{
+		if (Directory == AT_FDCWD && has_trailing_slash(Name))
+		{
+			if (!check_trailing_slash(Name, true))
+				return false;
+
+			Flags &= ~AT_SYMLINK_NOFOLLOW;
+		}
+
+		struct stat Native;
+		if (fstatat(Directory, Name, &Native, Flags) != 0)
+			return false;
+
+		from_stat(Native, Status);
+		return true;
+	}
+
+	static bool get_handle_status(int const Descriptor, struct statx& Status)
+	{
+		struct stat Native;
+		if (fstat(Descriptor, &Native) != 0)
+			return false;
+
+		from_stat(Native, Status);
+		return true;
+	}
+#else
 	static bool get_status(int const Directory, const char* const Name, int const Flags, struct statx& Status)
 	{
 		return ::statx(Directory, Name, Flags, STATX_BASIC_STATS | STATX_BTIME, &Status) == 0;
 	}
+
+	static bool get_handle_status(int const Descriptor, struct statx& Status)
+	{
+		return get_status(Descriptor, "", AT_EMPTY_PATH, Status);
+	}
+#endif
 
 	static bool get_link_status(std::string const& Path, struct statx& Status)
 	{
@@ -436,6 +562,28 @@ namespace os::fs
 			return {};
 
 		return chrono::nt_clock::from_hectonanoseconds(posix_epoch() + Time.tv_sec * hns_per_second + Time.tv_nsec / 100);
+	}
+
+	static void get_times(
+		struct statx const& Status,
+		chrono::time_point* const CreationTime,
+		chrono::time_point* const LastAccessTime,
+		chrono::time_point* const LastWriteTime,
+		chrono::time_point* const ChangeTime
+	)
+	{
+		// Not all file systems have it
+		if (CreationTime)
+			*CreationTime = Status.stx_mask & STATX_BTIME? to_time_point(Status.stx_btime) : chrono::time_point{};
+
+		if (LastAccessTime)
+			*LastAccessTime = to_time_point(Status.stx_atime);
+
+		if (LastWriteTime)
+			*LastWriteTime = to_time_point(Status.stx_mtime);
+
+		if (ChangeTime)
+			*ChangeTime = to_time_point(Status.stx_ctime);
 	}
 
 	// As usual, the default value means "do not change"
@@ -499,13 +647,7 @@ namespace os::fs
 		Data = {};
 		Data.FileName = Name;
 
-		// Not all file systems have it
-		if (Status.stx_mask & STATX_BTIME)
-			Data.CreationTime = to_time_point(Status.stx_btime);
-
-		Data.LastAccessTime = to_time_point(Status.stx_atime);
-		Data.LastWriteTime = to_time_point(Status.stx_mtime);
-		Data.ChangeTime = to_time_point(Status.stx_ctime);
+		get_times(Status, &Data.CreationTime, &Data.LastAccessTime, &Data.LastWriteTime, &Data.ChangeTime);
 
 		if (S_ISREG(Status.stx_mode))
 		{
@@ -632,8 +774,10 @@ namespace os::fs
 		if (FlagsAndAttributes & FILE_FLAG_WRITE_THROUGH)
 			Flags |= O_SYNC;
 
+#ifndef __APPLE__ // See F_NOCACHE below
 		if (FlagsAndAttributes & FILE_FLAG_NO_BUFFERING)
 			Flags |= O_DIRECT;
+#endif
 
 		if (FlagsAndAttributes & FILE_FLAG_OPEN_REPARSE_POINT)
 			Flags |= O_NOFOLLOW;
@@ -644,6 +788,11 @@ namespace os::fs
 		// Temporary files can contain anything, so nobody else should be able to read them
 		const mode_t Mode = (FlagsAndAttributes & FILE_ATTRIBUTE_READONLY? 0444 : 0666) & (FlagsAndAttributes & (FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE)? 0600 : 0777);
 		const auto NativePath = to_native(Path);
+
+#ifdef __APPLE__
+		if (!check_trailing_slash(NativePath, true))
+			return {};
+#endif
 
 		const auto open_native = [&](const char* const Name, int const OpenFlags)
 		{
@@ -657,22 +806,38 @@ namespace os::fs
 
 		if (AttributesOnly && !DeleteOnClose)
 		{
+#ifdef __APPLE__
+			// The closest thing to O_PATH. It does not prevent unmounting, but requires a permission for the file
+			// and does not forbid to access the content, see file::Open for the latter.
+			// O_SYMLINK opens the link itself, O_NOFOLLOW would fail. O_NONBLOCK: do not wait for the other side of a FIFO.
+			const auto PathFlags = O_EVTONLY | O_NONBLOCK | (Flags & O_NOFOLLOW? O_SYMLINK : 0) | (Flags & O_CLOEXEC);
+#else
 			// Does not require any permissions for the file itself and does not allow to access the content
 			const auto PathFlags = O_PATH | (Flags & (O_NOFOLLOW | O_CLOEXEC));
+#endif
 
 			if (!(Flags & O_EXCL))
 			{
 				auto Existing = open_native(NativePath.c_str(), PathFlags);
+#ifdef __APPLE__
+				// Any permission will do
+				if (!Existing && errno == EACCES)
+					Existing = open_native(NativePath.c_str(), PathFlags | O_WRONLY);
+#endif
 				if (Existing || errno != ENOENT || !(Flags & O_CREAT))
 					return Existing;
 			}
 
+#ifdef __APPLE__
+			return open_native(NativePath.c_str(), Flags);
+#else
 			// O_PATH cannot create files
 			const auto Created = open_native(NativePath.c_str(), Flags);
 			if (!Created)
 				return {};
 
 			return open_native(("/proc/self/fd/" + std::to_string(Created.native_handle())).c_str(), PathFlags & ~O_NOFOLLOW);
+#endif
 		}
 
 		auto Result = open_native(NativePath.c_str(), Flags);
@@ -682,11 +847,20 @@ namespace os::fs
 			if (DeleteOnClose && unlink(NativePath.c_str()) != 0)
 				return {};
 
+#ifdef __APPLE__
+			if (FlagsAndAttributes & FILE_FLAG_NO_BUFFERING && fcntl(Result.native_handle(), F_NOCACHE, 1) == -1)
+				return {};
+
+			// Only hints
+			if (FlagsAndAttributes & (FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_RANDOM_ACCESS))
+				(void)fcntl(Result.native_handle(), F_RDAHEAD, FlagsAndAttributes & FILE_FLAG_SEQUENTIAL_SCAN? 1 : 0);
+#else
 			// Only hints
 			if (FlagsAndAttributes & FILE_FLAG_SEQUENTIAL_SCAN)
 				(void)posix_fadvise(Result.native_handle(), 0, 0, POSIX_FADV_SEQUENTIAL);
 			else if (FlagsAndAttributes & FILE_FLAG_RANDOM_ACCESS)
 				(void)posix_fadvise(Result.native_handle(), 0, 0, POSIX_FADV_RANDOM);
+#endif
 		}
 
 		return Result;
@@ -819,10 +993,73 @@ namespace os::fs
 		return Result;
 	}
 
+#ifdef __APPLE__
+	static mount to_mount(struct statfs const& Status)
+	{
+		// The same as st_dev
+		const dev_t Device = Status.f_fsid.val[0];
+
+		mount Mount;
+		Mount.Major = major(Device);
+		Mount.Minor = minor(Device);
+		Mount.Path = from_native(Status.f_mntonname);
+		Mount.FileSystem = from_native(Status.f_fstypename);
+		Mount.Source = from_native(Status.f_mntfromname);
+		return Mount;
+	}
+
+	static bool get_native_mounts(std::vector<struct statfs>& Mounts)
+	{
+		for (;;)
+		{
+			// MNT_NOWAIT: unavailable servers must not block us
+			const auto Count = getfsstat(nullptr, 0, MNT_NOWAIT);
+			if (Count < 0)
+				return false;
+
+			// Something can be mounted in between
+			Mounts.resize(Count + 8);
+			const auto RealCount = getfsstat(Mounts.data(), static_cast<int>(Mounts.size() * sizeof(struct statfs)), MNT_NOWAIT);
+			if (RealCount < 0)
+				return false;
+
+			if (static_cast<size_t>(RealCount) == Mounts.size())
+				continue;
+
+			Mounts.resize(RealCount);
+			return true;
+		}
+	}
+#endif
+
 	bool get_mounts(std::vector<mount>& Mounts)
 	{
 		Mounts.clear();
 
+#ifdef __APPLE__
+		std::vector<struct statfs> NativeMounts;
+		if (!get_native_mounts(NativeMounts))
+			return false;
+
+		// It is the order of mounting, but everything depends on the root, so make sure that it is the first
+		(void)std::ranges::stable_partition(NativeMounts, [](struct statfs const& i){ return i.f_mntonname == "/"sv; });
+
+		Mounts.reserve(NativeMounts.size());
+
+		for (const auto& i: NativeMounts)
+		{
+			auto Mount = to_mount(i);
+			Mount.Id = static_cast<unsigned>(Mounts.size() + 1);
+
+			// The system does not report parents, but it is whatever was there at the moment of mounting
+			const auto Parent = find_mount(Mounts, Mount.Path);
+			Mount.ParentId = Parent? Parent->Id : Mount.Id;
+
+			Mounts.emplace_back(std::move(Mount));
+		}
+
+		return true;
+#else
 		const detail::file_descriptor File(open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC));
 		if (!File)
 			return false;
@@ -845,6 +1082,7 @@ namespace os::fs
 
 		Mounts = parse_mounts(Data);
 		return true;
+#endif
 	}
 
 	const mount* find_mount(std::span<mount const> const Mounts, string_view Path)
@@ -901,6 +1139,15 @@ namespace os::fs
 
 	static bool get_mount(string_view const Path, mount& Mount)
 	{
+#ifdef __APPLE__
+		// The path is not enough: because of firmlinks /Users is not on the same volume as /, but it is not a mount point
+		struct statfs Status;
+		if (statfs(native_path(Path).c_str(), &Status) != 0)
+			return false;
+
+		Mount = to_mount(Status);
+		return true;
+#else
 		string RealPath;
 		std::vector<mount> Mounts;
 		if (!get_real_path(Path, RealPath) || !get_mounts(Mounts))
@@ -915,8 +1162,66 @@ namespace os::fs
 
 		Mount = *Found;
 		return true;
+#endif
 	}
 
+#ifdef __APPLE__
+	static bool get_volume_attribute(mount const& Mount, attrgroup_t const Attribute, void* const Buffer, size_t const Size)
+	{
+		struct attrlist List{};
+		List.bitmapcount = ATTR_BIT_MAP_COUNT;
+		List.volattr = ATTR_VOL_INFO | Attribute;
+		return getattrlist(to_native(Mount.Path).c_str(), &List, Buffer, Size, 0) == 0;
+	}
+
+	// Empty if there is no label
+	static string get_volume_label(mount const& Mount)
+	{
+		struct
+		{
+			uint32_t Size;
+			attrreference_t Name;
+			char Data[NAME_MAX * 3 + 1];
+		}
+		Buffer{};
+
+		if (!get_volume_attribute(Mount, ATTR_VOL_NAME, &Buffer, sizeof(Buffer)) || !Buffer.Name.attr_length)
+			return {};
+
+		// The offset is relative to the reference itself, the length includes the trailing zero
+		const auto Name = reinterpret_cast<const char*>(&Buffer.Name) + Buffer.Name.attr_dataoffset;
+		return from_native({ Name, strnlen(Name, Buffer.Name.attr_length) });
+	}
+
+	static bool is_hard_links_supported(mount const& Mount)
+	{
+		struct
+		{
+			uint32_t Size;
+			vol_capabilities_attr_t Capabilities;
+		}
+		Buffer{};
+
+		return
+			get_volume_attribute(Mount, ATTR_VOL_CAPABILITIES, &Buffer, sizeof(Buffer)) &&
+			(Buffer.Capabilities.valid[VOL_CAPABILITIES_FORMAT] & VOL_CAP_FMT_HARDLINKS) &&
+			(Buffer.Capabilities.capabilities[VOL_CAPABILITIES_FORMAT] & VOL_CAP_FMT_HARDLINKS);
+	}
+
+	static bool is_removable_device([[maybe_unused]] unsigned const Major, [[maybe_unused]] unsigned const Minor)
+	{
+#ifdef MNT_REMOVABLE
+		std::vector<struct statfs> Mounts;
+		if (!get_native_mounts(Mounts))
+			return false;
+
+		const dev_t Device = makedev(Major, Minor);
+		return std::ranges::any_of(Mounts, [&](struct statfs const& i){ return i.f_fsid.val[0] == Device && (i.f_flags & MNT_REMOVABLE); });
+#else
+		return false;
+#endif
+	}
+#else
 	// udev escapes everything unusual as \xHH
 	static string unescape_label(std::string_view const Str)
 	{
@@ -986,6 +1291,7 @@ namespace os::fs
 
 		return false;
 	}
+#endif
 #endif
 
 	namespace state
@@ -1077,15 +1383,22 @@ namespace os::fs
 			if (any_of(Mount.FileSystem,
 				L"9p"sv, L"afs"sv, L"ceph"sv, L"cifs"sv, L"coda"sv, L"davfs"sv, L"fuse.curlftpfs"sv, L"fuse.glusterfs"sv,
 				L"fuse.rclone"sv, L"fuse.s3fs"sv, L"fuse.sshfs"sv, L"fuse.vmhgfs-fuse"sv, L"lustre"sv, L"ncpfs"sv, L"nfs"sv, L"nfs4"sv,
+				// Darwin
+				L"afpfs"sv, L"ftp"sv, L"webdav"sv,
 				L"prl_fs"sv,L"smb3"sv, L"smbfs"sv, L"vboxsf"sv, L"virtiofs"sv))
 				return DRIVE_REMOTE;
 
 			if (any_of(Mount.FileSystem, L"tmpfs"sv, L"ramfs"sv))
 				return DRIVE_RAMDISK;
 
+#ifdef __APPLE__
+			if (any_of(Mount.FileSystem, L"cd9660"sv, L"cddafs"sv, L"iso9660"sv, L"udf"sv))
+				return DRIVE_CDROM;
+#else
 			// SCSI_CDROM_MAJOR
 			if (Mount.Major == 11)
 				return DRIVE_CDROM;
+#endif
 
 			return Mount.Major && is_removable_device(Mount.Major, Mount.Minor)? DRIVE_REMOVABLE : DRIVE_FIXED;
 		}
@@ -1776,6 +2089,12 @@ namespace os::fs
 
 		if (m_Handle)
 			m_AppendOnly = (DesiredAccess & FILE_APPEND_DATA) && !(DesiredAccess & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA));
+
+#ifdef __APPLE__
+		// The system does not enforce that, see open_file. SetPointer never resets this error.
+		if (m_Handle && !(DesiredAccess & (GENERIC_READ | GENERIC_WRITE | GENERIC_ALL | FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA)))
+			m_PointerError = EBADF;
+#endif
 #endif
 
 		if (!m_Handle)
@@ -1890,6 +2209,12 @@ namespace os::fs
 
 		if (!m_Handle)
 			return fail(EBADF);
+
+#ifdef __APPLE__
+		// Opened only for the attributes
+		if (m_PointerError == EBADF)
+			return fail(EBADF);
+#endif
 
 		unsigned long long Base = 0;
 
@@ -2291,21 +2616,10 @@ namespace os::fs
 	) const
 	{
 		struct statx Status;
-		if (!get_status(m_Handle.native_handle(), "", AT_EMPTY_PATH, Status))
+		if (!get_handle_status(m_Handle.native_handle(), Status))
 			return false;
 
-		if (CreationTime)
-			*CreationTime = Status.stx_mask & STATX_BTIME? to_time_point(Status.stx_btime) : chrono::time_point{};
-
-		if (LastAccessTime)
-			*LastAccessTime = to_time_point(Status.stx_atime);
-
-		if (LastWriteTime)
-			*LastWriteTime = to_time_point(Status.stx_mtime);
-
-		if (ChangeTime)
-			*ChangeTime = to_time_point(Status.stx_ctime);
-
+		get_times(Status, CreationTime, LastAccessTime, LastWriteTime, ChangeTime);
 		return true;
 	}
 
@@ -2324,14 +2638,18 @@ namespace os::fs
 		}
 
 		const timespec Times[]{ to_timespec(LastAccessTime), to_timespec(LastWriteTime) };
+#ifdef __APPLE__
+		return futimens(m_Handle.native_handle(), Times) == 0;
+#else
 		// Not futimens: it does not work with O_PATH
 		return utimensat(m_Handle.native_handle(), "", Times, AT_EMPTY_PATH) == 0;
+#endif
 	}
 
 	bool file::GetSize(unsigned long long& Size) const
 	{
 		struct statx Status;
-		if (!get_status(m_Handle.native_handle(), "", AT_EMPTY_PATH, Status))
+		if (!get_handle_status(m_Handle.native_handle(), Status))
 			return false;
 
 		if (S_ISREG(Status.stx_mode))
@@ -2343,8 +2661,16 @@ namespace os::fs
 		if (S_ISBLK(Status.stx_mode))
 		{
 			uint64_t DeviceSize;
+#ifdef __APPLE__
+			uint32_t BlockSize;
+			if (ioctl(m_Handle.native_handle(), DKIOCGETBLOCKSIZE, &BlockSize) != 0 || ioctl(m_Handle.native_handle(), DKIOCGETBLOCKCOUNT, &DeviceSize) != 0)
+				return false;
+
+			DeviceSize *= BlockSize;
+#else
 			if (ioctl(m_Handle.native_handle(), BLKGETSIZE64, &DeviceSize) != 0)
 				return false;
+#endif
 
 			Size = DeviceSize;
 			return true;
@@ -2356,6 +2682,11 @@ namespace os::fs
 
 	bool file::FlushBuffers() const
 	{
+#ifdef __APPLE__
+		// fsync does not flush the cache of the device. Not all file systems support this.
+		if (fcntl(m_Handle.native_handle(), F_FULLFSYNC) != -1)
+			return true;
+#endif
 		return fsync(m_Handle.native_handle()) == 0;
 	}
 
@@ -2363,8 +2694,12 @@ namespace os::fs
 	{
 		struct statx Status;
 		return
-			get_status(m_Handle.native_handle(), "", AT_EMPTY_PATH, Status) &&
+			get_handle_status(m_Handle.native_handle(), Status) &&
 			S_ISREG(Status.stx_mode) &&
+#ifdef __APPLE__
+			// Transparently compressed files and the ones that are still in the cloud take less space, but have no holes
+			!(Status.stx_flags & (UF_COMPRESSED | SF_DATALESS)) &&
+#endif
 			Status.stx_blocks * 512 < Status.stx_size;
 	}
 
@@ -2374,6 +2709,25 @@ namespace os::fs
 		m_NeedSyncPointer = true;
 
 		const auto Data = lseek(m_Handle.native_handle(), Offset, SEEK_DATA);
+#ifdef __APPLE__
+		// Unlike Linux, there is no default implementation for the file systems without holes
+		if (Data < 0 && any_of(errno, ENOTTY, EINVAL, ENOTSUP))
+		{
+			unsigned long long Size;
+			if (!GetSize(Size))
+				return false;
+
+			if (Offset >= Size)
+			{
+				errno = ENXIO;
+				return false;
+			}
+
+			Begin = Offset;
+			End = Size;
+			return true;
+		}
+#endif
 		if (Data < 0)
 			return false;
 
@@ -2390,12 +2744,20 @@ namespace os::fs
 	bool file::GetFinalPathName(string& FinalFilePath) const
 	{
 		string Path;
+#ifdef __APPLE__
+		char Buffer[PATH_MAX];
+		if (fcntl(m_Handle.native_handle(), F_GETPATH, Buffer) == -1)
+			return false;
+
+		Path = from_native(Buffer);
+#else
 		if (!read_link(("/proc/self/fd/" + std::to_string(m_Handle.native_handle())).c_str(), Path))
 			return false;
+#endif
 
 		// The path could be already deleted, replaced, or never exist (e.g. a pipe)
 		struct statx HandleStatus, PathStatus;
-		if (!get_status(m_Handle.native_handle(), "", AT_EMPTY_PATH, HandleStatus) || !get_link_status(to_native(Path), PathStatus))
+		if (!get_handle_status(m_Handle.native_handle(), HandleStatus) || !get_link_status(to_native(Path), PathStatus))
 			return false;
 
 		if (
@@ -3744,6 +4106,11 @@ WARNING_POP()
 			return false;
 		}
 
+#ifdef __APPLE__
+		if (!check_trailing_slash(Path, false))
+			return errno == ENOENT;
+#endif
+
 		if (rmdir(Path.c_str()) == 0)
 			return true;
 
@@ -3772,6 +4139,11 @@ WARNING_POP()
 			errno = EINVAL;
 			return false;
 		}
+
+#ifdef __APPLE__
+		if (!check_trailing_slash(Path, false))
+			return errno == ENOENT;
+#endif
 
 		// See remove_directory
 		return unlink(Path.c_str()) == 0 || errno == ENOENT;
@@ -3804,6 +4176,97 @@ WARNING_POP()
 		return true;
 	}
 
+	// Whatever is done after this must not reach the disk before the data
+	static bool sync_data(int const Descriptor)
+	{
+#ifdef __APPLE__
+		// fsync does not guarantee the order. Not all file systems support this.
+		if (fcntl(Descriptor, F_BARRIERFSYNC) != -1)
+			return true;
+#endif
+		return fsync(Descriptor) == 0;
+	}
+
+#ifdef __APPLE__
+	static ssize_t list_extended_attributes(int const Descriptor, char* const Names, size_t const Size)
+	{
+		return flistxattr(Descriptor, Names, Size, 0);
+	}
+
+	static ssize_t get_extended_attribute(int const Descriptor, const char* const Name, void* const Value, size_t const Size)
+	{
+		return fgetxattr(Descriptor, Name, Value, Size, 0, 0);
+	}
+
+	static int set_extended_attribute(int const Descriptor, const char* const Name, const void* const Value, size_t const Size)
+	{
+		return fsetxattr(Descriptor, Name, Value, Size, 0, 0);
+	}
+
+	static bool is_copyable_attribute(std::string_view const Name)
+	{
+		// The rest is managed by the system
+		return !Name.starts_with("com.apple.system."sv) && !any_of(Name, "com.apple.macl"sv, "com.apple.provenance"sv, "com.apple.rootless"sv);
+	}
+
+	static bool copy_acl(int const From, int const To)
+	{
+		struct acl_deleter
+		{
+			void operator()(acl_t const Acl) const noexcept { acl_free(Acl); }
+		};
+
+		using acl_ptr = std::unique_ptr<std::remove_pointer_t<acl_t>, acl_deleter>;
+
+		const auto get = [](int const Descriptor, acl_ptr& Acl)
+		{
+			Acl.reset(acl_get_fd_np(Descriptor, ACL_TYPE_EXTENDED));
+			// ENOENT: there is no ACL
+			return Acl != nullptr || any_of(errno, ENOENT, ENOTSUP, EOPNOTSUPP);
+		};
+
+		acl_ptr FromAcl, ToAcl;
+		if (!get(From, FromAcl) || !get(To, ToAcl))
+			return false;
+
+		if (!FromAcl)
+		{
+			if (!ToAcl)
+				return true;
+
+			// It could have been inherited from the directory
+			FromAcl.reset(acl_init(0));
+			if (!FromAcl)
+				return false;
+		}
+
+		return acl_set_fd_np(To, FromAcl.get(), ACL_TYPE_EXTENDED) == 0;
+	}
+#else
+	static constexpr auto AclName = "system.posix_acl_access";
+
+	static ssize_t list_extended_attributes(int const Descriptor, char* const Names, size_t const Size)
+	{
+		return flistxattr(Descriptor, Names, Size);
+	}
+
+	static ssize_t get_extended_attribute(int const Descriptor, const char* const Name, void* const Value, size_t const Size)
+	{
+		return fgetxattr(Descriptor, Name, Value, Size);
+	}
+
+	static int set_extended_attribute(int const Descriptor, const char* const Name, const void* const Value, size_t const Size)
+	{
+		return fsetxattr(Descriptor, Name, Value, Size, 0);
+	}
+
+	static bool is_copyable_attribute(std::string_view const Name)
+	{
+		// The rest is managed by the system
+		return Name == AclName || Name.starts_with("user."sv);
+	}
+#endif
+
 	// For replacing a file with another one: the access to it must not change
 	static bool copy_access(int const From, struct stat const& FromStatus, int const To)
 	{
@@ -3814,20 +4277,20 @@ WARNING_POP()
 		if ((FromStatus.st_uid != ToStatus.st_uid || FromStatus.st_gid != ToStatus.st_gid) && fchown(To, FromStatus.st_uid, FromStatus.st_gid) != 0)
 			return false;
 
-		const auto AclName = "system.posix_acl_access";
-
+#ifndef __APPLE__
 		// It could have been inherited from the directory
 		if (fremovexattr(To, AclName) != 0 && errno != ENODATA && errno != ENOTSUP)
 			return false;
+#endif
 
-		const auto NamesSize = flistxattr(From, nullptr, 0);
+		const auto NamesSize = list_extended_attributes(From, nullptr, 0);
 		if (NamesSize == -1 && errno != ENOTSUP)
 			return false;
 
 		if (NamesSize > 0)
 		{
 			std::string Names(NamesSize, '\0');
-			const auto RealNamesSize = flistxattr(From, Names.data(), Names.size());
+			const auto RealNamesSize = list_extended_attributes(From, Names.data(), Names.size());
 			if (RealNamesSize == -1)
 				return false;
 
@@ -3838,17 +4301,16 @@ WARNING_POP()
 				const std::string Name = Names.c_str() + Pos;
 				Pos += Name.size() + 1;
 
-				// The rest is managed by the system
-				if (Name != AclName && !Name.starts_with("user."))
+				if (!is_copyable_attribute(Name))
 					continue;
 
-				const auto Size = fgetxattr(From, Name.c_str(), nullptr, 0);
+				const auto Size = get_extended_attribute(From, Name.c_str(), nullptr, 0);
 				if (Size == -1)
 					return false;
 
 				std::vector<char> Value(Size);
-				const auto RealSize = fgetxattr(From, Name.c_str(), Value.data(), Value.size());
-				if (RealSize == -1 || fsetxattr(To, Name.c_str(), Value.data(), RealSize, 0) != 0)
+				const auto RealSize = get_extended_attribute(From, Name.c_str(), Value.data(), Value.size());
+				if (RealSize == -1 || set_extended_attribute(To, Name.c_str(), Value.data(), RealSize) != 0)
 					return false;
 			}
 		}
@@ -3858,7 +4320,15 @@ WARNING_POP()
 
 		// No set-user-ID and set-group-ID: writing to the file would have removed them too
 		const auto Mode = FromStatus.st_mode & 0777;
-		return (ToStatus.st_mode & 07777) == Mode || fchmod(To, Mode) == 0;
+		if ((ToStatus.st_mode & 07777) != Mode && fchmod(To, Mode) != 0)
+			return false;
+
+#ifdef __APPLE__
+		// The last one, because it can forbid everything above
+		return copy_acl(From, To);
+#else
+		return true;
+#endif
 	}
 
 	static bool same_object(struct stat const& a, struct stat const& b)
@@ -3976,7 +4446,14 @@ WARNING_POP()
 		}
 
 		// The directory itself can be renamed while we are copying
-		const auto Directory = open(NamePos? To.substr(0, NamePos).c_str() : ".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+#ifndef __APPLE__
+		constexpr auto DirectoryAccess = O_PATH;
+#elif defined O_SEARCH
+		constexpr auto DirectoryAccess = O_SEARCH;
+#else
+		constexpr auto DirectoryAccess = O_RDONLY;
+#endif
+		const auto Directory = open(NamePos? To.substr(0, NamePos).c_str() : ".", DirectoryAccess | O_DIRECTORY | O_CLOEXEC);
 		if (Directory == -1)
 			return false;
 
@@ -4131,7 +4608,7 @@ WARNING_POP()
 			return false;
 
 		// Otherwise a system crash could leave neither the old data nor the new
-		if ((Replace || !Follow) && fsync(Output) != 0)
+		if ((Replace || !Follow) && !sync_data(Output))
 			return false;
 
 		// Some file systems report write errors only here
@@ -4176,6 +4653,59 @@ WARNING_POP()
 		return true;
 	}
 
+	// Fails if the new name exists
+	static int rename_no_replace(const char* const From, const char* const To)
+	{
+#ifdef __APPLE__
+		return renamex_np(From, To, RENAME_EXCL);
+#else
+		return renameat2(AT_FDCWD, From, AT_FDCWD, To, RENAME_NOREPLACE);
+#endif
+	}
+
+	static int rename_exchange(const char* const Name1, const char* const Name2)
+	{
+#ifdef __APPLE__
+		return renamex_np(Name1, Name2, RENAME_SWAP);
+#else
+		return renameat2(AT_FDCWD, Name1, AT_FDCWD, Name2, RENAME_EXCHANGE);
+#endif
+	}
+
+#ifdef __APPLE__
+	// File systems are usually case-insensitive, so if only the case is different, the new name "exists".
+	// The intermediate name is to never replace anything, even if something changes in the meantime.
+	static bool rename_case(std::string const& From, std::string const& To)
+	{
+		struct stat FromStatus, ToStatus;
+		if (
+			From == To ||
+			lstat(From.c_str(), &FromStatus) != 0 ||
+			lstat(To.c_str(), &ToStatus) != 0 ||
+			!same_object(FromStatus, ToStatus) ||
+			// Could be just another hard link
+			(!S_ISDIR(FromStatus.st_mode) && FromStatus.st_nlink != 1)
+		)
+		{
+			errno = EEXIST;
+			return false;
+		}
+
+		static std::atomic<unsigned> Counter;
+		const auto Temp = From.substr(0, From.rfind('/') + 1) + ".far-" + std::to_string(getpid()) + "-case-" + std::to_string(Counter++) + ".tmp";
+
+		if (rename_no_replace(From.c_str(), Temp.c_str()) != 0)
+			return false;
+
+		if (rename_no_replace(Temp.c_str(), To.c_str()) == 0)
+			return true;
+
+		const last_error_guard ErrorGuard;
+		(void)rename_no_replace(Temp.c_str(), From.c_str());
+		return false;
+	}
+#endif
+
 	bool move_file(string_view const ExistingFileName, string_view const NewFileName, DWORD const Flags)
 	{
 		// If it is not possible to rename, it fails with EXDEV regardless of MOVEFILE_COPY_ALLOWED
@@ -4193,7 +4723,30 @@ WARNING_POP()
 			To += name_part(From);
 
 		// No fallback for the file systems without RENAME_NOREPLACE: "check, then rename" can destroy someone's data
-		return renameat2(AT_FDCWD, to_native(From).c_str(), AT_FDCWD, to_native(To).c_str(), Flags & MOVEFILE_REPLACE_EXISTING? 0 : RENAME_NOREPLACE) == 0;
+		auto NativeFrom = to_native(From);
+		const auto NativeTo = to_native(To);
+
+#ifdef __APPLE__
+		if (!check_trailing_slash(NativeFrom, false))
+			return false;
+
+		// Already verified
+		if (has_trailing_slash(NativeFrom))
+			NativeFrom = remove_trailing_slashes(NativeFrom);
+#endif
+
+		if (Flags & MOVEFILE_REPLACE_EXISTING)
+			return rename(NativeFrom.c_str(), NativeTo.c_str()) == 0;
+
+		if (rename_no_replace(NativeFrom.c_str(), NativeTo.c_str()) == 0)
+			return true;
+
+#ifdef __APPLE__
+		if (errno == EEXIST)
+			return rename_case(NativeFrom, NativeTo);
+#endif
+
+		return false;
 	}
 
 	bool is_executable(string_view const FileName)
@@ -4243,8 +4796,10 @@ WARNING_POP()
 		if (!get_link_status(Path, Status) || !S_ISREG(Status.stx_mode))
 			return false;
 
+#ifndef __APPLE__ // Files cannot be mount points there
 		if (Status.stx_attributes & STATX_ATTR_MOUNT_ROOT)
 			return false;
+#endif
 
 		if (const auto User = geteuid(); User && (Status.stx_uid != User || !belongs_to_group(Status.stx_gid)))
 			return false;
@@ -4292,17 +4847,11 @@ WARNING_POP()
 	// These are parameters only to make the failures and the file systems without some of them testable
 	struct replace_operations
 	{
-		int (*Exchange)(const char*, const char*) = [](const char* const Name1, const char* const Name2)
-		{
-			return renameat2(AT_FDCWD, Name1, AT_FDCWD, Name2, RENAME_EXCHANGE);
-		};
+		int (*Exchange)(const char*, const char*) = rename_exchange;
 		// Fails if the new name exists
 		int (*Link)(const char*, const char*) = link;
 		// Fails if the new name exists
-		int (*Move)(const char*, const char*) = [](const char* const From, const char* const To)
-		{
-			return renameat2(AT_FDCWD, From, AT_FDCWD, To, RENAME_NOREPLACE);
-		};
+		int (*Move)(const char*, const char*) = rename_no_replace;
 		// Replaces the new name
 		int (*Rename)(const char*, const char*) = rename;
 	};
@@ -4478,7 +5027,7 @@ WARNING_POP()
 			return false;
 
 		// Otherwise a system crash could leave neither the old data nor the new
-		if (fsync(New.native_handle()) != 0)
+		if (!sync_data(New.native_handle()))
 			return false;
 
 		// Something else has taken the place, and nobody asked to overwrite that
@@ -4590,11 +5139,16 @@ WARNING_POP()
 			return Value && *Value == '/'? std::string(Value) : std::string{};
 		};
 
+#ifdef __APPLE__
+		if (const auto Home = get("HOME"); !Home.empty())
+			return Home + "/.Trash";
+#else
 		if (const auto Data = get("XDG_DATA_HOME"); !Data.empty())
 			return Data + "/Trash";
 
 		if (const auto Home = get("HOME"); !Home.empty())
 			return Home + "/.local/share/Trash";
+#endif
 
 		return {};
 	}
@@ -4602,6 +5156,15 @@ WARNING_POP()
 	// Objects are only renamed, never copied, so it must be the same mount
 	static std::vector<trash_directory> find_trash(trash_object const& Object)
 	{
+#ifdef __APPLE__
+		mount ObjectMount;
+		if (!get_mount(from_native(Object.Directory), ObjectMount))
+			return {};
+
+		const auto Mount = &ObjectMount;
+		// There are no bind mounts, so comparing the devices in is_trash_usable is enough
+		const auto is_same_mount = [](string_view){ return true; };
+#else
 		std::vector<mount> Mounts;
 		if (!get_mounts(Mounts))
 			return {};
@@ -4610,12 +5173,15 @@ WARNING_POP()
 		if (!Mount)
 			return {};
 
+		const auto is_same_mount = [&](string_view const Path){ return find_mount(Mounts, Path) == Mount; };
+#endif
+
 		std::vector<trash_directory> Result;
 
 		if (const auto Home = home_trash(); !Home.empty())
 		{
 			const auto Parent = existing_parent(Home);
-			if (string RealPath; get_real_path(from_native(Parent), RealPath) && find_mount(Mounts, RealPath) == Mount)
+			if (string RealPath; get_real_path(from_native(Parent), RealPath) && is_same_mount(RealPath))
 			{
 				auto Path = to_native(RealPath);
 				if (const auto Rest = Home.substr(Parent.size()); !Rest.empty())
@@ -4628,10 +5194,16 @@ WARNING_POP()
 		const auto Prefix = Top.ends_with('/')? Top : Top + '/';
 		const auto User = std::to_string(geteuid());
 
+#ifdef __APPLE__
+		// Created by the system
+		if (is_shared_trash(Prefix + ".Trashes"))
+			Result.push_back({ Prefix + ".Trashes/" + User, Top });
+#else
 		if (is_shared_trash(Prefix + ".Trash"))
 			Result.push_back({ Prefix + ".Trash/" + User, Top });
 
 		Result.push_back({ Prefix + ".Trash-" + User, Top });
+#endif
 
 		return Result;
 	}
@@ -4661,7 +5233,11 @@ WARNING_POP()
 				return false;
 		}
 
+#ifdef __APPLE__
+		for (const auto& i: { "" })
+#else
 		for (const auto& i: { "", "/info", "/files" })
+#endif
 		{
 			const auto Directory = Path + i;
 			if (mkdir(Directory.c_str(), 0700) != 0 && errno != EEXIST)
@@ -4674,6 +5250,65 @@ WARNING_POP()
 		return true;
 	}
 
+	// The name in the trash does not have to be the same, but must be valid
+	static void limit_name_size(std::string& Name, size_t const MaxSize)
+	{
+		if (Name.size() <= MaxSize)
+			return;
+
+		auto Size = MaxSize;
+		while (Size > 1 && (Name[Size] & 0xC0) == 0x80)
+			--Size;
+		Name.resize(Size);
+	}
+
+#ifdef __APPLE__
+	// Only the objects themselves. Where they were is known only to Finder, so it cannot put them back.
+	static bool move_to_trash(trash_object const& Object, trash_directory const& Trash)
+	{
+		if (is_inside(Object.path(), Trash.Path))
+		{
+			errno = ENOTSUP;
+			return false;
+		}
+
+		if (!create_trash_directories(Trash.Path))
+			return false;
+
+		// "name.ext", "name 2.ext" etc.
+		const auto DotPos = Object.Name.rfind('.');
+		const auto StemSize = DotPos == Object.Name.npos || !DotPos? Object.Name.size() : DotPos;
+		const auto Extension = Object.Name.substr(StemSize);
+
+		for (unsigned Number = 1; Number; ++Number)
+		{
+			auto Name = Object.Name;
+
+			if (Number != 1)
+			{
+				const auto Suffix = ' ' + std::to_string(Number) + Extension;
+				if (Suffix.size() >= NAME_MAX)
+				{
+					errno = ENAMETOOLONG;
+					return false;
+				}
+
+				Name.resize(StemSize);
+				limit_name_size(Name, NAME_MAX - Suffix.size());
+				Name += Suffix;
+			}
+
+			if (rename_no_replace(Object.path().c_str(), (Trash.Path + '/' + Name).c_str()) == 0)
+				return true;
+
+			if (errno != EEXIST)
+				return false;
+		}
+
+		errno = EEXIST;
+		return false;
+	}
+#else
 	static std::string encode_trash_path(std::string_view const Path)
 	{
 		std::string Result;
@@ -4721,15 +5356,8 @@ WARNING_POP()
 		{
 			const auto NumberSuffix = Number == 1? ""s : '.' + std::to_string(Number);
 
-			// The name here does not have to be the same, but must be valid
 			auto Base = Object.Name;
-			if (const auto MaxSize = NAME_MAX - Suffix.size() - NumberSuffix.size(); Base.size() > MaxSize)
-			{
-				auto Size = MaxSize;
-				while (Size > 1 && (Base[Size] & 0xC0) == 0x80)
-					--Size;
-				Base.resize(Size);
-			}
+			limit_name_size(Base, NAME_MAX - Suffix.size() - NumberSuffix.size());
 
 			const auto Name = Base + NumberSuffix;
 			const auto InfoPath = Trash.Path + "/info/" + Name + Suffix;
@@ -4746,7 +5374,7 @@ WARNING_POP()
 
 			if (
 				write_all(InfoFile.native_handle(), Info, write) &&
-				renameat2(AT_FDCWD, Object.path().c_str(), AT_FDCWD, (Trash.Path + "/files/" + Name).c_str(), RENAME_NOREPLACE) == 0
+				rename_no_replace(Object.path().c_str(), (Trash.Path + "/files/" + Name).c_str()) == 0
 			)
 				return true;
 
@@ -4762,6 +5390,8 @@ WARNING_POP()
 		errno = EEXIST;
 		return false;
 	}
+
+#endif
 
 	bool move_to_recycle_bin(string_view const Object)
 	{
@@ -4813,6 +5443,15 @@ WARNING_POP()
 		if (!((Attributes ^ Current) & FILE_ATTRIBUTE_READONLY))
 			return true;
 
+#ifdef __APPLE__
+		// Links do have their own permissions there, but see get_attributes
+		if (S_ISLNK(Status.stx_mode))
+		{
+			errno = ENOTSUP;
+			return false;
+		}
+#endif
+
 		const mode_t Mode = Status.stx_mode & 07777;
 		const mode_t NewMode = Attributes & FILE_ATTRIBUTE_READONLY? Mode & ~(S_IWUSR | S_IWGRP | S_IWOTH) : Mode | S_IWUSR;
 		return fchmodat(AT_FDCWD, NativePath.c_str(), NewMode, AT_SYMLINK_NOFOLLOW) == 0;
@@ -4831,23 +5470,43 @@ WARNING_POP()
 
 	string get_current_process_file_name()
 	{
+#ifdef __APPLE__
+		char FileName[PROC_PIDPATHINFO_MAXSIZE];
+		const auto Size = proc_pidpath(getpid(), FileName, sizeof(FileName));
+		if (Size <= 0)
+			throw far_fatal_exception(L"get_current_process_file_name"sv);
+
+		return from_native({ FileName, static_cast<size_t>(Size) });
+#else
 		string FileName;
 		if (!read_link("/proc/self/exe", FileName))
 			throw far_fatal_exception(L"get_current_process_file_name"sv);
 
 		return FileName;
+#endif
 	}
 
 	bool get_disk_size(string_view const Path, unsigned long long* const UserTotal, unsigned long long* const TotalFree, unsigned long long* const UserFree)
 	{
+#ifdef __APPLE__
+		// The counters in statvfs are only 32-bit
+		struct statfs Status;
+		if (statfs(native_path(Path).c_str(), &Status) != 0)
+			return false;
+
+		const unsigned long long BlockSize = Status.f_bsize;
+#else
 		struct statvfs Status;
 		if (statvfs(native_path(Path).c_str(), &Status) != 0)
 			return false;
 
+		const unsigned long long BlockSize = Status.f_frsize;
+#endif
+
 		const auto SetOpt = [&](unsigned long long const Blocks, unsigned long long* const To)
 		{
 			if (To)
-				*To = Blocks * Status.f_frsize;
+				*To = Blocks * BlockSize;
 		};
 
 		// The reserved blocks are not available to the user
@@ -4901,8 +5560,12 @@ WARNING_POP()
 
 		if (FileSystemFlags)
 		{
+#ifdef __APPLE__
+			*FileSystemFlags = is_hard_links_supported(Mount)? FILE_SUPPORTS_HARD_LINKS : 0;
+#else
 			// There is no way to ask the system
 			*FileSystemFlags = any_of(Mount.FileSystem, L"vfat"sv, L"msdos"sv, L"exfat"sv, L"fuseblk.exfat"sv)? 0 : FILE_SUPPORTS_HARD_LINKS;
+#endif
 		}
 
 		if (VolumeName)
@@ -4997,8 +5660,18 @@ WARNING_POP()
 
 	bool GetFileTimeSimple(const string_view FileName, chrono::time_point* const CreationTime, chrono::time_point* const LastAccessTime, chrono::time_point* const LastWriteTime, chrono::time_point* const ChangeTime)
 	{
+#ifdef __APPLE__
+		// Opening requires a permission for the file itself, this does not
+		struct statx Status;
+		if (!get_status(AT_FDCWD, native_path(FileName).c_str(), 0, Status))
+			return false;
+
+		get_times(Status, CreationTime, LastAccessTime, LastWriteTime, ChangeTime);
+		return true;
+#else
 		file File;
 		return File.Open(FileName, FILE_READ_ATTRIBUTES, file_share_all, nullptr, OPEN_EXISTING) && File.GetTime(CreationTime, LastAccessTime, LastWriteTime, ChangeTime);
+#endif
 	}
 
 #ifdef _WIN32
@@ -5141,15 +5814,33 @@ WARNING_POP()
 
 	bool create_hard_link(string_view const FileName, string_view const ExistingFileName, SECURITY_ATTRIBUTES* const SecurityAttributes)
 	{
-		return
-			check_security_attributes(SecurityAttributes) &&
-			link(native_path(ExistingFileName).c_str(), native_path(FileName).c_str()) == 0;
+		if (!check_security_attributes(SecurityAttributes))
+			return false;
+
+		const auto From = native_path(ExistingFileName), To = native_path(FileName);
+
+#ifdef __APPLE__
+		if (!check_trailing_slash(From, true) || !check_trailing_slash(To, true))
+			return false;
+
+		// Unlike Linux, link() follows symbolic links
+		return linkat(AT_FDCWD, From.c_str(), AT_FDCWD, To.c_str(), 0) == 0;
+#else
+		return link(From.c_str(), To.c_str()) == 0;
+#endif
 	}
 
 	bool CreateSymbolicLink(string_view const SymlinkFileName, string_view const TargetFileName, DWORD /*Flags*/)
 	{
 		// The target is stored as is. There is no difference between links to files and directories.
-		return symlink(to_native(TargetFileName).c_str(), native_path(SymlinkFileName).c_str()) == 0;
+		const auto Path = native_path(SymlinkFileName);
+
+#ifdef __APPLE__
+		if (!check_trailing_slash(Path, true))
+			return false;
+#endif
+
+		return symlink(to_native(TargetFileName).c_str(), Path.c_str()) == 0;
 	}
 #endif
 
@@ -5749,7 +6440,11 @@ TEST_CASE("fs.posix.copy_file.replace")
 		REQUIRE(mkdir(Dir.native("sub").c_str(), 0700) == 0);
 		REQUIRE(symlink("../file", Dir.native("sub/symlink").c_str()) == 0);
 
+#ifdef __APPLE__
+		const auto HasAttributes = setxattr(Dir.native("file").c_str(), "user.far", "42", 2, 0, 0) == 0;
+#else
 		const auto HasAttributes = setxattr(Dir.native("file").c_str(), "user.far", "42", 2, 0) == 0;
+#endif
 		if (!HasAttributes)
 			REQUIRE(errno == ENOTSUP);
 
@@ -5778,7 +6473,11 @@ TEST_CASE("fs.posix.copy_file.replace")
 		if (HasAttributes)
 		{
 			char Value[2];
+#ifdef __APPLE__
+			REQUIRE(getxattr(Dir.native("file").c_str(), "user.far", Value, std::size(Value), 0, 0) == 2);
+#else
 			REQUIRE(getxattr(Dir.native("file").c_str(), "user.far", Value, std::size(Value)) == 2);
+#endif
 			REQUIRE(std::string_view(Value, std::size(Value)) == "42"sv);
 		}
 
@@ -7005,6 +7704,21 @@ TEST_CASE("fs.posix.mounts.system")
 	REQUIRE(errno == ENOENT);
 
 	// The system knows better
+#ifdef __APPLE__
+	// The volumes behind firmlinks are not visible in the paths, so not for everything
+	for (const auto& i: { L"/"s, L"/dev"s, L"/dev/null"s, L"/System/Volumes/Data"s, L"/System/Volumes/Data/Users"s })
+	{
+		CAPTURE(os::fs::to_native(i));
+
+		struct statfs Status;
+		if (statfs(os::fs::to_native(i).c_str(), &Status) != 0)
+			continue;
+
+		const auto Mount = os::fs::find_mount(Mounts, i);
+		REQUIRE(Mount);
+		REQUIRE(Mount->Path == os::fs::from_native(Status.f_mntonname));
+	}
+#else
 	for (const auto& i: { L"/"s, L"/proc"s, L"/proc/self/fd"s, L"/sys"s, L"/dev"s, L"/dev/pts"s, L"/dev/shm"s, L"/run"s, L"/usr/bin"s, L"/tmp"s, L"/home"s, Real })
 	{
 		CAPTURE(os::fs::to_native(i));
@@ -7018,6 +7732,7 @@ TEST_CASE("fs.posix.mounts.system")
 		REQUIRE(Mount);
 		REQUIRE(Mount->Id == Status.stx_mnt_id);
 	}
+#endif
 }
 
 TEST_CASE("fs.posix.drive_type")
@@ -7046,6 +7761,7 @@ TEST_CASE("fs.posix.drive_type")
 
 TEST_CASE("fs.posix.volume")
 {
+#ifndef __APPLE__
 	REQUIRE(os::fs::unescape_label("My\\x20Disk"sv) == L"My Disk"sv);
 	REQUIRE(os::fs::unescape_label("a\\x2fb\\x5cx20"sv) == L"a/b\\x20"sv);
 	REQUIRE(os::fs::unescape_label("\\xc5\\x82"sv) == L"\x142"sv);
@@ -7054,6 +7770,7 @@ TEST_CASE("fs.posix.volume")
 	REQUIRE(os::fs::unescape_label("\\x2g"sv) == L"\\x2g"sv);
 	REQUIRE(os::fs::unescape_label("\\x00"sv) == L"\\x00"sv);
 	REQUIRE(os::fs::unescape_label({}).empty());
+#endif
 
 	temp_directory const Dir;
 	string Label, FileSystem;
@@ -7683,6 +8400,75 @@ TEST_CASE("fs.posix.replace_file.fallback")
 	}
 }
 
+#ifdef __APPLE__
+TEST_CASE("fs.posix.move.case")
+{
+	temp_directory const Dir;
+	REQUIRE(create(Dir / L"name"sv, "1"));
+	REQUIRE(os::fs::move_file(Dir / L"name"sv, Dir / L"NAME"sv));
+	REQUIRE(names(Dir / L"*"sv) == std::set{ L"NAME"s });
+	REQUIRE(contents(Dir / L"NAME"sv) == "1");
+
+	// Another name of the same file
+	REQUIRE(os::fs::create_hard_link(Dir / L"hard"sv, Dir / L"NAME"sv, nullptr));
+	REQUIRE(!os::fs::move_file(Dir / L"NAME"sv, Dir / L"hard"sv));
+	REQUIRE(errno == EEXIST);
+}
+
+TEST_CASE("fs.posix.trash")
+{
+	temp_directory const Dir;
+
+	// Never the real one
+	const auto Previous = getenv("HOME");
+	const auto PreviousValue = Previous? std::optional<std::string>(Previous) : std::nullopt;
+	REQUIRE(setenv("HOME", Dir.native("home").c_str(), 1) == 0);
+	SCOPE_EXIT
+	{
+		if (PreviousValue)
+			setenv("HOME", PreviousValue->c_str(), 1);
+		else
+			unsetenv("HOME");
+	};
+
+	const auto TrashPath = Dir / L"home/.Trash/"sv;
+
+	for (const auto& Data: { "1"sv, "2"sv })
+	{
+		REQUIRE(create(Dir / L"a b.txt"sv, Data));
+		REQUIRE(os::fs::move_to_recycle_bin(Dir / L"a b.txt"sv));
+		REQUIRE(!os::fs::exists(Dir / L"a b.txt"sv));
+	}
+
+	REQUIRE(contents(TrashPath + L"a b.txt"sv) == "1");
+	REQUIRE(contents(TrashPath + L"a b 2.txt"sv) == "2");
+
+	struct stat Status;
+	REQUIRE(stat(Dir.native("home/.Trash").c_str(), &Status) == 0);
+	REQUIRE((Status.st_mode & 07777) == 0700u);
+
+	// The link, not the target
+	REQUIRE(mkdir(Dir.native("directory").c_str(), 0700) == 0);
+	REQUIRE(symlink(Dir.native("directory").c_str(), Dir.native("link").c_str()) == 0);
+	REQUIRE(os::fs::move_to_recycle_bin(Dir / L"link"sv));
+	REQUIRE(std::filesystem::is_symlink(Dir.native("home/.Trash/link")));
+	REQUIRE(os::fs::is_directory(Dir / L"directory"sv));
+
+	// The trash cannot be moved to itself, nor anything from it
+	string RealDir;
+	REQUIRE(os::fs::get_real_path(Dir.path(), RealDir));
+	const os::fs::trash_directory Trash{ os::fs::to_native(RealDir) + "/home/.Trash", {} };
+	for (const auto& i: { TrashPath + L"a b.txt"sv, Dir / L"home/.Trash"sv, Dir / L"home"sv })
+	{
+		os::fs::trash_object Object;
+		REQUIRE(os::fs::get_trash_object(i, Object));
+		REQUIRE(!os::fs::is_trash_usable(Object, Trash));
+	}
+
+	REQUIRE(!os::fs::move_to_recycle_bin(Dir / L"missing"sv));
+	REQUIRE(errno == ENOENT);
+}
+#else
 TEST_CASE("fs.posix.trash")
 {
 	temp_directory const Dir;
@@ -7768,5 +8554,6 @@ TEST_CASE("fs.posix.trash")
 	REQUIRE(!os::fs::move_to_trash(Object, { Top + "/.Trash-2", Top }));
 	REQUIRE(contents(Dir / L"top/file"sv) == "5");
 }
+#endif
 #endif
 #endif

@@ -160,7 +160,16 @@ int main(int, char** Argv)
 	};
 	Functions.qsort = [](void* Data, size_t Count, size_t Size, int (*Compare)(const void*, const void*, void*), void* UserData)
 	{
+#ifdef __APPLE__
+		struct context { decltype(Compare) Function; void* Data; } Context{ Compare, UserData };
+		qsort_r(Data, Count, Size, &Context, [](void* Opaque, const void* Left, const void* Right)
+		{
+			const auto& Value = *static_cast<context*>(Opaque);
+			return Value.Function(Left, Right, Value.Data);
+		});
+#else
 		qsort_r(Data, Count, Size, Compare, UserData);
+#endif
 	};
 	PluginStartupInfo Info{ sizeof(Info) };
 	Info.FSF = &Functions;
