@@ -59,6 +59,10 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // External:
 #include "format.hpp"
 
+#if defined(__APPLE__) && defined(__aarch64__)
+#include "keybar.macos.hpp"
+#endif
+
 //----------------------------------------------------------------------------
 
 KeyBar::KeyBar(window_ptr Owner):
@@ -68,6 +72,9 @@ KeyBar::KeyBar(window_ptr Owner):
 
 void KeyBar::DisplayObject()
 {
+#if defined(__APPLE__) && defined(__aarch64__)
+	macos_keybar::publish(Items);
+#endif
 	GotoXY(m_Where.left, m_Where.top);
 	AltState = IntKeyState.AltPressed();
 	CtrlState = IntKeyState.CtrlPressed();

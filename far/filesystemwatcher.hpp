@@ -64,6 +64,9 @@ private:
 	void read_async();
 	bool get_result() const;
 	void callback_notify();
+#elif defined(__APPLE__)
+	struct mac_watch;
+	void process(std::unique_ptr<mac_watch> Watch);
 #else
 	void process(os::handle Handle);
 #endif

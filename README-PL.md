@@ -37,7 +37,7 @@ Nie wszystko, co działa w Windows, jest dostępne: przeniesiono na przykład 10
 
 
 ### macOS (wersja eksperymentalna)
-Natywna wersja terminalowa dla Apple Silicon (ARM64). macOS x64 nie jest jeszcze obsługiwany. Wymaga Xcode / Command Line Tools z Apple Clang 21 i obsługą C++23, Pythona 3.9+ oraz pakietów Homebrew `icu4c` i `gawk`.
+Natywna wersja terminalowa dla Apple Silicon (ARM64). Obsługiwany jest wyłącznie natywny macOS ARM64. Maki z procesorem Intel nie są obsługiwane i nie ma planów ich obsługi. Wymaga Xcode / Command Line Tools z Apple Clang 21 i obsługą C++23, Pythona 3.9+ oraz pakietów Homebrew `icu4c` i `gawk`.
 
 Uruchom te polecenia z katalogu głównego repozytorium.
 
@@ -47,8 +47,12 @@ python3 plugins/build-mac.py
 ./mac-build/Far -s mac-build/profile mac-build/profile
 ```
 
-Drugie polecenie buduje i sprawdza 10 przeniesionych wtyczek. Aby używać skrótów z Alt, ustaw w terminalu wysyłanie Option jako Esc. Zobacz [wymagania, opcje terminala, stan testów i ograniczenia](far/README.macos-PL.md).
+Drugie polecenie buduje i sprawdza 11 przeniesionych wtyczek, w tym FARCmds. Pięć zestawów testów funkcjonalnych przechodzi na Macu. Aby używać skrótów z Alt, ustaw w terminalu wysyłanie Option jako Esc. Zobacz [wymagania, opcje terminala, stan testów i ograniczenia](far/README.macos-PL.md).
 
+
+Opcjonalną natywną aplikację `Far.app` buduje się przez `./macos/build.sh` z lokalną kopią SwiftTerm zgodnie z [instrukcją budowania aplikacji](macos/README.md). Jej `NSTouchBar` wyświetla rzeczywiste etykiety paska klawiszy Fara dla wszystkich ośmiu grup modyfikatorów Ctrl, Alt i Shift. Terminal.app może wyświetlać standardowe F1–F12 po zmianie ustawienia systemowego macOS, ale nie własne etykiety Fara.
+
+Zweryfikowano obsługę atrybutu ukrycia Findera (`UF_HIDDEN`) przez Ctrl+A oraz aktualizacje FSEvents po zmianie zawartości istniejącego pliku. Pliki z kropką na początku nazwy pozostają ukryte. Kosz korzysta z natywnego mostka `NSFileManager`. Nie potwierdzono pomyślnego działania funkcji **Put Back** w Finderze.
 
 #### Forum wsparcia (po angielsku i rosyjsku)
 https://enforum.farmanager.com/<br/>

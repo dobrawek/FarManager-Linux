@@ -4,6 +4,7 @@
 #include "Lang.hpp"
 #include "guid.hpp"
 
+#ifdef _WIN32
 static wchar_t* getCurrDir(bool winApi)
 {
 	wchar_t *CurDir=nullptr;
@@ -527,6 +528,10 @@ static wchar_t *loadFile(const wchar_t *fn, DWORD maxSize, BOOL outputtofile, si
 
 
 // [stream][mode][|path|]command
+#else
+#include "posix_commands.hpp"
+#endif
+
 // Default:
 // 	ShowCmdOutput <- Opt.ShowCmdOutput
 //	stream        <- Opt.CatchMode
@@ -626,7 +631,13 @@ wchar_t* __proc_Load(int outputtofile,wchar_t *pCmd)
 		wchar_t *temp=ExpandEnv(Ptr,nullptr);
 		if (temp)
 		{
+#ifdef _WIN32
 			PsInfo.PluginsControl(INVALID_HANDLE_VALUE,PCTL_LOADPLUGIN,PLT_PATH,temp);
+#else
+			auto full = farcmds::path(temp);
+			if (!PsInfo.PluginsControl(INVALID_HANDLE_VALUE,PCTL_LOADPLUGIN,PLT_PATH,full.data()))
+				farcmds::error(L"Cannot load plugin");
+#endif
 			delete[] temp;
 		}
 
@@ -665,7 +676,12 @@ wchar_t* __proc_Unload(int outputtofile,wchar_t *pCmd)
 
 			if(hPlugin)
 			{
+#ifdef _WIN32
 				PsInfo.PluginsControl(hPlugin,PCTL_UNLOADPLUGIN,0,nullptr);
+#else
+				if (!PsInfo.PluginsControl(hPlugin,PCTL_UNLOADPLUGIN,0,nullptr))
+					farcmds::error(L"Cannot unload plugin");
+#endif
 			}
 		}
 		else
@@ -674,9 +690,21 @@ wchar_t* __proc_Unload(int outputtofile,wchar_t *pCmd)
 			wchar_t *temp=ExpandEnv(Ptr,nullptr);
 			if (temp)
 			{
+#ifndef _WIN32
+				auto full = farcmds::path(temp);
+				delete[] temp;
+				temp = farcmds::copy(full);
+#endif
 				HANDLE hPlugin = reinterpret_cast<HANDLE>(PsInfo.PluginsControl(INVALID_HANDLE_VALUE,PCTL_FINDPLUGIN,PFM_MODULENAME,temp));
 				if(hPlugin)
-					PsInfo.PluginsControl(hPlugin,PCTL_UNLOADPLUGIN,0,nullptr);
+				{
+#ifdef _WIN32
+				PsInfo.PluginsControl(hPlugin,PCTL_UNLOADPLUGIN,0,nullptr);
+#else
+				if (!PsInfo.PluginsControl(hPlugin,PCTL_UNLOADPLUGIN,0,nullptr))
+					farcmds::error(L"Cannot unload plugin");
+#endif
+				}
 
 				delete[] temp;
 			}
@@ -697,7 +725,11 @@ wchar_t* __proc_Goto(int outputtofile,wchar_t *pCmd)
 	wchar_t *Ptr=nullptr;
 
 	if (outputtofile)
+#ifdef _WIN32
 		Ptr=GetShellLinkPath(pCmd);
+#else
+		Ptr=GetShellLinkPath(farcmds::path(pCmd).c_str());
+#endif
 	if (!Ptr)
 		Ptr=__getContent(outputtofile,pCmd);
 
@@ -716,6 +748,14 @@ wchar_t* __proc_Goto(int outputtofile,wchar_t *pCmd)
 		}
 	}
 
+#ifndef _WIN32
+	if (Ptr)
+	{
+		auto full = farcmds::path(Ptr);
+		delete[] Ptr;
+		Ptr = farcmds::copy(full);
+	}
+#endif
 	return Ptr;
 }
 
@@ -725,6 +765,9 @@ whereis:<path
 */
 wchar_t* __proc_WhereIs(int outputtofile,wchar_t *pCmd,bool Dir)
 {
+#ifndef _WIN32
+	return farcmds::whereis(outputtofile, pCmd, Dir);
+#else
 	wchar_t *DestPath=nullptr;
 	wchar_t *Ptr=__getContent(outputtofile,pCmd);
 
@@ -887,10 +930,14 @@ wchar_t* __proc_WhereIs(int outputtofile,wchar_t *pCmd,bool Dir)
 	delete[] temp;
 
 	return Ptr;
+#endif
 }
 
-bool __proc_Link(int /*outputtofile*/,wchar_t *pCmd)
+bool __proc_Link(int outputtofile,wchar_t *pCmd)
 {
+#ifndef _WIN32
+	return !outputtofile && farcmds::make_link(pCmd);
+#else
 	bool Ret=false;
 	bool NeedSymLink=false;
 	MKLINK_FLAGS LinkFlags=MLF_NONE;
@@ -1003,6 +1050,7 @@ bool __proc_Link(int /*outputtofile*/,wchar_t *pCmd)
 	}
 
 	return Ret;
+#endif
 }
 
 static wchar_t *GetEditParam(wchar_t *farcmd, int &StartLine, int &StartChar, bool &BracketsOk)
@@ -1055,10 +1103,17 @@ wchar_t* OpenFromCommandLine(const wchar_t *_farcmd)
 	const wchar_t *PrefHlp=L"Contents";
 	BOOL showhelp=TRUE;
 
+#ifdef _WIN32
 	static wchar_t farcmdbuf[8192 - MAX_PATH];
+#else
+	std::vector<wchar_t> storage(_farcmd, _farcmd + wcslen(_farcmd) + 1);
+	auto farcmdbuf = storage.data();
+#endif
 
 	wchar_t *farcmd=farcmdbuf;
+#ifdef _WIN32
 	lstrcpyn(farcmdbuf, _farcmd, ARRAYSIZE(farcmdbuf));
+#endif
 	FSF.RTrim(farcmdbuf);
 
 	if (lstrlen(farcmd) > 3)
@@ -1102,7 +1157,11 @@ wchar_t* OpenFromCommandLine(const wchar_t *_farcmd)
 			{
 				int lenPref=lstrlen(Pref[I].Name);
 
+#ifdef _WIN32
 				if (!_memicmp(farcmd,Pref[I].Name,lenPref))
+#else
+				if (!FSF.LStrnicmp(farcmd,Pref[I].Name,lenPref) && farcmd[lenPref] == L':')
+#endif
 				{
 					farcmd+=lenPref;
 					if (*farcmd == L':')
@@ -1141,7 +1200,16 @@ wchar_t* OpenFromCommandLine(const wchar_t *_farcmd)
 			{
 				// file<command
 				// ^farcmd
+#ifdef _WIN32
 				pCmd = wcschr(farcmd,L'<');
+#else
+				bool quoted = false;
+				for (auto p = farcmd; *p; ++p)
+				{
+					if (*p == L'"') quoted = !quoted;
+					if (*p == L'<' && !quoted) { pCmd = p; break; }
+				}
+#endif
 				if (pCmd)
 				{
 					// file<command
@@ -1177,6 +1245,9 @@ wchar_t* OpenFromCommandLine(const wchar_t *_farcmd)
 				//SM object
 				//^farcmd
 				outputtofile=1;
+#ifndef _WIN32
+				if (PrefIdx == prefView || PrefIdx == prefEdit || PrefIdx == prefClip || PrefIdx == prefRun)
+#endif
 				GetStreamAndMode(pCmd, ShowCmdOutput, CatchMode);
 				//object
 				//^farcmd
@@ -1249,6 +1320,10 @@ wchar_t* OpenFromCommandLine(const wchar_t *_farcmd)
 						}
 						default:
 						{
+#ifndef _WIN32
+							farcmds::execute(PrefIdx == prefView ? 0 : PrefIdx == prefEdit ? 1 : PrefIdx == prefClip ? 2 : 3,
+								pCmd, outputtofile, runFile, CatchMode, ShowCmdOutput, StartLine, StartChar);
+#else
 							//HANDLE hScreen = INVALID_HANDLE_VALUE;
 
 							if (outputtofile)
@@ -1686,6 +1761,7 @@ wchar_t* OpenFromCommandLine(const wchar_t *_farcmd)
 							}
 
 							delete[] temp;
+#endif
 						} // default:
 
 					} // </switch (PrefIdx)>

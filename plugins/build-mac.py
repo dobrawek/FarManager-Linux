@@ -134,6 +134,11 @@ def main():
     if not match:
         raise RuntimeError("Cannot find READY in makefile_all_gcc_linux")
     folders = match.group(1).split()
+    if "farcmds" not in folders:
+        folders.append("farcmds")
+    for folder in ("compare", "filecase", "hlfviewer", "tmppanel", "farcmds"):
+        if folder not in folders or not (PLUGINS / folder / "posix_test.cpp").is_file():
+            raise RuntimeError(f"{folder}: functional tests are required")
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(build_plugin, folder, compiler, sdk) for folder in folders]
         errors = []

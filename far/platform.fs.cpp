@@ -81,6 +81,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <sys/statvfs.h>
 #include <sys/xattr.h>
 #ifdef __APPLE__
+#include "platform.fs.macos.hpp"
 #include <libproc.h>
 #include <limits.h>
 #include <stdio.h>
@@ -632,7 +633,11 @@ namespace os::fs
 		if (!S_ISLNK(Status.stx_mode) && !(Status.stx_mode & (S_IWUSR | S_IWGRP | S_IWOTH)))
 			Result |= FILE_ATTRIBUTE_READONLY;
 
-		if (is_hidden_name(Name))
+		if (is_hidden_name(Name)
+#ifdef __APPLE__
+			|| (Status.stx_flags & UF_HIDDEN)
+#endif
+		)
 			Result |= FILE_ATTRIBUTE_HIDDEN;
 
 		return Result? Result : FILE_ATTRIBUTE_NORMAL;
@@ -5074,6 +5079,17 @@ WARNING_POP()
 
 	static bool get_trash_object(string_view const Object, trash_object& Result)
 	{
+#ifdef __APPLE__
+		// Reject ambiguous destructive paths before removing trailing separators.
+		const auto Native = native_path(Object);
+		if (Native.empty() || Native.find('\0') != Native.npos)
+		{
+			errno = EINVAL;
+			return false;
+		}
+		if (!check_trailing_slash(Native, false))
+			return false;
+#endif
 		const auto [Directory, Name] = split_native(to_native(without_trailing_slashes(full_path(Object))));
 
 		if (Name.empty() || Name == "." || Name == "..")
@@ -5094,6 +5110,7 @@ WARNING_POP()
 		return true;
 	}
 
+#ifndef __APPLE__
 	static bool is_inside(std::string_view const Path, std::string_view const Directory)
 	{
 		return Path.starts_with(Directory) && (Directory.ends_with('/') || Path.size() == Directory.size() || Path[Directory.size()] == '/');
@@ -5139,16 +5156,11 @@ WARNING_POP()
 			return Value && *Value == '/'? std::string(Value) : std::string{};
 		};
 
-#ifdef __APPLE__
-		if (const auto Home = get("HOME"); !Home.empty())
-			return Home + "/.Trash";
-#else
 		if (const auto Data = get("XDG_DATA_HOME"); !Data.empty())
 			return Data + "/Trash";
 
 		if (const auto Home = get("HOME"); !Home.empty())
 			return Home + "/.local/share/Trash";
-#endif
 
 		return {};
 	}
@@ -5156,15 +5168,6 @@ WARNING_POP()
 	// Objects are only renamed, never copied, so it must be the same mount
 	static std::vector<trash_directory> find_trash(trash_object const& Object)
 	{
-#ifdef __APPLE__
-		mount ObjectMount;
-		if (!get_mount(from_native(Object.Directory), ObjectMount))
-			return {};
-
-		const auto Mount = &ObjectMount;
-		// There are no bind mounts, so comparing the devices in is_trash_usable is enough
-		const auto is_same_mount = [](string_view){ return true; };
-#else
 		std::vector<mount> Mounts;
 		if (!get_mounts(Mounts))
 			return {};
@@ -5174,7 +5177,6 @@ WARNING_POP()
 			return {};
 
 		const auto is_same_mount = [&](string_view const Path){ return find_mount(Mounts, Path) == Mount; };
-#endif
 
 		std::vector<trash_directory> Result;
 
@@ -5194,16 +5196,10 @@ WARNING_POP()
 		const auto Prefix = Top.ends_with('/')? Top : Top + '/';
 		const auto User = std::to_string(geteuid());
 
-#ifdef __APPLE__
-		// Created by the system
-		if (is_shared_trash(Prefix + ".Trashes"))
-			Result.push_back({ Prefix + ".Trashes/" + User, Top });
-#else
 		if (is_shared_trash(Prefix + ".Trash"))
 			Result.push_back({ Prefix + ".Trash/" + User, Top });
 
 		Result.push_back({ Prefix + ".Trash-" + User, Top });
-#endif
 
 		return Result;
 	}
@@ -5233,11 +5229,8 @@ WARNING_POP()
 				return false;
 		}
 
-#ifdef __APPLE__
-		for (const auto& i: { "" })
-#else
 		for (const auto& i: { "", "/info", "/files" })
-#endif
+
 		{
 			const auto Directory = Path + i;
 			if (mkdir(Directory.c_str(), 0700) != 0 && errno != EEXIST)
@@ -5262,53 +5255,6 @@ WARNING_POP()
 		Name.resize(Size);
 	}
 
-#ifdef __APPLE__
-	// Only the objects themselves. Where they were is known only to Finder, so it cannot put them back.
-	static bool move_to_trash(trash_object const& Object, trash_directory const& Trash)
-	{
-		if (is_inside(Object.path(), Trash.Path))
-		{
-			errno = ENOTSUP;
-			return false;
-		}
-
-		if (!create_trash_directories(Trash.Path))
-			return false;
-
-		// "name.ext", "name 2.ext" etc.
-		const auto DotPos = Object.Name.rfind('.');
-		const auto StemSize = DotPos == Object.Name.npos || !DotPos? Object.Name.size() : DotPos;
-		const auto Extension = Object.Name.substr(StemSize);
-
-		for (unsigned Number = 1; Number; ++Number)
-		{
-			auto Name = Object.Name;
-
-			if (Number != 1)
-			{
-				const auto Suffix = ' ' + std::to_string(Number) + Extension;
-				if (Suffix.size() >= NAME_MAX)
-				{
-					errno = ENAMETOOLONG;
-					return false;
-				}
-
-				Name.resize(StemSize);
-				limit_name_size(Name, NAME_MAX - Suffix.size());
-				Name += Suffix;
-			}
-
-			if (rename_no_replace(Object.path().c_str(), (Trash.Path + '/' + Name).c_str()) == 0)
-				return true;
-
-			if (errno != EEXIST)
-				return false;
-		}
-
-		errno = EEXIST;
-		return false;
-	}
-#else
 	static std::string encode_trash_path(std::string_view const Path)
 	{
 		std::string Result;
@@ -5399,6 +5345,9 @@ WARNING_POP()
 		if (!get_trash_object(Object, TrashObject))
 			return false;
 
+#ifdef __APPLE__
+		return macos::trash(TrashObject.path());
+#else
 		for (const auto& i: find_trash(TrashObject))
 		{
 			if (is_trash_usable(TrashObject, i))
@@ -5407,6 +5356,7 @@ WARNING_POP()
 
 		errno = ENOTSUP;
 		return false;
+#endif
 	}
 
 	attributes get_file_attributes(string_view const FileName)
@@ -5426,35 +5376,65 @@ WARNING_POP()
 		const auto Path = full_path(FileName);
 		const auto NativePath = to_native(Path);
 
+#ifdef __APPLE__
+		if (NativePath.empty() || NativePath.find('\0') != NativePath.npos)
+		{
+			errno = EINVAL;
+			return false;
+		}
+		if (!check_trailing_slash(NativePath, false))
+			return false;
+#endif
+
 		struct statx Status;
 		if (!get_link_status(NativePath, Status))
 			return false;
 
+#ifdef __APPLE__
+		// A no-follow descriptor pins the object while preserving unrelated BSD flags.
+		detail::file_descriptor Descriptor(open(NativePath.c_str(), O_EVTONLY | O_SYMLINK | O_CLOEXEC));
+		if (!Descriptor)
+			return false;
+		struct stat NativeStatus;
+		if (fstat(Descriptor.native_handle(), &NativeStatus) != 0)
+			return false;
+		from_stat(NativeStatus, Status);
+#endif
+
 		const auto Current = get_attributes(AT_FDCWD, NativePath.c_str(), name_part(Path), Status);
 
-		// Only FILE_ATTRIBUTE_READONLY can be changed.
-		// The others are either a part of the name or type and stay as is, or do not exist and cannot be set.
-		if (Attributes & ~(Current | FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_NORMAL))
+		constexpr auto Mutable = FILE_ATTRIBUTE_READONLY
+#ifdef __APPLE__
+			| FILE_ATTRIBUTE_HIDDEN
+#endif
+			;
+		if (Attributes & ~(Current | Mutable | FILE_ATTRIBUTE_NORMAL))
 		{
 			errno = ENOTSUP;
 			return false;
 		}
 
+#ifdef __APPLE__
+		if (S_ISLNK(NativeStatus.st_mode) && ((Attributes ^ Current) & FILE_ATTRIBUTE_READONLY))
+		{
+			errno = ENOTSUP;
+			return false;
+		}
+		// Dot names remain hidden even after UF_HIDDEN is cleared; never rename them.
+		const auto Flags = Attributes & FILE_ATTRIBUTE_HIDDEN? NativeStatus.st_flags | UF_HIDDEN : NativeStatus.st_flags & ~UF_HIDDEN;
+		if (Flags != NativeStatus.st_flags && fchflags(Descriptor.native_handle(), Flags) != 0)
+			return false;
+#endif
 		if (!((Attributes ^ Current) & FILE_ATTRIBUTE_READONLY))
 			return true;
 
-#ifdef __APPLE__
-		// Links do have their own permissions there, but see get_attributes
-		if (S_ISLNK(Status.stx_mode))
-		{
-			errno = ENOTSUP;
-			return false;
-		}
-#endif
-
 		const mode_t Mode = Status.stx_mode & 07777;
 		const mode_t NewMode = Attributes & FILE_ATTRIBUTE_READONLY? Mode & ~(S_IWUSR | S_IWGRP | S_IWOTH) : Mode | S_IWUSR;
+#ifdef __APPLE__
+		return fchmod(Descriptor.native_handle(), NewMode) == 0;
+#else
 		return fchmodat(AT_FDCWD, NativePath.c_str(), NewMode, AT_SYMLINK_NOFOLLOW) == 0;
+#endif
 	}
 
 	bool GetTempPath(string& strBuffer)
@@ -6591,8 +6571,13 @@ TEST_CASE("fs.posix.attributes")
 	// Unsupported attributes are not silently ignored
 	REQUIRE(!os::fs::set_file_attributes(File, FILE_ATTRIBUTE_SYSTEM));
 	REQUIRE(errno == ENOTSUP);
+#ifdef __APPLE__
+	REQUIRE(os::fs::set_file_attributes(File, FILE_ATTRIBUTE_HIDDEN));
+	REQUIRE(os::fs::get_file_attributes(File) == FILE_ATTRIBUTE_HIDDEN);
+#else
 	REQUIRE(!os::fs::set_file_attributes(File, FILE_ATTRIBUTE_HIDDEN));
 	REQUIRE(os::fs::get_file_attributes(File) == FILE_ATTRIBUTE_READONLY);
+#endif
 
 	REQUIRE(os::fs::set_file_attributes(File, FILE_ATTRIBUTE_NORMAL));
 	REQUIRE(os::fs::get_file_attributes(File) == FILE_ATTRIBUTE_NORMAL);
@@ -8415,59 +8400,60 @@ TEST_CASE("fs.posix.move.case")
 	REQUIRE(errno == EEXIST);
 }
 
-TEST_CASE("fs.posix.trash")
+TEST_CASE("fs.macos.hidden")
 {
 	temp_directory const Dir;
-
-	// Never the real one
-	const auto Previous = getenv("HOME");
-	const auto PreviousValue = Previous? std::optional<std::string>(Previous) : std::nullopt;
-	REQUIRE(setenv("HOME", Dir.native("home").c_str(), 1) == 0);
-	SCOPE_EXIT
+	REQUIRE(create(Dir / L"file"sv));
+	REQUIRE(create(Dir / L".dot"sv));
+	REQUIRE(os::fs::create_directory(Dir / L"directory"sv));
+	REQUIRE(symlink("file", Dir.native("link").c_str()) == 0);
+	REQUIRE(symlink("missing", Dir.native("dangling").c_str()) == 0);
+	for (const auto Name: { "file", ".dot", "directory", "link", "dangling" })
 	{
-		if (PreviousValue)
-			setenv("HOME", PreviousValue->c_str(), 1);
-		else
-			unsetenv("HOME");
-	};
-
-	const auto TrashPath = Dir / L"home/.Trash/"sv;
-
-	for (const auto& Data: { "1"sv, "2"sv })
-	{
-		REQUIRE(create(Dir / L"a b.txt"sv, Data));
-		REQUIRE(os::fs::move_to_recycle_bin(Dir / L"a b.txt"sv));
-		REQUIRE(!os::fs::exists(Dir / L"a b.txt"sv));
+		const auto Path = Dir / os::fs::from_native(Name);
+		const auto Native = Dir.native(Name);
+		struct stat Before, After;
+		REQUIRE(lstat(Native.c_str(), &Before) == 0);
+		REQUIRE(lchflags(Native.c_str(), Before.st_flags | UF_NODUMP) == 0);
+		const auto Attributes = os::fs::get_file_attributes(Path);
+		REQUIRE(os::fs::set_file_attributes(Path, Attributes | FILE_ATTRIBUTE_HIDDEN));
+		REQUIRE(os::fs::get_file_attributes(Path) & FILE_ATTRIBUTE_HIDDEN);
+		os::fs::find_data Data;
+		REQUIRE(os::fs::get_find_data(Path, Data));
+		REQUIRE(Data.Attributes & FILE_ATTRIBUTE_HIDDEN);
+		bool Found = false;
+		for (const auto& Entry: os::fs::enum_files(Dir / L"*"sv))
+			if (Entry.FileName == os::fs::from_native(Name))
+			{
+				Found = true;
+				REQUIRE(Entry.Attributes & FILE_ATTRIBUTE_HIDDEN);
+			}
+		REQUIRE(Found);
+		REQUIRE(os::fs::set_file_attributes(Path, Attributes & ~FILE_ATTRIBUTE_HIDDEN));
+		REQUIRE(lstat(Native.c_str(), &After) == 0);
+		REQUIRE(After.st_flags == (Before.st_flags | UF_NODUMP));
+		REQUIRE(!!(os::fs::get_file_attributes(Path) & FILE_ATTRIBUTE_HIDDEN) == (Name == ".dot"sv));
+		REQUIRE(lchflags(Native.c_str(), Before.st_flags) == 0);
 	}
+}
 
-	REQUIRE(contents(TrashPath + L"a b.txt"sv) == "1");
-	REQUIRE(contents(TrashPath + L"a b 2.txt"sv) == "2");
-
-	struct stat Status;
-	REQUIRE(stat(Dir.native("home/.Trash").c_str(), &Status) == 0);
-	REQUIRE((Status.st_mode & 07777) == 0700u);
-
-	// The link, not the target
-	REQUIRE(mkdir(Dir.native("directory").c_str(), 0700) == 0);
-	REQUIRE(symlink(Dir.native("directory").c_str(), Dir.native("link").c_str()) == 0);
-	REQUIRE(os::fs::move_to_recycle_bin(Dir / L"link"sv));
-	REQUIRE(std::filesystem::is_symlink(Dir.native("home/.Trash/link")));
-	REQUIRE(os::fs::is_directory(Dir / L"directory"sv));
-
-	// The trash cannot be moved to itself, nor anything from it
-	string RealDir;
-	REQUIRE(os::fs::get_real_path(Dir.path(), RealDir));
-	const os::fs::trash_directory Trash{ os::fs::to_native(RealDir) + "/home/.Trash", {} };
-	for (const auto& i: { TrashPath + L"a b.txt"sv, Dir / L"home/.Trash"sv, Dir / L"home"sv })
-	{
-		os::fs::trash_object Object;
-		REQUIRE(os::fs::get_trash_object(i, Object));
-		REQUIRE(!os::fs::is_trash_usable(Object, Trash));
-	}
-
-	REQUIRE(!os::fs::move_to_recycle_bin(Dir / L"missing"sv));
+TEST_CASE("fs.macos.trash.paths")
+{
+	temp_directory const Dir;
+	REQUIRE(create(Dir / L"file"sv));
+	REQUIRE(symlink("file", Dir.native("link").c_str()) == 0);
+	os::fs::trash_object Object;
+	REQUIRE(os::fs::get_trash_object(Dir / L"link"sv, Object));
+	REQUIRE(Object.Name == "link");
+	REQUIRE(!os::fs::get_trash_object(Dir / L"link/"sv, Object));
+	REQUIRE(errno == ENOTDIR);
+	REQUIRE(!os::fs::get_trash_object(Dir / L"."sv, Object));
+	REQUIRE(!os::fs::get_trash_object(L"/"sv, Object));
+	REQUIRE(!os::fs::get_trash_object(L""sv, Object));
+	REQUIRE(!os::fs::get_trash_object(Dir / L"missing"sv, Object));
 	REQUIRE(errno == ENOENT);
 }
+
 #else
 TEST_CASE("fs.posix.trash")
 {

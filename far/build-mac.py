@@ -100,7 +100,7 @@ with progress.open('a') as f:
                 if 'error:' in line: f.write(line + '\n')
 if not all(results): sys.exit(1)
 if sys.argv[1:]: sys.exit(0)
-args = ['/usr/bin/clang++', '-arch', 'arm64', '-stdlib=libc++', '-o', out / 'Far'] + [obj / (Path(s).stem + '.o') for s in sources + ['sqlite.c']] + ['-L/opt/homebrew/opt/icu4c/lib', '-licui18n', '-licuuc', '-licudata', '-liconv', '-framework', 'AppKit', '-framework', 'IOKit', '-framework', 'ApplicationServices']
+args = ['/usr/bin/clang++', '-arch', 'arm64', '-stdlib=libc++', '-o', out / 'Far'] + [obj / (Path(s).stem + '.o') for s in sources + ['sqlite.c']] + ['-L/opt/homebrew/opt/icu4c/lib', '-licui18n', '-licuuc', '-licudata', '-liconv', '-framework', 'AppKit', '-framework', 'IOKit', '-framework', 'ApplicationServices', '-framework', 'CoreServices']
 r = run(args, out / 'link.log')
 with progress.open('a') as f:
     f.write(f'Link result: {r.returncode}; diagnostics: {out / "link.log"}\n')

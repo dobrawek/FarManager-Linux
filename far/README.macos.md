@@ -2,7 +2,7 @@
 
 [Polski](README.macos-PL.md)
 
-**Experimental.** Builds the original Far sources as a native terminal program on Apple Silicon (ARM64). macOS x64 is not supported yet. Windows and Linux build files are unchanged.
+**Experimental.** Builds the original Far sources as a native terminal program on Apple Silicon (ARM64). Only native ARM64 macOS is supported. Intel Macs are unsupported and there are no Intel plans. Windows and Linux build files are unchanged.
 
 ### Requirements and build
 
@@ -32,19 +32,28 @@ python3 far/build-mac.py main.cpp locale.cpp
 
 Use an interactive UTF-8 terminal. `-h` prints help. `-s <profile> [<localprofile>]` selects configuration directories (the example keeps both under `mac-build/`). `-e <file>` opens the editor, `-v <file>` opens the viewer, and `-ro` uses read-only configuration. `-p<path>` selects a plugin directory. Normally Far finds `Plugins` next to the executable.
 
-Configure the terminal to send Option as Esc (an Esc prefix) for Alt+F1, Alt+F2 and Alt+letter. Function keys must reach the terminal. Use Fn if macOS assigns them to system actions. Modifier reporting depends on the terminal. The key bar can follow held Ctrl, Alt and Shift only with kitty keyboard protocol press/release reports. The PTY checks below do not establish compatibility with every terminal.
+Configure the terminal to send Option as Esc (an Esc prefix) for Alt+F1, Alt+F2 and Alt+letter. Function keys must reach the terminal. Use Fn if macOS assigns them to system actions. Modifier reporting depends on the terminal. The key bar can follow held Ctrl, Alt and Shift in an external terminal with kitty keyboard protocol press/release reports. The PTY checks below do not establish compatibility with every terminal.
+
+Terminal.app can show standard F1–F12 on the Touch Bar through the macOS system setting for function keys. It does not display Far's custom keybar captions.
+
+### Optional Far.app
+
+The optional AppKit application hosts the original Far executable through SwiftTerm. It requires native ARM64 macOS 13+, Swift 6.2+, and a local SwiftTerm 1.99.8 checkout at `mac-build/vendor/SwiftTerm` pinned to commit `4f6daccd1c63da27deac354d112472d3299627a1`. Follow [the app build instructions](../macos/README.md), including dependency preparation, then run `./macos/build.sh` from the repository root to produce `mac-build/Far.app`. SwiftPM may need network access for transitive dependencies on the first build.
+
+Its native `NSTouchBar` shows F1–F12 with real localized Far keybar titles for eight modifier groups. These are plain, Shift, Alt, Shift+Alt, Ctrl, Ctrl+Shift, Ctrl+Alt and Ctrl+Alt+Shift. Option maps to Alt. Command is not a Far modifier. No Touch Bar hardware is required for the terminal window. Physical layout and modifier tracking still need hardware or simulator checks as described in the app documentation.
 
 ### Verified status
 
 On the development ARM64 Mac, all 147 translation units compiled and Far linked. An isolated PTY check covered `Far -h`, both panels, F5 copying of a Polish UTF-8 file, Alt+F1 / Alt+F2, Alt+letter, opening Compare from F11, and exit through F10. Opening Compare in Far is not an end-to-end comparison test.
 
-All 10 ported plugins passed independent build and load checks. Functional suites passed for Compare, FileCase, HlfViewer and TmpPanel, with filesystem-dependent skips where applicable. These are separate from the Far PTY checks, not full interactive validation of all plugins. See [plugin build and verification details](../plugins/README.mac.md).
+All 11 ported plugins, including FARCmds, passed independent build and load checks. Five functional suites passed on Mac for Compare, FileCase, HlfViewer, TmpPanel and FARCmds, with filesystem-dependent skips where applicable. These are separate from the Far PTY checks, not full interactive validation of all plugins. See [plugin build and verification details](../plugins/README.mac.md).
+
+Ctrl+A Finder Hidden handling using `UF_HIDDEN` is verified. Hidden status includes both the Finder flag and a leading dot. Clearing the flag does not rename a dotfile or make it visible. FSEvents panel updates for changes to existing files in place are also verified.
+
+Trash uses the native `NSFileManager` bridge. Finder **Put Back** has not been successfully verified, so restoration through Finder is not established.
 
 ### Limitations
 
-- Only 10 of 16 plugins are ported. `arclite`, `luamacro`, `network`, `proclist`, `farcmds` and `emenu` are unavailable.
-- The directory watcher detects membership changes (creation, deletion and renaming), not changes to existing files' contents. Refresh the panel manually with Ctrl+R when needed.
-- Hidden files are identified by a leading dot, not Finder hidden flags.
-- Far's trash does not record Finder restoration metadata. Finder's **Put Back** is unavailable for items trashed by Far.
+- 11 of 16 plugins are ported. `arclite`, `luamacro`, `network`, `proclist` and `emenu` are unavailable. FARCmds has POSIX restrictions described in [the plugin documentation](../plugins/README.mac.md#farcmds-support-and-limitations) and [its help](../plugins/farcmds/FARCmdsEng.hlf).
 - File operations use the current process's permissions, without elevation. The process list reads names through libproc. Termination requires permission to acquire a Mach task port. Entries without that permission remain visible but cannot be terminated.
 - The checks above are smoke checks and selected functional tests, not exhaustive validation of commands, terminals or filesystem operations.

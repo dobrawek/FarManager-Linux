@@ -18,6 +18,7 @@ struct Options
 	wchar_t Separator[4];
 };
 
+#ifdef _WIN32
 class ConsoleTitle{
 	private:
 		wchar_t *OldTitle;
@@ -43,6 +44,8 @@ class ConsoleTitle{
 		}
 };
 
+
+#endif
 
 class MakeVETitle{
 	private:
@@ -106,8 +109,10 @@ extern Options Opt;
 inline int IsSpace(int x) { return x==L' ' || x==L'\t'; }
 inline int IsEol(int x)  { return x==L'\r' || x==L'\n'; }
 
+#ifdef _WIN32
 inline bool FileExists(const wchar_t *Name)  { return GetFileAttributes(Name)!=0xFFFFFFFF; }
 
+#endif
 
 bool StrToGuid(const wchar_t *Value,GUID *Guid);
 int GetInt(const wchar_t *Start, wchar_t *End);
@@ -129,4 +134,7 @@ bool __proc_Link(int outputtofile,wchar_t *pCmd);
 bool IsTextUTF8(const char* Buffer,size_t Length);
 wchar_t *ConvertBuffer(wchar_t* Ptr,size_t PtrSize,BOOL outputtofile, size_t& shift,bool *unicode);
 
+#ifdef _WIN32
 UINT GetCPBuffer(const void* data, size_t size, size_t* off);
+
+#endif

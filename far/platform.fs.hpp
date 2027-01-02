@@ -738,7 +738,8 @@ namespace os::fs
 	[[nodiscard]]
 	bool get_file_system_id(string_view Path, unsigned long long& Id);
 
-	// The trash can of the desktop (freedesktop.org). Objects are never copied there from other file systems.
+	// System Trash on macOS; freedesktop.org Trash on other POSIX systems.
+	// macOS delegates naming and placement to NSFileManager; Put Back is not guaranteed.
 	// ENOTSUP if there is no suitable one.
 	[[nodiscard]]
 	bool move_to_recycle_bin(string_view Object);

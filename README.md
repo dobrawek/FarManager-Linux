@@ -37,7 +37,7 @@ Not everything from Windows is available: for example, 10 of 16 plugins are port
 
 
 ### macOS (experimental)
-Native terminal build for Apple Silicon (ARM64). macOS x64 is not supported yet. Requires Xcode / Command Line Tools with Apple Clang 21 and C++23 support, Python 3.9+, and Homebrew `icu4c` and `gawk`.
+Native terminal build for Apple Silicon (ARM64). Only native ARM64 macOS is supported. Intel Macs are unsupported and there are no Intel plans. Requires Xcode / Command Line Tools with Apple Clang 21 and C++23 support, Python 3.9+, and Homebrew `icu4c` and `gawk`.
 
 Run these commands from the repository root.
 
@@ -47,8 +47,12 @@ python3 plugins/build-mac.py
 ./mac-build/Far -s mac-build/profile mac-build/profile
 ```
 
-The second command builds and verifies the 10 ported plugins. Configure the terminal to send Option as Esc for Alt shortcuts. See [requirements, terminal options, test status and limitations](far/README.macos.md).
+The second command builds and verifies 11 ported plugins, including FARCmds. Five functional suites pass on Mac. Configure the terminal to send Option as Esc for Alt shortcuts. See [requirements, terminal options, test status and limitations](far/README.macos.md).
 
+
+An optional native `Far.app` is built with `./macos/build.sh` using a local SwiftTerm checkout as described in [the app build instructions](macos/README.md). Its `NSTouchBar` displays real Far keybar titles for all eight Ctrl, Alt and Shift modifier groups. Terminal.app can show standard F1–F12 through the macOS system setting, but cannot show Far’s custom captions.
+
+Ctrl+A Finder Hidden (`UF_HIDDEN`) and FSEvents updates for files changed in place are verified. Dotfiles remain hidden by name. Trash uses a native `NSFileManager` bridge. Finder **Put Back** has not been successfully verified.
 
 #### Support forum
 https://enforum.farmanager.com/<br/>

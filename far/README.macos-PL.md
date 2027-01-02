@@ -2,7 +2,7 @@
 
 [English](README.macos.md)
 
-**Wersja eksperymentalna.** Oryginalne źródła Fara są kompilowane do natywnego programu terminalowego dla Apple Silicon (ARM64). macOS x64 nie jest jeszcze obsługiwany. Pliki kompilacji dla Windows i Linuksa pozostają bez zmian.
+**Wersja eksperymentalna.** Oryginalne źródła Fara są kompilowane do natywnego programu terminalowego dla Apple Silicon (ARM64). Obsługiwany jest wyłącznie natywny macOS ARM64. Maki z procesorem Intel nie są obsługiwane i nie ma planów ich obsługi. Pliki kompilacji dla Windows i Linuksa pozostają bez zmian.
 
 ### Wymagania i kompilacja
 
@@ -32,19 +32,28 @@ python3 far/build-mac.py main.cpp locale.cpp
 
 Użyj interaktywnego terminala UTF-8. `-h` wyświetla pomoc. `-s <profil> [<profil_lokalny>]` wybiera katalogi konfiguracji (przykład umieszcza oba w `mac-build/`). `-e <plik>` otwiera edytor, `-v <plik>` — podgląd, a `-ro` włącza konfigurację tylko do odczytu. `-p<ścieżka>` wybiera katalog wtyczek. Domyślnie Far znajduje `Plugins` obok programu.
 
-Aby używać Alt+F1, Alt+F2 i Alt+litera, ustaw w terminalu wysyłanie Option jako Esc (prefiks Esc). Klawisze funkcyjne muszą docierać do terminala. Użyj Fn, jeśli macOS przypisuje je do funkcji systemowych. Raportowanie modyfikatorów zależy od terminala. Pasek klawiszy może śledzić przytrzymane Ctrl, Alt i Shift tylko przy raportowaniu naciśnięć i zwolnień przez protokół klawiatury kitty. Poniższe testy PTY nie potwierdzają zgodności z każdym terminalem.
+Aby używać Alt+F1, Alt+F2 i Alt+litera, ustaw w terminalu wysyłanie Option jako Esc (prefiks Esc). Klawisze funkcyjne muszą docierać do terminala. Użyj Fn, jeśli macOS przypisuje je do funkcji systemowych. Raportowanie modyfikatorów zależy od terminala. Pasek klawiszy może śledzić przytrzymane Ctrl, Alt i Shift w zewnętrznym terminalu przy raportowaniu naciśnięć i zwolnień przez protokół klawiatury kitty. Poniższe testy PTY nie potwierdzają zgodności z każdym terminalem.
+
+Terminal.app może wyświetlać standardowe F1–F12 na Touch Barze po zmianie ustawienia systemowego macOS dotyczącego klawiszy funkcyjnych. Nie wyświetla własnych etykiet paska klawiszy Fara.
+
+### Opcjonalna aplikacja Far.app
+
+Opcjonalna aplikacja AppKit uruchamia oryginalny program Far przez SwiftTerm. Wymaga natywnego macOS ARM64 w wersji 13+, Swift 6.2+ i lokalnej kopii SwiftTerm 1.99.8 w `mac-build/vendor/SwiftTerm` na commicie `4f6daccd1c63da27deac354d112472d3299627a1`. Wykonaj [instrukcje budowania aplikacji](../macos/README.md), w tym przygotowanie zależności, a następnie uruchom `./macos/build.sh` z katalogu głównego repozytorium, aby utworzyć `mac-build/Far.app`. Przy pierwszej kompilacji SwiftPM może potrzebować sieci do pobrania zależności pośrednich.
+
+Natywny `NSTouchBar` pokazuje F1–F12 z rzeczywistymi, przetłumaczonymi etykietami paska klawiszy Fara dla ośmiu grup modyfikatorów. Są to klawisze bez modyfikatorów, Shift, Alt, Shift+Alt, Ctrl, Ctrl+Shift, Ctrl+Alt i Ctrl+Alt+Shift. Option odpowiada Alt. Command nie jest modyfikatorem Fara. Okno terminala działa bez sprzętowego Touch Bara. Układ przycisków i śledzenie modyfikatorów nadal wymagają sprawdzenia na sprzęcie lub w symulatorze zgodnie z dokumentacją aplikacji.
 
 ### Stan weryfikacji
 
 Na używanym do prac Macu ARM64 skompilowano wszystkie 147 jednostek i zlinkowano Fara. Test w izolowanym PTY objął `Far -h`, oba panele, kopiowanie polskiego pliku UTF-8 przez F5, Alt+F1 / Alt+F2, Alt+litera, otwarcie Compare z F11 oraz wyjście przez F10. Otwarcie Compare w Farze nie jest testem całej operacji porównania.
 
-Wszystkie 10 przeniesionych wtyczek przeszło niezależne testy kompilacji i ładowania. Przeszły też zestawy testów funkcjonalnych Compare, FileCase, HlfViewer i TmpPanel, z pominięciami zależnymi od systemu plików tam, gdzie miały zastosowanie. Są one odrębne od testów PTY Fara i nie stanowią pełnej interaktywnej weryfikacji wszystkich wtyczek. Zobacz [szczegóły kompilacji i weryfikacji wtyczek](../plugins/README.mac.md).
+Wszystkie 11 przeniesionych wtyczek, w tym FARCmds, przeszło niezależne testy kompilacji i ładowania. Na Macu przeszło też pięć zestawów testów funkcjonalnych dla Compare, FileCase, HlfViewer, TmpPanel i FARCmds, z pominięciami zależnymi od systemu plików tam, gdzie miały zastosowanie. Są one odrębne od testów PTY Fara i nie stanowią pełnej interaktywnej weryfikacji wszystkich wtyczek. Zobacz [szczegóły kompilacji i weryfikacji wtyczek](../plugins/README.mac.md).
+
+Zweryfikowano obsługę atrybutu ukrycia Findera przez Ctrl+A z użyciem `UF_HIDDEN`. Plik jest ukryty, jeśli ma flagę Findera lub kropkę na początku nazwy. Wyczyszczenie flagi nie zmienia nazwy pliku z kropką ani nie czyni go widocznym. Zweryfikowano też aktualizacje panelu przez FSEvents po zmianie zawartości istniejących plików.
+
+Kosz korzysta z natywnego mostka `NSFileManager`. Nie potwierdzono pomyślnego działania funkcji **Put Back** w Finderze, więc przywracanie przez Finder pozostaje niezweryfikowane.
 
 ### Ograniczenia
 
-- Przeniesiono tylko 10 z 16 wtyczek. Niedostępne są `arclite`, `luamacro`, `network`, `proclist`, `farcmds` i `emenu`.
-- Obserwator katalogu wykrywa zmiany jego składu (tworzenie, usuwanie i zmianę nazw), ale nie zmiany zawartości istniejących plików. W razie potrzeby odśwież panel ręcznie przez Ctrl+R.
-- Pliki ukryte są rozpoznawane po kropce na początku nazwy, nie po flagach ukrycia Findera.
-- Kosz Fara nie zapisuje metadanych przywracania Findera. Funkcja **Put Back** w Finderze jest niedostępna dla elementów przeniesionych do kosza przez Fara.
+- Przeniesiono 11 z 16 wtyczek. Niedostępne są `arclite`, `luamacro`, `network`, `proclist` i `emenu`. Ograniczenia POSIX w FARCmds opisano w [dokumentacji wtyczek](../plugins/README.mac.md#farcmds-support-and-limitations) oraz [pomocy wtyczki](../plugins/farcmds/FARCmdsEng.hlf).
 - Operacje na plikach korzystają z uprawnień bieżącego procesu, bez ich podnoszenia. Lista procesów odczytuje nazwy przez libproc. Zakończenie procesu wymaga uprawnienia do uzyskania portu zadania Mach. Wpisy bez tego uprawnienia są widoczne, ale nie można zakończyć tych procesów.
 - Powyższa weryfikacja obejmuje podstawowe działanie i wybrane testy funkcjonalne, nie wszystkie polecenia, terminale i operacje na systemie plików.

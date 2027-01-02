@@ -11,6 +11,8 @@ in command line via prefixes.
    In addition, the commands can be used in ~User Menu~@:UserMenu@,
 in ~file associations~@:FileAssoc@, and in dialog ~Apply Command~@:ApplyCmd@ (#Ctrl-G#)
 
+   Native macOS / POSIX users: see ~POSIX support and limitations~@POSIX@.
+
   #Command Line Syntax#
 
    #command:#[#options#] #object#
@@ -377,5 +379,55 @@ $ #Configuring FAR Commands#
                                По умолчанию - 1048576 (1 MB).
                                Максимальное значение - 4294967295 (4 GB-1).
                                Пустое значение или 0 заменяется на 1048576 (1 MB).
+
+   See also: ~Contents~@Contents@
+
+
+@POSIX
+$ #Native macOS / POSIX support#
+   This is the original FARCmds plugin with a native POSIX backend.
+The original command prefixes, configuration, editor positioning, plugin
+management and panel navigation are shared with the Windows build.
+
+   #view:# and #edit:# open literal filenames. #edit:[line,column]# is supported.
+#clip:# reads a regular file as UTF-8 or BOM-marked UTF-16 (either byte order),
+up to MaxDataSize bytes, using Far's clipboard API. Missing files leave the
+clipboard unchanged. Empty files clear it. Ordinary paths never invoke a shell.
+Original #%VARIABLE%# expansion is supported. Quote paths containing spaces.
+Relative paths use Far's current directory. POSIX path matching is case sensitive.
+
+   #goto:path# positions the panel cursor; a trailing #/# enters a directory.
+#goto:<file# reads its first line, or follows a POSIX symbolic link.
+#whereis:# searches the current directory, FARHOME, then colon-separated PATH;
+#whereis:<file# reads the search name from a file. No PATHEXT is appended.
+
+   #link:[/msg] [/n] [/s] source destination# uses Far's link API.
+Files default to hard links; directories and #/s# use symbolic links.
+The source and destination may be quoted. Windows junctions and volume mounts
+are unavailable; POSIX directory symlinks provide directory links.
+
+   #load:path# loads a native plugin via Far's plugin API.
+#unload:path# or #unload:GUID# unloads a plugin via that API.
+For both commands, #<file# reads the path from the first line of a file;
+it does not execute a command. Only compatible native plugins can be loaded.
+
+   Only #view:<command#, #edit:<command#, #clip:<command# and
+#run:filename<command# invoke #/bin/sh -c#. Commands run synchronously, with
+stdin disconnected. Optional #|directory|# selects the child working directory.
+Streams #<*#, #<1#, #<2# and #<?# are supported. Separate streams open two
+view/editor windows; clip and run merge them. Unselected streams are discarded.
+A failing command reports an error; captured output remains available.
+#run:# writes only the explicit destination, rejects symlinks and special files,
+and overwrites existing regular output files.
+
+   Capture uses atomically created private temporary files. Captured view/edit
+windows are modal, allowing deterministic cleanup even when opening fails.
+Editing captured output requires Save As to retain changes.
+
+   Unavailable modes: Windows console aliases, COM .lnk shortcuts, registry
+App Paths, Windows device paths, OEM codepage detection, volume mounts and
+console replay / live echo (#<<# and #<+#). Console replay modes are rejected
+with a message; select Hide output (or explicit #<>#) in POSIX builds.
+Interactive commands and background capture are not supported.
 
    See also: ~Contents~@Contents@

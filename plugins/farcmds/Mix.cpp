@@ -1,5 +1,9 @@
 ﻿#include <cwchar>
+#ifdef _WIN32
 #include <shlobj.h>
+#else
+#include "posix_support.hpp"
+#endif
 #include <plugin.hpp>
 
 #include "FARCmds.hpp"
@@ -15,6 +19,7 @@ const wchar_t *GetMsg(int MsgId)
 // need "delete[]"
 wchar_t *ExpandEnv(const wchar_t* Src, DWORD* Length)
 {
+#ifdef _WIN32
 	DWORD sizeExp=ExpandEnvironmentStrings(Src,{},0);
 	wchar_t *temp=new wchar_t[sizeExp+1];
 	ExpandEnvironmentStrings(Src,temp,sizeExp);
@@ -22,6 +27,11 @@ wchar_t *ExpandEnv(const wchar_t* Src, DWORD* Length)
 	if (Length)
 		*Length=sizeExp;
 
+#else
+	auto value = farcmds::expand(Src);
+	auto temp = farcmds::copy(value);
+	if (Length) *Length = value.size() + 1;
+#endif
 	return temp;
 }
 
@@ -59,6 +69,7 @@ int GetInt(const wchar_t *Start, wchar_t *End)
 	return Ret;
 }
 
+#ifdef _WIN32
 /*
 	Заменить в строке Str Count вхождений подстроки FindStr на подстроку ReplStr
 	Если Count < 0 - заменять "до полной победы"
@@ -586,3 +597,14 @@ wchar_t *ConvertBuffer(wchar_t* Ptr,size_t PtrSize,BOOL outputtofile, size_t& sh
 	}
 	return Ptr;
 }
+
+#else
+bool StrToGuid(const wchar_t* value, GUID* guid)
+{
+	return farcmds::guid(value, *guid);
+}
+wchar_t* GetShellLinkPath(const wchar_t* name)
+{
+	return farcmds::symlink_target(name);
+}
+#endif

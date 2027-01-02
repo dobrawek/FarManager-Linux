@@ -769,13 +769,25 @@ namespace
 }
 
 #ifndef _WIN32
-static os::fs::attributes apply_readonly(os::fs::attributes Current, os::fs::attributes Set, os::fs::attributes Clear)
+// Keep dialog edits in sync with os::fs::set_file_attributes.
+static constexpr os::fs::attributes MutableAttributes = FILE_ATTRIBUTE_READONLY
+#ifdef __APPLE__
+	| FILE_ATTRIBUTE_HIDDEN
+#endif
+	;
+
+static bool is_manual_attribute_edit(os::fs::attributes Attribute, bool ChangedManually)
 {
-	// A symlink has no independent mode bits. Never chmod its target.
+	return ChangedManually && (Attribute & MutableAttributes) != 0;
+}
+
+static os::fs::attributes apply_posix_attributes(os::fs::attributes Current, os::fs::attributes Set, os::fs::attributes Clear)
+{
+	// Leave symlinks untouched, including in mixed selections and recursive edits.
 	if (Current & FILE_ATTRIBUTE_REPARSE_POINT)
 		return Current;
 
-	return (Current | (Set & FILE_ATTRIBUTE_READONLY)) & ~(Clear & FILE_ATTRIBUTE_READONLY);
+	return (Current | (Set & MutableAttributes)) & ~(Clear & MutableAttributes);
 }
 #endif
 
@@ -826,11 +838,16 @@ static bool process_single_file(
 #ifdef _WIN32
 		const auto OtherAttributes = ~(FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_REPARSE_POINT);
 #else
-		const auto OtherAttributes = FILE_ATTRIBUTE_READONLY;
+		const auto OtherAttributes = MutableAttributes;
 #endif
 		if (IsChanged(OtherAttributes))
 		{
+#ifdef _WIN32
 			ESetFileAttributes(Name, New.FindData.Attributes & OtherAttributes, SkipErrors);
+#else
+			// Pass the complete state so an unrelated edit preserves Hidden and other flags.
+			ESetFileAttributes(Name, New.FindData.Attributes, SkipErrors);
+#endif
 		}
 	}
 
@@ -961,9 +978,15 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 	});
 
 #ifndef _WIN32
-	// Only write access is a mutable file attribute. The name determines hidden status.
+	// POSIX supports write access; macOS also supports Finder Hidden (UF_HIDDEN).
 	for (int Id = SA_CHECKBOX_ARCHIVE; Id <= SA_BUTTON_ADVANCED; ++Id)
+	{
+#ifdef __APPLE__
+		if (Id == SA_CHECKBOX_HIDDEN)
+			continue;
+#endif
 		AttrDlg[Id].Flags |= DIF_HIDDEN | DIF_DISABLE;
+	}
 
 	for (const auto Id: { SA_TEXT_CREATION, SA_EDIT_CDATE, SA_EDIT_CTIME, SA_TEXT_CHANGE, SA_EDIT_XDATE, SA_EDIT_XTIME, SA_BUTTON_SYSTEMDLG })
 		AttrDlg[Id].Flags |= DIF_HIDDEN | DIF_DISABLE;
@@ -1378,7 +1401,12 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 #else
 			AttrDlg[SA_TEXT_NAME].strData = QuoteOuterSpace(SingleSelFileName);
 			if (SingleSelFindData.Attributes & FILE_ATTRIBUTE_REPARSE_POINT)
+			{
 				AttrDlg[SA_CHECKBOX_READONLY].Flags |= DIF_DISABLE;
+#ifdef __APPLE__
+				AttrDlg[SA_CHECKBOX_HIDDEN].Flags |= DIF_DISABLE;
+#endif
+			}
 
 			if (!DlgParam.Plugin && (SingleSelFindData.Attributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
 				GetReparsePointInfo(SingleSelFileName, strLinkName))
@@ -1582,7 +1610,7 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 				for (const auto& [i, Attr]: std::views::zip(DlgParam.Attributes, AttributeMap))
 				{
 #ifndef _WIN32
-					if (Attr.Attribute != FILE_ATTRIBUTE_READONLY || !i.ChangedManually)
+					if (!is_manual_attribute_edit(Attr.Attribute, i.ChangedManually))
 						continue;
 #endif
 					switch (i.CurrentValue)
@@ -1636,7 +1664,7 @@ static bool ShellSetFileAttributesImpl(Panel* SrcPanel, const string* Object)
 #ifdef _WIN32
 					return (Current | SetAttr) & ~ClearAttr;
 #else
-					return apply_readonly(Current, SetAttr, ClearAttr);
+					return apply_posix_attributes(Current, SetAttr, ClearAttr);
 #endif
 				};
 
@@ -1818,13 +1846,44 @@ void ShellSetFileAttributes(Panel* SrcPanel, const string* Object)
 #if defined(ENABLE_TESTS) && !defined(_WIN32)
 #include "testing.hpp"
 
-TEST_CASE("setattr.posix.readonly")
+TEST_CASE("setattr.posix.attributes")
 {
-	const auto File = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_NORMAL;
-	const auto Link = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY;
-	REQUIRE(apply_readonly(File, 0, 0) == File);
-	REQUIRE(apply_readonly(File, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_HIDDEN) == (File | FILE_ATTRIBUTE_READONLY));
-	REQUIRE(apply_readonly(File | FILE_ATTRIBUTE_READONLY, 0, FILE_ATTRIBUTE_READONLY) == File);
-	REQUIRE(apply_readonly(Link, FILE_ATTRIBUTE_READONLY, 0) == Link);
+	const auto Other = FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE;
+	for (const auto Type: { FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_DIRECTORY })
+	{
+		const auto File = Type | Other;
+		const auto Hidden = File | FILE_ATTRIBUTE_HIDDEN;
+		REQUIRE(apply_posix_attributes(Hidden, 0, 0) == Hidden);
+		REQUIRE(apply_posix_attributes(Hidden, FILE_ATTRIBUTE_READONLY, 0) == (Hidden | FILE_ATTRIBUTE_READONLY));
+		REQUIRE(apply_posix_attributes(Hidden | FILE_ATTRIBUTE_READONLY, 0, FILE_ATTRIBUTE_READONLY) == Hidden);
+		REQUIRE(apply_posix_attributes(File, FILE_ATTRIBUTE_COMPRESSED, Other | Type) == File);
+#ifdef __APPLE__
+		REQUIRE(apply_posix_attributes(File, FILE_ATTRIBUTE_HIDDEN, 0) == Hidden);
+		REQUIRE(apply_posix_attributes(Hidden, 0, FILE_ATTRIBUTE_HIDDEN) == File);
+		REQUIRE(apply_posix_attributes(Hidden | FILE_ATTRIBUTE_READONLY, 0, FILE_ATTRIBUTE_HIDDEN) == (File | FILE_ATTRIBUTE_READONLY));
+		REQUIRE(apply_posix_attributes(File, MutableAttributes, 0) == (Hidden | FILE_ATTRIBUTE_READONLY));
+		REQUIRE(apply_posix_attributes(Hidden | FILE_ATTRIBUTE_READONLY, 0, MutableAttributes) == File);
+#else
+		REQUIRE(apply_posix_attributes(File, FILE_ATTRIBUTE_HIDDEN, 0) == File);
+		REQUIRE(apply_posix_attributes(Hidden, 0, FILE_ATTRIBUTE_HIDDEN) == Hidden);
+#endif
+		const auto Link = Hidden | FILE_ATTRIBUTE_REPARSE_POINT;
+		REQUIRE(apply_posix_attributes(Link, MutableAttributes, 0) == Link);
+		REQUIRE(apply_posix_attributes(Link | FILE_ATTRIBUTE_READONLY, 0, MutableAttributes) == (Link | FILE_ATTRIBUTE_READONLY));
+	}
+}
+
+TEST_CASE("setattr.posix.manual_attributes")
+{
+	for (const auto& Attr: AttributeMap)
+	{
+		REQUIRE_FALSE(is_manual_attribute_edit(Attr.Attribute, false));
+		const auto Supported = Attr.Attribute == FILE_ATTRIBUTE_READONLY
+#ifdef __APPLE__
+			|| Attr.Attribute == FILE_ATTRIBUTE_HIDDEN
+#endif
+			;
+		REQUIRE(is_manual_attribute_edit(Attr.Attribute, true) == Supported);
+	}
 }
 #endif

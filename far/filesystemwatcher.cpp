@@ -65,6 +65,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <poll.h>
 #ifdef __APPLE__
 #include <sys/event.h>
+#include <CoreServices/CoreServices.h>
+#include <dispatch/dispatch.h>
 #else
 #include <sys/inotify.h>
 #endif
@@ -377,6 +379,128 @@ void FileSystemWatcher::callback_notify()
 
 #else
 
+#ifdef __APPLE__
+// One stream and directory descriptor per watcher, never one descriptor per file.
+// The callback only wakes the worker; it never touches the listener or watcher.
+struct FileSystemWatcher::mac_watch
+{
+	// These outlive the stream, including when worker creation throws.
+	os::fs::detail::file_descriptor DirectoryHandle;
+	os::handle QueueHandle;
+	std::string Path;
+	int Descriptor{};
+	FSEventStreamRef Stream{};
+	dispatch_queue_t Queue{};
+	bool Started{};
+	std::atomic_bool Invalidated{};
+
+	~mac_watch()
+	{
+		if (Stream)
+		{
+			if (Started)
+				FSEventStreamStop(Stream);
+			FSEventStreamInvalidate(Stream);
+			// Drain callbacks before freeing their context or closing the kqueue.
+			dispatch_sync_f(Queue, nullptr, [](void*) {});
+			FSEventStreamRelease(Stream);
+		}
+		if (Queue)
+			dispatch_release(Queue);
+	}
+
+	static void callback(ConstFSEventStreamRef, void* Context, size_t Count, void* Paths,
+		const FSEventStreamEventFlags Flags[], const FSEventStreamEventId[]) noexcept
+	{
+		auto& Watch = *static_cast<mac_watch*>(Context);
+		bool Changed = false;
+		for (size_t i = 0; i != Count; ++i)
+		{
+			const auto Flag = Flags[i];
+			if (Flag & (kFSEventStreamEventFlagRootChanged | kFSEventStreamEventFlagUnmount))
+			{
+				Watch.Invalidated = true;
+				Changed = true;
+			}
+			// Lost detail requires a refresh. Do not restart the stream and
+			// replay the same event.
+			if (Flag & (kFSEventStreamEventFlagUserDropped |
+				kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagEventIdsWrapped))
+				Changed = true;
+
+			std::string_view Path(static_cast<char**>(Paths)[i]);
+			while (Path.size() > 1 && Path.back() == '/')
+				Path.remove_suffix(1);
+			// A coalesced ancestor can hide a direct-child change, but a
+			// coalesced descendant cannot change this panel.
+			if ((Flag & kFSEventStreamEventFlagMustScanSubDirs) &&
+				(Path == "/" || (Watch.Path.starts_with(Path) &&
+				Watch.Path.size() > Path.size() && Watch.Path[Path.size()] == '/')))
+				Changed = true;
+			if (Path == Watch.Path)
+				Changed = true;
+			else if (Path.starts_with(Watch.Path))
+			{
+				Path.remove_prefix(Watch.Path.size());
+				if (Watch.Path == "/" || (!Path.empty() && Path.front() == '/'))
+				{
+					if (Watch.Path != "/")
+						Path.remove_prefix(1);
+					// FSEvents is recursive; panel refreshes must not be.
+					if (!Path.empty() && Path.find('/') == Path.npos)
+						Changed = true;
+				}
+			}
+		}
+		if (Changed)
+		{
+			struct kevent Event;
+			EV_SET(&Event, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+			while (kevent(Watch.Descriptor, &Event, 1, nullptr, 0, nullptr) == -1 && errno == EINTR) {}
+		}
+	}
+
+	bool start(os::fs::detail::file_descriptor Directory, os::handle Handle)
+	{
+		DirectoryHandle = std::move(Directory);
+		QueueHandle = std::move(Handle);
+		char Buffer[PATH_MAX];
+		if (fcntl(DirectoryHandle.native_handle(), F_GETPATH, Buffer) == -1)
+			return false;
+		// F_GETPATH resolves symlinks, including /tmp -> /private/tmp.
+		Path = Buffer;
+		Descriptor = os::terminal::to_descriptor(QueueHandle.native_handle());
+		struct kevent Event;
+		EV_SET(&Event, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+		if (kevent(Descriptor, &Event, 1, nullptr, 0, nullptr) == -1)
+			return false;
+
+		const auto Root = CFStringCreateWithFileSystemRepresentation(nullptr, Path.c_str());
+		if (!Root)
+			return false;
+		SCOPE_EXIT{ CFRelease(Root); };
+		const void* Roots[] = { Root };
+		const auto Paths = CFArrayCreate(nullptr, Roots, 1, &kCFTypeArrayCallBacks);
+		if (!Paths)
+			return false;
+		SCOPE_EXIT{ CFRelease(Paths); };
+		Queue = dispatch_queue_create("far.filesystemwatcher", DISPATCH_QUEUE_SERIAL);
+		if (!Queue)
+			return false;
+		FSEventStreamContext Context{ 0, this, nullptr, nullptr, nullptr };
+		Stream = FSEventStreamCreate(nullptr, callback, &Context, Paths,
+			kFSEventStreamEventIdSinceNow, 0.2,
+			kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagWatchRoot |
+			kFSEventStreamCreateFlagNoDefer);
+		if (!Stream)
+			return false;
+		FSEventStreamSetDispatchQueue(Stream, Queue);
+		Started = FSEventStreamStart(Stream);
+		return Started;
+	}
+};
+#endif
+
 FileSystemWatcher::FileSystemWatcher(const string_view EventId, const string_view Directory):
 	m_EventId(EventId),
 	m_Directory(Directory)
@@ -427,11 +551,13 @@ void FileSystemWatcher::restart_if_needed()
 
 	os::handle Handle(os::terminal::to_handle(Descriptor));
 #ifdef __APPLE__
-	// It is about the directory itself: items are created, deleted or renamed.
-	// Changes in the content of the existing files are not reported.
+	// Keep vnode monitoring for prompt create / rename / delete and root invalidation.
 	struct kevent Change;
 	EV_SET(&Change, Directory.native_handle(), EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_WRITE | NOTE_ATTRIB | NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE, 0, nullptr);
 	if (kevent(Descriptor, &Change, 1, nullptr, 0, nullptr) == -1)
+		return;
+	auto Watch = std::make_unique<mac_watch>();
+	if (!Watch->start(std::move(Directory), std::move(Handle)))
 		return;
 #else
 	constexpr auto Mask = IN_ONLYDIR | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO |
@@ -443,19 +569,27 @@ void FileSystemWatcher::restart_if_needed()
 	m_Active = true;
 	SCOPE_FAIL{ m_Active = false; };
 #ifdef __APPLE__
-	// The queue does not own the directory, so it has to stay open as long as the thread is running
-	m_Thread = os::thread([this, Directory = std::move(Directory), Handle = std::move(Handle)]() mutable
+	// The context owns both descriptors until all callbacks have drained.
+	m_Thread = os::thread([this, Watch = std::move(Watch)]() mutable
 	{
-		process(std::move(Handle));
+		process(std::move(Watch));
 	});
 #else
 	m_Thread = os::thread(&FileSystemWatcher::process, this, std::move(Handle));
 #endif
 }
 
+#ifdef __APPLE__
+void FileSystemWatcher::process(std::unique_ptr<mac_watch> Watch)
+#else
 void FileSystemWatcher::process(os::handle Handle)
+#endif
 {
+#ifdef __APPLE__
+	const auto Descriptor = Watch->Descriptor;
+#else
 	const auto Descriptor = os::terminal::to_descriptor(Handle.native_handle());
+#endif
 	pollfd Handles[] =
 	{
 		{ os::terminal::to_descriptor(m_Stop.native_handle()), POLLIN, 0 },
@@ -503,7 +637,8 @@ void FileSystemWatcher::process(os::handle Handle)
 				break;
 
 			// A moved directory is still watched. Reopen the original path on the next refresh.
-			if (Count == -1 || Event.flags & EV_ERROR || Event.fflags & (NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE))
+			if (Count == -1 || Event.flags & EV_ERROR || Watch->Invalidated ||
+				(Event.filter == EVFILT_VNODE && Event.fflags & (NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE)))
 			{
 				Invalidated = true;
 				break;
@@ -557,7 +692,11 @@ void FileSystemWatcher::process(os::handle Handle)
 		}
 	}
 
+#ifdef __APPLE__
+	Watch.reset();
+#else
 	Handle = {};
+#endif
 	m_Active = false;
 	if (!m_Stop.is_signaled())
 		message_manager::instance().notify(m_EventId);
@@ -609,7 +748,14 @@ TEST_CASE("filesystemwatcher.posix.create_move_restart_teardown")
 			if (!Notifications)
 				std::this_thread::sleep_for(10ms);
 		}
-		REQUIRE(Notifications == 1);
+		REQUIRE(Notifications >= 1);
+		// Vnode and FSEvents can report the same operation in separate batches.
+		const auto QuietDeadline = clock::now() + 1500ms;
+		while (clock::now() < QuietDeadline)
+		{
+			Manager.dispatch();
+			std::this_thread::sleep_for(10ms);
+		}
 		Notifications = 0;
 	};
 
@@ -631,5 +777,79 @@ TEST_CASE("filesystemwatcher.posix.create_move_restart_teardown")
 	Manager.dispatch();
 	CHECK(Notifications == 0);
 }
+
+#ifdef __APPLE__
+
+#include <sys/stat.h>
+#include <sys/xattr.h>
+
+TEST_CASE("filesystemwatcher.macos.existing_file_changes")
+{
+	char Template[] = "/tmp/far_watcher_content_XXXXXX";
+	const auto Root = mkdtemp(Template);
+	REQUIRE(Root);
+	SCOPE_EXIT
+	{
+		std::error_code Error;
+		std::filesystem::remove_all(Root, Error);
+	};
+	const auto File = std::string(Root) + "/existing";
+	const auto Write = [&](const std::string& Path)
+	{
+		const auto Descriptor = open(Path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
+		REQUIRE(Descriptor != -1);
+		SCOPE_EXIT{ close(Descriptor); };
+		REQUIRE(write(Descriptor, "data", 4) == 4);
+	};
+	Write(File);
+	const auto Nested = std::string(Root) + "/sub/deep";
+	REQUIRE(std::filesystem::create_directories(Nested));
+	Write(Nested + "/existing");
+
+	constexpr auto EventId = L"filesystemwatcher.macos.content.changed"sv;
+	unsigned Notifications = 0;
+	listener Listener(EventId, [&]{ ++Notifications; });
+	auto& Manager = message_manager::instance();
+	const auto Drain = [&](auto Duration)
+	{
+		const auto End = std::chrono::steady_clock::now() + Duration;
+		while (std::chrono::steady_clock::now() < End)
+		{
+			Manager.dispatch();
+			std::this_thread::sleep_for(10ms);
+		}
+	};
+	const auto ExpectChange = [&]
+	{
+		const auto End = std::chrono::steady_clock::now() + 5s;
+		while (!Notifications && std::chrono::steady_clock::now() < End)
+			Drain(10ms);
+		REQUIRE(Notifications > 0);
+		Drain(1500ms);
+		Notifications = 0;
+	};
+	{
+		FileSystemWatcher Watcher(EventId, os::fs::from_native(Root));
+		Drain(1500ms);
+		Notifications = 0;
+		Write(File); // Same name, inode and size: directory vnode cannot detect this.
+		ExpectChange();
+		REQUIRE(chmod(File.c_str(), 0644) == 0);
+		ExpectChange();
+		REQUIRE(setxattr(File.c_str(), "user.far-watcher-test", "x", 1, 0, 0) == 0);
+		ExpectChange();
+		const timespec Times[] = { { 123456789, 0 }, { 123456789, 0 } };
+		REQUIRE(utimensat(AT_FDCWD, File.c_str(), Times, 0) == 0);
+		ExpectChange();
+		for (unsigned i = 0; i != 100; ++i)
+			Write(Nested + "/existing");
+		Drain(2500ms);
+		CHECK(Notifications == 0);
+	}
+	Write(File);
+	Drain(1500ms);
+	CHECK(Notifications == 0);
+}
+#endif
 
 #endif

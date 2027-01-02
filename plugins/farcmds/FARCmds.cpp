@@ -1,5 +1,7 @@
 ﻿#include <cwchar>
+#ifdef _WIN32
 #include <shlobj.h>
+#endif
 #include <plugin.hpp>
 #include <DlgBuilder.hpp>
 #include <PluginSettings.hpp>
@@ -70,7 +72,7 @@ HANDLE WINAPI OpenW(const OpenInfo *Info)
 	// set cursor
 	if (pTemp && *pTemp)
 	{
-		static PanelRedrawInfo PRI={sizeof(PanelRedrawInfo)};
+		PanelRedrawInfo PRI={sizeof(PanelRedrawInfo)};
 		int pathlen;
 		const wchar_t *pName=FSF.PointToName(pTemp);
 		wchar_t *Name=new wchar_t[lstrlen(pName)+1];
@@ -102,13 +104,19 @@ HANDLE WINAPI OpenW(const OpenInfo *Info)
 		{
 			bool Equal=false;
 			size_t Size = PsInfo.PanelControl(DstPanel,FCTL_GETPANELITEM,J,{});
-			PluginPanelItem* PPI=(PluginPanelItem*)malloc(Size);
+			PluginPanelItem* PPI=Size >= sizeof(PluginPanelItem)? (PluginPanelItem*)calloc(1, Size) : nullptr;
 
 			if (PPI)
 			{
 				FarGetPluginPanelItem gpi={sizeof(FarGetPluginPanelItem), Size, PPI};
-				PsInfo.PanelControl(DstPanel,FCTL_GETPANELITEM,J,&gpi);
+				if (PsInfo.PanelControl(DstPanel,FCTL_GETPANELITEM,J,&gpi) && PPI->FileName)
+				{
+#ifdef _WIN32
 				Equal=!FSF.LStricmp(Name,FSF.PointToName(PPI->FileName));
+#else
+				Equal=!wcscmp(Name,FSF.PointToName(PPI->FileName));
+#endif
+				}
 				free(PPI);
 			}
 
