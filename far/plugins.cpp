@@ -396,7 +396,7 @@ Plugin* PluginManager::FindPlugin(const string_view ModuleName) const
 {
 	const auto ItemIterator = std::ranges::find_if(SortedPlugins, [&](Plugin const* const i)
 	{
-		return equal_icase(i->ModuleName(), ModuleName);
+		return equal_paths(i->ModuleName(), ModuleName);
 	});
 	return ItemIterator == SortedPlugins.cend()? nullptr : *ItemIterator;
 }

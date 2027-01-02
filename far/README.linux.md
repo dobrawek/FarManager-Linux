@@ -6,7 +6,7 @@
 from `SRCS` in `makefile_gcc` with the native GCC, file by file, to drive the port.
 It does not link Far. The Windows build is not affected.
 
-Requirements: x86_64 Linux, glibc with `statx`, `renameat2` and `fchmodat` without following links, mounted `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config and libsystemd with its development files (e.g. `libsystemd-dev`).
+Requirements: x86_64 Linux, glibc with `statx`, `renameat2` and `fchmodat` without following links, mounted `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config, libsystemd and libelf (elfutils) with their development files (e.g. `libsystemd-dev`, `libelf-dev`).
 
 Tested only with glibc 2.43 and GCC 15.2.0: compilation of the ported units and their unit tests, not Far itself. The minimum glibc version is not known, other C libraries have not been tested.
 
@@ -15,7 +15,7 @@ Run in the `far` directory:
 | Command | Action |
 | --- | --- |
 | `make -f makefile_gcc_linux -j8 check` | Compile the units that are already ported and verify that they are non-empty ELF objects, then run `test`. Must succeed. |
-| `make -f makefile_gcc_linux -j8 test` | Link the original units from `TEST_SRCS` with a Catch2 runner (`testing_native.cpp`) and run their unit tests. Must succeed. |
+| `make -f makefile_gcc_linux -j8 test` | Link the original units from `TEST_SRCS` with a Catch2 runner (`testing_native.cpp`) and run their unit tests. Also builds the ported plugins, because the tests load them. Must succeed. |
 | `make -f makefile_gcc_linux -j8 status` | Try all the units, print a summary and the first error of each failed one. |
 | `make -f makefile_gcc_linux main` | Compile the original `main.cpp`. Must succeed. |
 | `make -f makefile_gcc_linux -j8 -k` | Compile everything. |
@@ -48,7 +48,7 @@ Paths (`pathmix`, `cvtname`) on Linux:
 - `/` is never cut to an empty string and is preserved by `path::join`.
 - A plugin prefix is everything before the first `:`, unless there is a `/` in it: `far:config` is a prefix, `/tmp/a:b`, `dir/a:b` and `./a:b` are paths. `a:b` is a prefix, use `./a:b` for a file.
 - `ConvertNameToFull` removes `dir/..` only if `dir` is a real directory and the system can look up `dir/..` at that moment. `link/..`, `missing/..` and `..` after a directory without the search permission are left as is, so a path that cannot be looked up does not become valid. The same applies to `.` at the end. The trailing slash is preserved. Concurrent or later changes in the file system can make the result differ from the source.
-- `equal_paths` compares the actual case, `/tmp/A` and `/tmp/a` are different directories. So far only the panels, including the tree, the drive menu, the command line directory, the profile paths, the editor and the directory size calculation use it.
+- `equal_paths` compares the actual case, `/tmp/A` and `/tmp/a` are different directories. So far only the panels, including the tree, the drive menu, the command line directory, the profile paths, the editor, the directory size calculation and the search for a loaded plugin by its path use it.
 - `ConvertNameToReal` resolves links. The part that does not exist is appended as is.
 - There are no short names: `ConvertNameToShort` and `ConvertNameToLong` return the source name.
 - Not ported: `ConvertNameToUNC` (a linker error), `kernel_path` and `get_volume_drive` (compilation errors). `unique_name` is ported, but not tested.
@@ -173,6 +173,14 @@ Plugins on Linux. Run in the `plugins` directory:
 - `plugins/common/posix/windows.h` has only the types and string functions used by the ported plugins. The no stubs rule applies there too. Comparison is ordinal, not linguistic.
 - File names must be converted with `plugins/common/posix/native_name.hpp`: the rules are the same as in `os::fs`, including the names that are not UTF-8.
 - Link with `-z defs`: an API that is not ported is a build error.
+
+Plugin loader (`plclass`, `os::rtdl`) on Linux:
+- This is the original `native_plugin_factory`. It compiles, but cannot be linked or run until `log`, `exception_handler` and the user interface are ported. The tests cover what it calls: on the 8 plugins above they find the exports, load the original `native_plugin_module`, look up the functions, call `GetGlobalInfoW` and unload it. `SetStartupInfoW` and everything after it has not been tested in Far.
+- A plugin is a `*.so` file (the case matters) that exports `GetGlobalInfoW`. As in Windows, the search only reads the file (`os::rtdl::find_export`, libelf): nothing is loaded or executed. Executables, libraries for other architectures, libraries without section headers, pipes and devices are not plugins. The reason is in the log.
+- Modules are loaded with `RTLD_NOW | RTLD_LOCAL`: a missing dependency or symbol is an error with the text from `dlerror`. The directory of the plugin is not searched for its dependencies, use `RUNPATH` with `$ORIGIN`.
+- Only the functions of the module itself are its exports, not those of its dependencies.
+- `dlclose` does not guarantee that the library is unloaded, e.g. if it has `STB_GNU_UNIQUE` symbols. The 8 plugins are unloaded.
+- C++ exceptions from plugins are handled as in Windows. There is no SEH: a crash in a plugin is a crash of Far.
 
 Startup (`main.cpp`) on Linux:
 - It compiles, but cannot be linked or run yet: much of what it calls is in the units that are not ported, e.g. `interf`, `log`, `exception_handler`.

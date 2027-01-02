@@ -178,6 +178,13 @@ public:
 		return m_Module.operator bool();
 	}
 
+#ifndef _WIN32
+	const string& load_error() const
+	{
+		return m_Module.load_error();
+	}
+#endif
+
 private:
 	os::rtdl::module m_Module;
 };
@@ -197,7 +204,9 @@ private:
 	// This shouldn't be here, just an optimization for OEM plugins
 	virtual bool FindExport(std::string_view ExportName) const;
 	virtual string_view kind() const { return L"native"sv; }
+#ifdef _WIN32
 	bool IsPlugin(string_view FileName, std::istream& Stream) const;
+#endif
 };
 
 template<export_index id, bool native>

@@ -63,6 +63,15 @@ ifeq (,$(NATIVE_LIBS))
 $(error libsystemd is not found. Install its development files, e.g. libsystemd-dev, and pkg-config)
 endif
 
+# The list of functions exported by a plugin, see platform.cpp
+CPPFLAGS += $(shell pkg-config --cflags libelf)
+ELF_LIBS := $(shell pkg-config --libs libelf)
+ifeq (,$(ELF_LIBS))
+$(error libelf is not found. Install its development files, e.g. libelf-dev, and pkg-config)
+endif
+# dlopen is in a separate library in old versions of glibc
+NATIVE_LIBS += $(ELF_LIBS) -ldl
+
 # The tests are linked only with the code they use, see TEST_SRCS
 CPPFLAGS += -ffunction-sections -fdata-sections
 
@@ -216,6 +225,7 @@ READY_SRCS = \
 	platform.fs.cpp \
 	platform.security.cpp \
 	platform.terminal.cpp \
+	plclass.cpp \
 	plugins.cpp \
 	plugsettings.cpp \
 	poscache.cpp \
@@ -313,10 +323,16 @@ $(TEST_RUNNER): $(TEST_OBJS)
 	@echo Linking $@
 	$(CXX) -m$(DIRBIT) -o $@ $^ -Xlinker --gc-sections $(NATIVE_LIBS)
 
+# The real plugins, the tests load them.
+# Only the flags of make are passed: our command line variables do not apply there, and the unknown ones are errors.
+.PHONY: test_plugins
+test_plugins:
+	@MAKEFLAGS="$${MAKEFLAGS%%-- *}" $(MAKE) --no-print-directory -C ../plugins -f makefile_all_gcc_linux check CC="$(CC)" CXX="$(CXX)"
+
 # All the temporary files stay in the output directory
 .PHONY: test
 ifeq ($(ENABLE_TESTS),1)
-test: $(TEST_RUNNER)
+test: $(TEST_RUNNER) test_plugins
 	TMPDIR="$(abspath $(OBJDIR))" $(TEST_RUNNER) --warn NoAssertions
 
 check: | test

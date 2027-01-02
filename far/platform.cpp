@@ -67,8 +67,16 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "format.hpp"
 
 #ifndef _WIN32
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <gelf.h>
+#include <link.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <systemd/sd-bus.h>
+
+// Our own ELF header in the memory, provided by the linker
+extern "C" const ElfW(Ehdr) __ehdr_start __attribute__((visibility("hidden")));
 #endif
 
 //----------------------------------------------------------------------------
@@ -1265,13 +1273,18 @@ bool is_interactive_user_session()
 	// An invisible window station suggests that we aren't interactive.
 	return flags::check_one(Flags.dwFlags, WSF_VISIBLE);
 }
+#endif
 
 namespace rtdl
 	{
 		void module::module_deleter::operator()(HMODULE Module) const
 		{
+#ifdef _WIN32
 			if (!FreeLibrary(Module))
 				LOGWARNING(L"FreeLibrary({}): {}"sv, static_cast<void const*>(Module), os::last_error());
+#else
+			dlclose(Module);
+#endif
 		}
 
 		module::module(string_view const Name, bool const AlternativeLoad):
@@ -1297,6 +1310,7 @@ namespace rtdl
 
 			if (!m_module)
 			{
+#ifdef _WIN32
 				LOGDEBUG(L"LoadLibraryEx({})"sv, m_name);
 				m_module.emplace(LoadLibraryEx(m_name.c_str(), nullptr, 0));
 
@@ -1309,10 +1323,28 @@ namespace rtdl
 
 				if (!*m_module)
 					LOGWARNING(L"LoadLibraryEx({}): {}"sv, m_name, os::last_error());
+#else
+				// RTLD_NOW: if something is missing, it must be an error here, not a crash later.
+				// RTLD_LOCAL: modules must not see the symbols of each other.
+				// There is no alternative load: where to look for the dependencies is up to the library itself (RUNPATH).
+				const auto NativeName = fs::to_native(m_name);
+				// An empty name is not an error for dlopen, it is the program itself
+				m_module.emplace(NativeName.empty()? nullptr : static_cast<HMODULE>(dlopen(NativeName.c_str(), RTLD_NOW | RTLD_LOCAL)));
+
+				if (!*m_module)
+					m_LoadError = NativeName.empty()? L"Invalid file name"s : fs::from_native(dlerror());
+#endif
 			}
 
 			if (!*m_module && Mandatory)
+			{
+#ifdef _WIN32
 				throw far_fatal_exception(far::format(L"Error loading {}"sv, m_name));
+#else
+				// exception.cpp is not ported yet
+				throw std::runtime_error("Error loading " + fs::to_native(m_name) + ": " + fs::to_native(m_LoadError));
+#endif
+			}
 
 			return m_module->get();
 		}
@@ -1320,7 +1352,26 @@ namespace rtdl
 		FARPROC module::get_proc_address(const char* const Name) const
 		{
 			const auto& Module = get_module(true);
+#ifdef _WIN32
 			return ::GetProcAddress(Module, Name);
+#else
+			const auto Symbol = dlsym(Module, Name);
+			if (!Symbol)
+				return nullptr;
+
+			// dlsym also looks in the dependencies of the module, GetProcAddress does not.
+			// A function with the same name in some other library is not an export of this one.
+			link_map* ModuleMap;
+			if (dlinfo(Module, RTLD_DI_LINKMAP, &ModuleMap) != 0)
+				return nullptr;
+
+			Dl_info Info;
+			void* SymbolMap;
+			if (!dladdr1(Symbol, &Info, &SymbolMap, RTLD_DL_LINKMAP) || SymbolMap != ModuleMap)
+				return nullptr;
+
+			return std::bit_cast<FARPROC>(Symbol);
+#endif
 		}
 
 		opaque_function_pointer::opaque_function_pointer(const module& Module, const char* Name):
@@ -1341,9 +1392,146 @@ namespace rtdl
 			if (const auto Pointer = *m_Pointer; Pointer || !Mandatory)
 				return Pointer;
 
+#ifdef _WIN32
 			throw far_fatal_exception(far::format(L"{}!{} is missing"sv, m_Module->name(), encoding::ascii::get_chars(m_Name)));
+#else
+			// exception.cpp is not ported yet
+			throw std::runtime_error(fs::to_native(m_Module->name()) + '!' + m_Name + " is missing");
+#endif
 		}
+
+#ifndef _WIN32
+		namespace
+		{
+			struct elf_closer
+			{
+				void operator()(Elf* const Object) const noexcept
+				{
+					elf_end(Object);
+				}
+			};
+		}
+
+		bool find_export(string_view const FileName, function_ref<bool(std::string_view)> const Callback, string& Reason)
+		{
+			const auto fail = [&](string_view const Str)
+			{
+				Reason = Str;
+				return false;
+			};
+
+			const auto fail_errno = [&]
+			{
+				return fail(format_errno(errno));
+			};
+
+			const auto fail_elf = [&]
+			{
+				return fail(fs::from_native(elf_errmsg(-1)));
+			};
+
+			const auto NativeName = fs::to_native(FileName);
+			if (NativeName.empty())
+				return fail(L"invalid file name"sv);
+
+			// O_NONBLOCK: do not wait for the other side if it is a FIFO
+			const fs::detail::file_descriptor File(open(NativeName.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK));
+			if (!File)
+				return fail_errno();
+
+			struct stat Status;
+			if (fstat(File.native_handle(), &Status) != 0)
+				return fail_errno();
+
+			if (!S_ISREG(Status.st_mode))
+				return fail(L"not a regular file"sv);
+
+			if (elf_version(EV_CURRENT) == EV_NONE)
+				return fail_elf();
+
+			// Not ELF_C_READ_MMAP: if somebody truncates the file, it must be an error, not SIGBUS
+			const std::unique_ptr<Elf, elf_closer> Object(elf_begin(File.native_handle(), ELF_C_READ, nullptr));
+			if (!Object)
+				return fail_elf();
+
+			if (elf_kind(Object.get()) != ELF_K_ELF)
+				return fail(L"not an ELF file"sv);
+
+			GElf_Ehdr Header;
+			if (!gelf_getehdr(Object.get(), &Header))
+				return fail_elf();
+
+			if (Header.e_type != ET_DYN)
+				return fail(far::format(L"not a shared library ({})"sv, Header.e_type));
+
+			if (
+				Header.e_machine != __ehdr_start.e_machine ||
+				Header.e_ident[EI_CLASS] != __ehdr_start.e_ident[EI_CLASS] ||
+				Header.e_ident[EI_DATA] != __ehdr_start.e_ident[EI_DATA]
+			)
+				return fail(far::format(L"machine type is {}, expected {}"sv, Header.e_machine, __ehdr_start.e_machine));
+
+			Elf_Data* Symbols{};
+			size_t SymbolNames{};
+
+			for (Elf_Scn* Section{}; (Section = elf_nextscn(Object.get(), Section)) != nullptr;)
+			{
+				GElf_Shdr SectionHeader;
+				if (!gelf_getshdr(Section, &SectionHeader))
+					return fail_elf();
+
+				if (SectionHeader.sh_type != SHT_DYNSYM && SectionHeader.sh_type != SHT_DYNAMIC)
+					continue;
+
+				const auto Data = elf_getdata(Section, nullptr);
+				if (!Data)
+					return fail_elf();
+
+				if (SectionHeader.sh_type == SHT_DYNSYM)
+				{
+					Symbols = Data;
+					SymbolNames = SectionHeader.sh_link;
+					continue;
+				}
+
+				// Position-independent executables have the same type as libraries, but cannot be loaded
+				GElf_Dyn Entry;
+				for (int i = 0; gelf_getdyn(Data, i, &Entry) && Entry.d_tag != DT_NULL; ++i)
+				{
+					if (Entry.d_tag == DT_FLAGS_1 && Entry.d_un.d_val & DF_1_PIE)
+						return fail(L"not a shared library, but an executable"sv);
+				}
+			}
+
+			if (!Symbols)
+				return fail(L"no dynamic symbols"sv);
+
+			GElf_Sym Symbol;
+			for (int i = 0; gelf_getsym(Symbols, i, &Symbol); ++i)
+			{
+				const auto Type = GELF_ST_TYPE(Symbol.st_info);
+
+				if (
+					Symbol.st_shndx == SHN_UNDEF || // Import
+					GELF_ST_BIND(Symbol.st_info) == STB_LOCAL ||
+					(Type != STT_FUNC && Type != STT_GNU_IFUNC)
+				)
+					continue;
+
+				const auto Name = elf_strptr(Object.get(), SymbolNames, Symbol.st_name);
+				if (!Name)
+					return fail_elf();
+
+				if (Callback(Name))
+					return true;
+			}
+
+			return fail(L"no known exports found"sv);
+		}
+#endif
 	}
+
+#ifdef _WIN32
 
 	namespace uuid
 	{
@@ -1438,6 +1626,237 @@ TEST_CASE("platform.rtdl")
 		REQUIRE(!Pointer);
 		REQUIRE_THROWS_AS(Pointer(), far_fatal_exception);
 	}
+}
+#else
+TEST_CASE("platform.rtdl.posix")
+{
+	{
+		os::rtdl::module const Module(L"libc.so.6"sv);
+		REQUIRE(Module);
+		REQUIRE(Module.load_error().empty());
+		REQUIRE(Module.GetProcAddress<void*>("strlen"));
+		REQUIRE(!Module.GetProcAddress<void*>("¡Dame tu mano"));
+
+		{
+			os::rtdl::function_pointer<int(int)> const Pointer(Module, "toupper");
+			REQUIRE(Pointer);
+			REQUIRE(Pointer('a') == 'A');
+		}
+
+		{
+			os::rtdl::function_pointer<void()> const Pointer(Module, "Y venga conmigo!");
+			REQUIRE(!Pointer);
+			REQUIRE_THROWS_AS(Pointer(), std::runtime_error);
+		}
+	}
+
+	{
+		// It depends on libc and dlsym finds its functions too, but they are not exported from here
+		os::rtdl::module const Module(L"libstdc++.so.6"sv);
+		REQUIRE(Module);
+		REQUIRE(Module.GetProcAddress<void*>("__cxa_throw"));
+		REQUIRE(!Module.GetProcAddress<void*>("toupper"));
+	}
+
+	for (const auto& i: { L"/dev/null"sv, L"/nonexistent/module.so"sv, L"libc.so.6\0"sv })
+	{
+		os::rtdl::module const Module(i);
+		REQUIRE(!Module);
+		REQUIRE(!Module.load_error().empty());
+
+		REQUIRE_THROWS_AS(Module.GetProcAddress<void*>("¡Vámonos al viaje para buscar los sonidos mágicos"), std::runtime_error);
+
+		os::rtdl::function_pointer<void()> const Pointer(Module, "De Ecuador!");
+		REQUIRE(!Pointer);
+		REQUIRE_THROWS_AS(Pointer(), std::runtime_error);
+	}
+}
+
+// native_plugin_factory cannot be linked until log.cpp and the user interface are ported.
+// These tests cover what it consists of: find_export with the same condition and the original native_plugin_module.
+#include "plclass.hpp"
+
+static bool is_native_plugin(string_view const FileName, string& Reason)
+{
+	return os::rtdl::find_export(FileName, [](std::string_view const Name){ return Name == "GetGlobalInfoW"sv; }, Reason);
+}
+
+static bool is_loaded(string_view const FileName)
+{
+	const auto Module = dlopen(os::fs::to_native(FileName).c_str(), RTLD_LAZY | RTLD_NOLOAD);
+	if (!Module)
+		return false;
+
+	dlclose(Module);
+	return true;
+}
+
+// Built by the test_plugins target, the current directory is far
+static constexpr struct
+{
+	string_view FileName, Title;
+}
+TestPlugins[]
+{
+	{ L"../plugins/align/Release.64.linux.gcc/Align.so"sv,           L"Align"sv },
+	{ L"../plugins/autowrap/Release.64.linux.gcc/AutoWrap.so"sv,     L"AutoWrap"sv },
+	{ L"../plugins/brackets/Release.64.linux.gcc/Brackets.so"sv,     L"Brackets"sv },
+	{ L"../plugins/drawline/Release.64.linux.gcc/DrawLine.so"sv,     L"DrawLine"sv },
+	{ L"../plugins/editcase/Release.64.linux.gcc/EditCase.so"sv,     L"EditCase"sv },
+	{ L"../plugins/filecase/Release.64.linux.gcc/FileCase.so"sv,     L"FileCase"sv },
+	{ L"../plugins/hlfviewer/Release.64.linux.gcc/HlfViewer.so"sv,   L"HlfViewer"sv },
+	{ L"../plugins/samefolder/Release.64.linux.gcc/SameFolder.so"sv, L"SameFolder"sv },
+};
+
+TEST_CASE("platform.rtdl.posix.plugins")
+{
+	for (const auto& i: TestPlugins)
+	{
+		INFO(os::fs::to_native(i.FileName));
+
+		string Reason;
+		const auto IsPlugin = is_native_plugin(i.FileName, Reason);
+		INFO(os::fs::to_native(Reason));
+		REQUIRE(IsPlugin);
+
+		std::vector<std::string> Exports;
+		REQUIRE(!os::rtdl::find_export(i.FileName, [&](std::string_view const Name)
+		{
+			Exports.emplace_back(Name);
+			return false;
+		},
+		Reason));
+
+		// The search must not load anything
+		REQUIRE(!is_loaded(i.FileName));
+
+		{
+			native_plugin_module const Module(i.FileName);
+			const auto IsModuleLoaded = Module.operator bool();
+			INFO(os::fs::to_native(Module.load_error()));
+			REQUIRE(IsModuleLoaded);
+			REQUIRE(is_loaded(i.FileName));
+
+			for (const auto& Name: Exports)
+			{
+				INFO(Name);
+				REQUIRE(Module.GetProcAddress<plugin_factory::function_address>(Name.c_str()));
+			}
+
+			REQUIRE(Module.GetProcAddress<plugin_factory::function_address>("SetStartupInfoW"));
+			REQUIRE(!Module.GetProcAddress<plugin_factory::function_address>("GetMinFarVersionW"));
+			// Imported, not exported
+			REQUIRE(!Module.GetProcAddress<plugin_factory::function_address>("malloc"));
+
+			const auto GetInfo = Module.GetProcAddress<void(WINAPI*)(GlobalInfo*)>("GetGlobalInfoW");
+			REQUIRE(GetInfo);
+			GlobalInfo Info{ sizeof(Info) };
+			GetInfo(&Info);
+			REQUIRE(Info.StructSize == sizeof(Info));
+			REQUIRE(Info.Title == i.Title);
+			REQUIRE(*Info.Description);
+			REQUIRE(*Info.Author);
+		}
+
+		REQUIRE(!is_loaded(i.FileName));
+	}
+}
+
+TEST_CASE("platform.rtdl.posix.not_plugins")
+{
+	string Reason;
+
+	const auto check = [&](string_view const FileName)
+	{
+		INFO(os::fs::to_native(FileName));
+		Reason.clear();
+		REQUIRE(!is_native_plugin(FileName, Reason));
+		REQUIRE(!Reason.empty());
+	};
+
+	check(L""sv);
+	check(L"/nonexistent/plugin.so"sv);
+	check(L"/dev/null"sv);
+	check(L"/"sv);
+
+	check(L"/proc/self/exe"sv);
+	REQUIRE(Reason == L"not a shared library, but an executable"sv);
+
+	// A library, but not a plugin
+	{
+		Dl_info Info;
+		REQUIRE(dladdr(std::bit_cast<void*>(&dlopen), &Info));
+		check(os::fs::from_native(Info.dli_fname));
+		REQUIRE(Reason == L"no known exports found"sv);
+	}
+
+	const auto Root = std::getenv("TMPDIR");
+	auto Directory = std::string(Root? Root : "/tmp") + "/far_rtdl_XXXXXX";
+	REQUIRE(mkdtemp(Directory.data()));
+
+	const auto NativeName = Directory + "/plugin.so";
+	const auto FileName = os::fs::from_native(NativeName);
+
+	SCOPE_EXIT
+	{
+		unlink(NativeName.c_str());
+		rmdir(Directory.c_str());
+	};
+
+	// Must not wait for the other side
+	REQUIRE(mkfifo(NativeName.c_str(), 0600) == 0);
+	check(FileName);
+	REQUIRE(Reason == L"not a regular file"sv);
+	REQUIRE(unlink(NativeName.c_str()) == 0);
+
+	const auto write = [&](std::string_view const Data)
+	{
+		std::ofstream Stream(NativeName, std::ios::binary | std::ios::trunc);
+		Stream.write(Data.data(), Data.size());
+		Stream.close();
+		REQUIRE(!Stream.fail());
+	};
+
+	write({});
+	check(FileName);
+
+	write("GetGlobalInfoW"sv);
+	check(FileName);
+	REQUIRE(Reason == L"not an ELF file"sv);
+
+	std::string Plugin;
+	{
+		std::ifstream Stream(os::fs::to_native(TestPlugins[0].FileName), std::ios::binary);
+		Plugin.assign(std::istreambuf_iterator<char>(Stream), {});
+		REQUIRE(Plugin.size() > sizeof(Elf64_Ehdr));
+	}
+
+	write(Plugin);
+	REQUIRE(is_native_plugin(FileName, Reason));
+
+	// The section headers are at the end, so there is always something missing.
+	// Only the search: nobody promises that the system can safely load a damaged library.
+	for (size_t Size = 1; Size < Plugin.size(); Size += std::max(Size / 7, size_t{ 1 }))
+	{
+		write(std::string_view(Plugin).substr(0, Size));
+		check(FileName);
+	}
+
+	const auto check_header = [&](size_t const Offset, Elf64_Half const Value)
+	{
+		auto Copy = Plugin;
+		std::memcpy(Copy.data() + Offset, &Value, sizeof(Value));
+		write(Copy);
+		check(FileName);
+
+		// The system must agree
+		native_plugin_module const Module(FileName);
+		REQUIRE(!Module);
+		REQUIRE(!Module.load_error().empty());
+	};
+
+	check_header(offsetof(Elf64_Ehdr, e_machine), EM_AARCH64);
+	check_header(offsetof(Elf64_Ehdr, e_type), ET_REL);
 }
 #endif
 

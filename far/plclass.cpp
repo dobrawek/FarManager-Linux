@@ -164,7 +164,12 @@ plugin_factory::plugin_module_ptr native_plugin_factory::Create(const string& fi
 	auto Module = std::make_unique<native_plugin_module>(filename);
 	if (!*Module)
 	{
+#ifdef _WIN32
 		const auto ErrorState = os::last_error();
+#else
+		const error_state_ex ErrorState{ {}, Module->load_error() };
+		LOGWARNING(L"dlopen({}): {}"sv, filename, Module->load_error());
+#endif
 
 		Module.reset();
 
@@ -200,6 +205,7 @@ bool native_plugin_factory::FindExport(const std::string_view ExportName) const
 
 bool native_plugin_factory::IsPlugin(const string& FileName) const
 {
+#ifdef _WIN32
 	if (!ends_with_icase(FileName, L".dll"sv))
 		return false;
 
@@ -215,8 +221,23 @@ bool native_plugin_factory::IsPlugin(const string& FileName) const
 	Stream.exceptions(Stream.badbit | Stream.failbit);
 
 	return IsPlugin(FileName, Stream);
+#else
+	if (!FileName.ends_with(L".so"sv))
+		return false;
+
+	string Reason;
+	if (!os::rtdl::find_export(FileName, [&](std::string_view const Name){ return FindExport(Name); }, Reason))
+	{
+		LOGDEBUG(L"Not a {} plugin: {} in {}"sv, kind(), Reason, FileName);
+		return false;
+	}
+
+	LOGTRACE(L"Found a {} plugin: {}"sv, kind(), FileName);
+	return true;
+#endif
 }
 
+#ifdef _WIN32
 bool native_plugin_factory::IsPlugin(string_view const FileName, std::istream& Stream) const
 {
 	IMAGE_DOS_HEADER DosHeader;
@@ -358,6 +379,7 @@ bool native_plugin_factory::IsPlugin(string_view const FileName, std::istream& S
 	LOGDEBUG(L"Not a {} plugin: no known exports found in {}"sv, kind(), FileName);
 	return false;
 }
+#endif
 
 static void PrepareModulePath(string_view const ModuleName)
 {
@@ -1223,8 +1245,7 @@ void Plugin::ExecuteFunctionImpl(export_index const ExportId, function_ref<void(
 		m_Factory->Owner()->UnloadPlugin(this, ExportId);
 	};
 
-	seh_try_with_ui(
-	[&]
+	const auto Execute = [&]
 	{
 		Prologue();
 		increase_activity();
@@ -1252,10 +1273,14 @@ void Plugin::ExecuteFunctionImpl(export_index const ExportId, function_ref<void(
 			HandleFailure();
 		},
 		Location);
-	},
-	HandleFailure,
-	this,
-	Location);
+	};
+
+#ifdef _WIN32
+	seh_try_with_ui(Execute, HandleFailure, this, Location);
+#else
+	// There is no SEH here. C++ exceptions are handled above, but a hardware fault in a plugin is a fatal signal for the whole process.
+	Execute();
+#endif
 }
 
 class custom_plugin_module final: public i_plugin_module
@@ -1402,6 +1427,10 @@ private:
 			m_Module(Filename),
 			m_IsValid(pInitialize && pIsPlugin && pCreateInstance && pGetFunctionAddress && pGetError && pDestroyInstance && pFree)
 		{
+#ifndef _WIN32
+			if (!m_Module)
+				LOGWARNING(L"dlopen({}): {}"sv, Filename, m_Module.load_error());
+#endif
 		}
 
 		bool IsValid() const { return m_IsValid; }

@@ -420,6 +420,12 @@ namespace os
 			[[nodiscard]]
 			const string& name() const;
 
+#ifndef _WIN32
+			// The loader explains its errors only in plain text, they are not in errno
+			[[nodiscard]]
+			const string& load_error() const { return m_LoadError; }
+#endif
+
 		private:
 			[[nodiscard]]
 			HMODULE get_module(bool Mandatory) const;
@@ -436,7 +442,18 @@ namespace os
 			string m_name;
 			mutable std::optional<module_ptr> m_module;
 			bool m_AlternativeLoad;
+#ifndef _WIN32
+			mutable string m_LoadError;
+#endif
 		};
+
+#ifndef _WIN32
+		// If the file is a shared library for this platform, passes the names of the functions it exports to the Callback until it returns true.
+		// The file is only read: it is not loaded, and nothing in it is executed.
+		// Returns true if the Callback did, otherwise the explanation is in Reason.
+		[[nodiscard]]
+		bool find_export(string_view FileName, function_ref<bool(std::string_view)> Callback, string& Reason);
+#endif
 
 		class opaque_function_pointer
 		{

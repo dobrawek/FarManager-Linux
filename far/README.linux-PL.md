@@ -6,7 +6,7 @@
 z listy `SRCS` w `makefile_gcc` natywnym GCC, plik po pliku, i służy do prowadzenia portu.
 Nie linkuje Fara. Kompilacja dla Windows pozostaje bez zmian.
 
-Wymagania: Linux x86_64, glibc z `statx`, `renameat2` i `fchmodat` bez podążania za dowiązaniami, zamontowany `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config i libsystemd z plikami deweloperskimi (np. `libsystemd-dev`).
+Wymagania: Linux x86_64, glibc z `statx`, `renameat2` i `fchmodat` bez podążania za dowiązaniami, zamontowany `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config, libsystemd i libelf (elfutils) z plikami deweloperskimi (np. `libsystemd-dev`, `libelf-dev`).
 
 Testowano tylko z glibc 2.43 i GCC 15.2.0: kompilację przeniesionych plików i ich testy jednostkowe, nie samego Fara. Minimalna wersja glibc nie jest znana, inne biblioteki C nie były testowane.
 
@@ -15,7 +15,7 @@ Polecenia należy uruchamiać w katalogu `far`:
 | Polecenie | Działanie |
 | --- | --- |
 | `make -f makefile_gcc_linux -j8 check` | Kompiluje już przeniesione pliki i sprawdza, czy powstały niepuste obiekty ELF, a potem uruchamia `test`. Musi się udać. |
-| `make -f makefile_gcc_linux -j8 test` | Linkuje oryginalne pliki z `TEST_SRCS` z programem uruchamiającym Catch2 (`testing_native.cpp`) i wykonuje ich testy jednostkowe. Musi się udać. |
+| `make -f makefile_gcc_linux -j8 test` | Linkuje oryginalne pliki z `TEST_SRCS` z programem uruchamiającym Catch2 (`testing_native.cpp`) i wykonuje ich testy jednostkowe. Buduje też przeniesione wtyczki, bo testy je ładują. Musi się udać. |
 | `make -f makefile_gcc_linux -j8 status` | Próbuje skompilować wszystkie pliki, wypisuje podsumowanie i pierwszy błąd każdego nieudanego. |
 | `make -f makefile_gcc_linux main` | Kompiluje oryginalny `main.cpp`. Musi się udać. |
 | `make -f makefile_gcc_linux -j8 -k` | Kompiluje wszystko. |
@@ -48,7 +48,7 @@ Zasady:
 - `/` nigdy nie jest skracane do pustego napisu i jest zachowywane przez `path::join`.
 - Prefiks wtyczki to wszystko przed pierwszym `:`, o ile nie zawiera `/`: `far:config` ma prefiks, a `/tmp/a:b`, `katalog/a:b` i `./a:b` to ścieżki. `a:b` ma prefiks, plik o tej nazwie to `./a:b`.
 - `ConvertNameToFull` usuwa `katalog/..` tylko wtedy, gdy `katalog` jest prawdziwym katalogiem, a system potrafi w tym momencie odnaleźć `katalog/..`. `dowiązanie/..`, `brak/..` oraz `..` po katalogu bez prawa przeszukiwania pozostają bez zmian, więc ścieżka, której nie da się odnaleźć, nie staje się poprawna. To samo dotyczy `.` na końcu. Końcowy ukośnik jest zachowywany. Równoczesne lub późniejsze zmiany w systemie plików mogą sprawić, że wynik będzie się różnił od źródła.
-- `equal_paths` rozróżnia wielkość liter, `/tmp/A` i `/tmp/a` to różne katalogi. Na razie używają go tylko panele (w tym drzewo), menu dysków, katalog wiersza poleceń, ścieżki profili, edytor i obliczanie rozmiaru katalogów.
+- `equal_paths` rozróżnia wielkość liter, `/tmp/A` i `/tmp/a` to różne katalogi. Na razie używają go tylko panele (w tym drzewo), menu dysków, katalog wiersza poleceń, ścieżki profili, edytor, obliczanie rozmiaru katalogów i wyszukiwanie załadowanej wtyczki po ścieżce.
 - `ConvertNameToReal` rozwija dowiązania. Nieistniejąca część jest dołączana bez zmian.
 - Nie ma krótkich nazw: `ConvertNameToShort` i `ConvertNameToLong` zwracają nazwę źródłową.
 - Nieprzeniesione: `ConvertNameToUNC` (błąd linkera), `kernel_path` i `get_volume_drive` (błędy kompilacji). `unique_name` jest przeniesione, ale nieprzetestowane.
@@ -173,6 +173,14 @@ Wtyczki w Linuksie. Polecenia należy uruchamiać w katalogu `plugins`:
 - `plugins/common/posix/windows.h` zawiera tylko typy i funkcje tekstowe używane przez przeniesione wtyczki. Zakaz zaślepek obowiązuje także tam. Porównywanie jest binarne, nie językowe.
 - Nazwy plików należy konwertować przez `plugins/common/posix/native_name.hpp`: zasady są takie same jak w `os::fs`, także dla nazw niebędących UTF-8.
 - Linkowanie z `-z defs`: użycie nieprzeniesionego API jest błędem kompilacji lub linkowania.
+
+Ładowanie wtyczek (`plclass`, `os::rtdl`) w Linuksie:
+- To oryginalna `native_plugin_factory`. Kompiluje się, ale nie da się jej zlinkować ani uruchomić, dopóki nie zostaną przeniesione `log`, `exception_handler` i interfejs użytkownika. Testy obejmują to, co wywołuje: na 8 powyższych wtyczkach znajdują eksporty, ładują oryginalny `native_plugin_module`, pobierają funkcje, wywołują `GetGlobalInfoW` i wyładowują moduł. `SetStartupInfoW` i wszystko, co następuje po nim, nie było testowane w Farze.
+- Wtyczka to plik `*.so` (wielkość liter ma znaczenie), który eksportuje `GetGlobalInfoW`. Tak jak w Windows, wyszukiwanie tylko czyta plik (`os::rtdl::find_export`, libelf): niczego nie ładuje ani nie wykonuje. Programy, biblioteki dla innych architektur, biblioteki bez nagłówków sekcji, potoki i urządzenia nie są wtyczkami. Przyczyna trafia do logu.
+- Moduły są ładowane z `RTLD_NOW | RTLD_LOCAL`: brak zależności lub symbolu to błąd z tekstem z `dlerror`. Zależności nie są szukane w katalogu wtyczki, należy użyć `RUNPATH` z `$ORIGIN`.
+- Eksporty modułu to tylko jego własne funkcje, a nie funkcje jego zależności.
+- `dlclose` nie gwarantuje wyładowania biblioteki, np. gdy ma ona symbole `STB_GNU_UNIQUE`. 8 powyższych wtyczek jest wyładowywanych.
+- Wyjątki C++ z wtyczek są obsługiwane tak jak w Windows. Nie ma SEH: awaria wtyczki to awaria Fara.
 
 Uruchamianie (`main.cpp`) w Linuksie:
 - Kompiluje się, ale nie da się go jeszcze zlinkować ani uruchomić: duża część wywoływanego kodu jest w nieprzeniesionych plikach, np. `interf`, `log`, `exception_handler`.
