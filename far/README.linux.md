@@ -145,8 +145,10 @@ Keyboard (`keyboard`) on Linux:
 
 Text, time and waiting on Linux:
 - Case conversion and character classes use the `C.UTF-8` locale, whatever the user has. If there is none, the locale of the user, then only ASCII. The results can differ from Windows for rare characters.
-- Ported: unnamed events, `wait_any`, ordinal comparison, the time functions that do not depend on the locale of the user. Failures of events are `std::system_error`.
-- Not ported, linker errors: threads, mutexes, timers, `wait_all`, linguistic and invariant sorting, fuzzy search, the locale of the user. Named events fail with `ENOTSUP`.
+- Ported: threads, unnamed events, `wait_any`, `wait_all`, ordinal comparison, the time functions that do not depend on the locale of the user. Failures of threads, events and waiting are `std::system_error`.
+- `os::thread` can be waited for together with events. It is signaled when its function has returned and its `thread_local` objects are destroyed, `join` waits for the thread itself. `get_id` is the system id, the same as in `/proc/self/task`. A running thread needs two descriptors.
+- `wait_all` resets automatic events only when everything is signaled at the same time. If another thread takes one of them at that very moment, the rest are set again, so for an instant they can look reset. The same handle twice is `EINVAL`.
+- Not ported, linker errors: mutexes (`os::mutex`, `os::shared_mutex`), timers, linguistic and invariant sorting, fuzzy search, the locale of the user. Named events fail with `ENOTSUP`.
 
 Regular expressions (`RegExp`) on Linux:
 - This is the original engine, and its original tests run too. In the tests `exception.cpp` is compiled without logging and stack traces (`EXCEPTION_NO_LOG_AND_TRACER`), because `log` and `tracer` are not ported. Far itself never uses this mode.

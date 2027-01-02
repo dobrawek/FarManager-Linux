@@ -135,6 +135,10 @@ namespace os::concurrency
 		}
 
 		unsigned int m_ThreadId{};
+#ifndef _WIN32
+		// The handle is only an event that is set when the thread exits
+		std::thread m_Thread;
+#endif
 	};
 
 	class mutex: public handle

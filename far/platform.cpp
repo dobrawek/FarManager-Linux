@@ -241,29 +241,138 @@ namespace os
 			}
 		}
 
-		// Not for the console input: if there are some bytes, it does not mean that there is a record. See console::WaitForInput.
-		[[nodiscard]]
-		static std::optional<size_t> multi_wait(std::span<HANDLE const> const Handles, std::optional<std::chrono::milliseconds> const Timeout = {})
+		// All or nothing
+		static bool acquire_all(std::span<HANDLE const> const Handles)
 		{
-			assert(!Handles.empty());
+			// Otherwise two threads could endlessly take the events from each other
+			static std::mutex Mutex;
+			SCOPED_ACTION(std::scoped_lock)(Mutex);
 
-			using clock = std::chrono::steady_clock;
-			const auto End = Timeout? std::optional(clock::now() + *Timeout) : std::nullopt;
+			for (const auto i: std::views::iota(0uz, Handles.size()))
+			{
+				if (acquire(Handles[i]))
+					continue;
 
+				// Someone who waits for only one of them was faster. Return what we have already taken.
+				for (const auto Handle: Handles.first(i))
+				{
+					if (!is_automatic(Handle))
+						continue;
+
+					const uint64_t Value = 1;
+					while (::write(terminal::to_descriptor(Handle), &Value, sizeof(Value)) < 0)
+					{
+						// An overflow, i.e. it is already set
+						if (errno == EAGAIN)
+							break;
+
+						if (errno != EINTR)
+							throw_errno("write");
+					}
+				}
+
+				return false;
+			}
+
+			return true;
+		}
+
+		using wait_clock = std::chrono::steady_clock;
+
+		static std::optional<wait_clock::time_point> get_wait_end(std::optional<std::chrono::milliseconds> const Timeout)
+		{
+			return Timeout? std::optional(wait_clock::now() + *Timeout) : std::nullopt;
+		}
+
+		static int get_poll_timeout(std::optional<wait_clock::time_point> const End)
+		{
+			return End?
+				static_cast<int>(std::clamp<long long>(std::chrono::ceil<std::chrono::milliseconds>(*End - wait_clock::now()).count(), 0, std::numeric_limits<int>::max())) :
+				-1;
+		}
+
+		static std::vector<pollfd> make_poll(std::span<HANDLE const> const Handles)
+		{
 			std::vector<pollfd> Poll;
 			Poll.reserve(Handles.size());
 			std::ranges::transform(Handles, std::back_inserter(Poll), [](HANDLE const Handle)
 			{
 				return pollfd{ terminal::to_descriptor(Handle), POLLIN, 0 };
 			});
+			return Poll;
+		}
+
+		[[nodiscard]]
+		static bool multi_wait_all(std::span<HANDLE const> const Handles, std::optional<std::chrono::milliseconds> const Timeout = {})
+		{
+			assert(!Handles.empty());
+
+			// Same as in Windows. Besides, an automatic event cannot be acquired twice.
+			for (const auto i: std::views::iota(0uz, Handles.size()))
+			{
+				if (std::ranges::count(Handles.first(i), Handles[i]))
+				{
+					errno = EINVAL;
+					throw_errno("wait_all");
+				}
+			}
+
+			const auto End = get_wait_end(Timeout);
+			auto Poll = make_poll(Handles);
 
 			for (;;)
 			{
-				const auto PollTimeout = End?
-					static_cast<int>(std::clamp<long long>(std::chrono::ceil<std::chrono::milliseconds>(*End - clock::now()).count(), 0, std::numeric_limits<int>::max())) :
-					-1;
+				// It is not enough that each of them was signaled at some point, they should be signaled at the same time
+				if (::poll(Poll.data(), Poll.size(), 0) < 0)
+				{
+					if (errno == EINTR)
+						continue;
 
-				const auto Result = ::poll(Poll.data(), Poll.size(), PollTimeout);
+					throw_errno("poll");
+				}
+
+				if (std::ranges::any_of(Poll, [](pollfd const& i){ return (i.revents & POLLNVAL) != 0; }))
+				{
+					errno = EBADF;
+					throw_errno("poll");
+				}
+
+				const auto AllReady = std::ranges::all_of(Poll, [](pollfd const& i){ return i.revents != 0; });
+				if (AllReady && acquire_all(Handles))
+					return true;
+
+				if (End && wait_clock::now() >= *End)
+					return false;
+
+				// Another thread was faster, there is nothing to wait for until we know what it has taken
+				if (AllReady)
+					continue;
+
+				// Wait only for the rest, the ready ones would wake us up immediately. Negative descriptors are ignored.
+				auto Pending = Poll;
+				for (auto& i: Pending)
+				{
+					if (i.revents)
+						i.fd = -1;
+				}
+
+				if (::poll(Pending.data(), Pending.size(), get_poll_timeout(End)) < 0 && errno != EINTR)
+					throw_errno("poll");
+			}
+		}
+
+		// Not for the console input: if there are some bytes, it does not mean that there is a record. See console::WaitForInput.
+		[[nodiscard]]
+		static std::optional<size_t> multi_wait(std::span<HANDLE const> const Handles, std::optional<std::chrono::milliseconds> const Timeout = {})
+		{
+			assert(!Handles.empty());
+
+			const auto End = get_wait_end(Timeout);
+			auto Poll = make_poll(Handles);
+
+			for (;;)
+			{
+				const auto Result = ::poll(Poll.data(), Poll.size(), get_poll_timeout(End));
 
 				if (Result < 0 && errno != EINTR)
 					throw_errno("poll");
@@ -283,7 +392,7 @@ namespace os
 					}
 				}
 
-				if (End && clock::now() >= *End)
+				if (End && wait_clock::now() >= *End)
 					return {};
 			}
 		}
@@ -322,17 +431,23 @@ namespace os
 #endif
 		}
 
-#ifdef _WIN32
 		bool handle_implementation::wait_all(std::chrono::milliseconds const Timeout, span<HANDLE const> const Handles)
 		{
+#ifdef _WIN32
 			return multi_wait(Handles, true, Timeout).has_value();
+#else
+			return multi_wait_all(Handles, Timeout);
+#endif
 		}
 
 		void handle_implementation::wait_all(span<HANDLE const> const Handles)
 		{
+#ifdef _WIN32
 			(void)multi_wait(Handles, true);
-		}
+#else
+			(void)multi_wait_all(Handles);
 #endif
+		}
 
 		HANDLE handle_implementation::normalise(HANDLE const Handle)
 		{

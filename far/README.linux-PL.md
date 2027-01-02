@@ -145,8 +145,10 @@ Klawiatura (`keyboard`) w Linuksie:
 
 Tekst, czas i oczekiwanie w Linuksie:
 - Zmiana wielkości liter i klasy znaków używają locale `C.UTF-8`, niezależnie od ustawień użytkownika. Jeśli go nie ma, używane jest locale użytkownika, a w ostateczności tylko ASCII. Dla rzadkich znaków wyniki mogą się różnić od Windows.
-- Przeniesione: nienazwane zdarzenia, `wait_any`, porównywanie binarne i funkcje czasu niezależne od locale użytkownika. Błędy zdarzeń to `std::system_error`.
-- Nieprzeniesione, błędy linkera: wątki, muteksy, timery, `wait_all`, sortowanie językowe i niezmienne (invariant), wyszukiwanie rozmyte, locale użytkownika. Nazwane zdarzenia kończą się błędem `ENOTSUP`.
+- Przeniesione: wątki, nienazwane zdarzenia, `wait_any`, `wait_all`, porównywanie binarne i funkcje czasu niezależne od locale użytkownika. Błędy wątków, zdarzeń i oczekiwania to `std::system_error`.
+- Na `os::thread` można czekać razem ze zdarzeniami. Jest sygnalizowany, gdy jego funkcja się zakończyła, a jego obiekty `thread_local` zostały zniszczone, `join` czeka na sam wątek. `get_id` to identyfikator systemowy, ten sam co w `/proc/self/task`. Działający wątek potrzebuje dwóch deskryptorów.
+- `wait_all` resetuje zdarzenia automatyczne dopiero wtedy, gdy wszystko jest sygnalizowane jednocześnie. Jeśli dokładnie w tym momencie inny wątek przejmie jedno z nich, pozostałe są ustawiane ponownie, więc przez chwilę mogą wyglądać na zresetowane. Dwa razy ten sam uchwyt to `EINVAL`.
+- Nieprzeniesione, błędy linkera: muteksy (`os::mutex`, `os::shared_mutex`), timery, sortowanie językowe i niezmienne (invariant), wyszukiwanie rozmyte, locale użytkownika. Nazwane zdarzenia kończą się błędem `ENOTSUP`.
 
 Wyrażenia regularne (`RegExp`) w Linuksie:
 - To oryginalny silnik, działają też jego oryginalne testy. W testach `exception.cpp` jest kompilowany bez logowania i śladów stosu (`EXCEPTION_NO_LOG_AND_TRACER`), bo `log` i `tracer` nie są przeniesione. Sam Far nigdy nie używa tego trybu.

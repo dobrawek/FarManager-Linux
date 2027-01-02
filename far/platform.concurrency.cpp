@@ -59,6 +59,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #ifdef _WIN32
 #include <process.h>
+#else
+#include <future>
 #endif
 
 //----------------------------------------------------------------------------
@@ -105,11 +107,16 @@ namespace os::concurrency
 	{
 		m_Object.unlock();
 	}
+
+	[[noreturn]]
+	static void throw_errno(char const* const Function)
+	{
+		throw std::system_error(errno, std::generic_category(), Function);
+	}
 #endif
 
 	// In POSIX what is under _WIN32 only is not ported yet. Any attempt to use it is a linker error.
 
-#ifdef _WIN32
 	thread::~thread()
 	{
 		finalise();
@@ -127,6 +134,9 @@ namespace os::concurrency
 
 		handle::operator=(std::move(rhs));
 		m_ThreadId = std::exchange(rhs.m_ThreadId, 0);
+#ifndef _WIN32
+		m_Thread = std::move(rhs.m_Thread);
+#endif
 
 		return *this;
 	}
@@ -144,6 +154,9 @@ namespace os::concurrency
 	void thread::detach()
 	{
 		check_joinable();
+#ifndef _WIN32
+		m_Thread.detach();
+#endif
 		close();
 		m_ThreadId = 0;
 	}
@@ -151,26 +164,89 @@ namespace os::concurrency
 	void thread::join()
 	{
 		check_joinable();
+#ifdef _WIN32
 		wait();
+#else
+		m_Thread.join();
+#endif
 		close();
 		m_ThreadId = 0;
 	}
 
 	void thread::check_joinable() const
 	{
-		if (!joinable())
-			throw far_fatal_exception(L"Thread is not joinable"sv);
+		if (joinable())
+			return;
+
+#ifdef _WIN32
+		throw far_fatal_exception(L"Thread is not joinable"sv);
+#else
+		errno = EINVAL;
+		throw_errno("Thread is not joinable");
+#endif
 	}
+
+#ifndef _WIN32
+	namespace
+	{
+		class exit_notifier
+		{
+		public:
+			NONCOPYABLE(exit_notifier);
+
+			explicit exit_notifier(event&& Event):
+				m_Event(std::move(Event))
+			{
+			}
+
+			~exit_notifier()
+			{
+				m_Event.set();
+			}
+
+		private:
+			event m_Event;
+		};
+	}
+#endif
 
 	void thread::starter_impl(proc_type Proc, void* Param)
 	{
+#ifdef _WIN32
 		reset(std::bit_cast<HANDLE>(_beginthreadex(nullptr, 0, Proc, Param, 0, &m_ThreadId)));
 
 		if (!*this)
 			throw far_fatal_exception(L"Can't create thread"sv);
+#else
+		event ExitEvent(event::type::manual, event::state::nonsignaled);
+
+		// The same event, but a separate descriptor: the thread can outlive ours and vice versa
+		const auto Descriptor = fcntl(terminal::to_descriptor(ExitEvent.native_handle()), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+		if (Descriptor < 0)
+			throw_errno("fcntl");
+
+		handle Handle(terminal::to_handle(Descriptor));
+
+		std::promise<unsigned> IdPromise;
+		auto Id = IdPromise.get_future();
+
+		m_Thread = std::thread([Proc, Param, ExitEvent = std::move(ExitEvent), IdPromise = std::move(IdPromise)]() mutable
+		{
+			// The first thread_local object is destroyed after all the others, so the event means that they are gone too, same as in Windows
+			thread_local exit_notifier const Notifier(std::move(ExitEvent));
+
+			IdPromise.set_value(get_current_thread_id());
+			Proc(Param);
+		});
+
+		// The thread owns Param now, so nothing is allowed to fail from here on
+		m_ThreadId = Id.get();
+		handle::operator=(std::move(Handle));
+#endif
 	}
 
 
+#ifdef _WIN32
 	mutex::mutex(string_view const Name):
 		handle(CreateMutex(nullptr, false, EmptyToNull(null_terminated(Name))))
 	{
@@ -277,12 +353,6 @@ namespace os::concurrency
 	{
 	}
 #else
-	[[noreturn]]
-	static void throw_errno(char const* const Function)
-	{
-		throw std::system_error(errno, std::generic_category(), Function);
-	}
-
 	static HANDLE create_event(event::type const Type, string_view const Name)
 	{
 		// Named events are visible to other processes, descriptors are not
@@ -381,6 +451,11 @@ namespace os::concurrency
 
 #include "testing.hpp"
 
+#ifndef _WIN32
+#include <sys/resource.h>
+#include <sys/wait.h>
+#endif
+
 TEST_CASE("platform.concurrency.make_name")
 {
 	struct s
@@ -400,14 +475,22 @@ TEST_CASE("platform.concurrency.make_name")
 
 #ifdef _WIN32
 TEMPLATE_TEST_CASE("platform.concurrency.locking", "", os::critical_section, os::mutex, os::shared_mutex)
+#else
+// The others are not ported yet
+TEMPLATE_TEST_CASE("platform.concurrency.locking", "", os::critical_section)
+#endif
 {
 	std::atomic_int Cookie;
 	TestType Lock1, Lock2;
 
 	os::event const Event(os::event::type::manual, os::event::state::nonsignaled);
+	// The thread can be faster than us
+	os::event const Lock1Acquired(os::event::type::manual, os::event::state::nonsignaled);
 	os::thread const Thread(
 		[&]
 		{
+			Lock1Acquired.wait();
+
 			SCOPED_ACTION(std::scoped_lock)(Lock2);
 			Event.set();
 
@@ -421,6 +504,7 @@ TEMPLATE_TEST_CASE("platform.concurrency.locking", "", os::critical_section, os:
 
 	{
 		SCOPED_ACTION(std::scoped_lock)(Lock1);
+		Lock1Acquired.set();
 		Event.wait();
 
 		Cookie = 1;
@@ -446,7 +530,107 @@ TEST_CASE("platform.concurrency.thread.forwarding")
 	}
 	SUCCEED();
 }
-#endif
+
+TEST_CASE("platform.concurrency.thread")
+{
+	os::event const Finish(os::event::type::manual, os::event::state::nonsignaled);
+
+	// No REQUIRE while something is waiting for Finish: it would never be set
+
+	SECTION("empty")
+	{
+		os::thread Thread;
+		REQUIRE(!Thread.joinable());
+		REQUIRE(!Thread.get_id());
+		// far_fatal_exception in Windows, std::system_error in POSIX
+		REQUIRE_THROWS_AS(Thread.join(), std::runtime_error);
+		REQUIRE_THROWS_AS(Thread.detach(), std::runtime_error);
+	}
+
+	SECTION("id, wait and join")
+	{
+		std::atomic<unsigned> Id{};
+		os::thread Thread([&]{ Id = os::get_current_thread_id(); Finish.wait(); });
+
+		CHECK(Thread.joinable());
+		CHECK(Thread.get_id());
+		CHECK(Thread.get_id() != os::get_current_thread_id());
+		CHECK(!Thread.is_signaled());
+		CHECK(!Thread.is_signaled(20ms));
+
+		Finish.set();
+		Thread.wait();
+		REQUIRE(Thread.is_signaled());
+		REQUIRE(Thread.is_signaled());
+		REQUIRE(Thread.joinable());
+		REQUIRE(Thread.get_id() == Id);
+
+		Thread.join();
+		REQUIRE(!Thread.joinable());
+		REQUIRE(!Thread.get_id());
+	}
+
+	SECTION("auto join")
+	{
+		std::atomic_bool Done{};
+		{
+			os::thread const Thread([&]{ (void)Finish.is_signaled(20ms); Done = true; });
+		}
+		REQUIRE(Done);
+	}
+
+	SECTION("move")
+	{
+		os::thread First([&]{ Finish.wait(); });
+		const auto Id = First.get_id();
+
+		os::thread Second(std::move(First));
+		CHECK(!First.joinable());
+		CHECK(Second.joinable());
+		CHECK(Second.get_id() == Id);
+
+		std::atomic_bool Done{};
+		os::thread Third([&]{ (void)Finish.is_signaled(20ms); Done = true; });
+		// Joins the previous one
+		Third = std::move(Second);
+		CHECK(Done);
+		CHECK(!Second.joinable());
+		CHECK(Third.get_id() == Id);
+		CHECK(!Third.is_signaled());
+
+		Finish.set();
+		Third.join();
+	}
+
+	SECTION("detach")
+	{
+		os::event const Done(os::event::type::manual, os::event::state::nonsignaled);
+		os::thread Thread([&]{ Finish.wait(); Done.set(); });
+
+		Thread.detach();
+		CHECK(!Thread.joinable());
+		CHECK(!Thread.get_id());
+		CHECK(!Done.is_signaled());
+
+		Finish.set();
+		Done.wait();
+	}
+
+	SECTION("wait for several")
+	{
+		os::thread const
+			Slow([&]{ Finish.wait(); }),
+			Fast([]{});
+
+		CHECK(os::handle::wait_any(Slow, Fast) == 1);
+		CHECK(!os::handle::wait_all(20ms, Slow, Fast));
+
+		Finish.set();
+		os::handle::wait_all(Slow, Fast);
+		REQUIRE(os::handle::wait_all(0ms, Slow, Fast));
+		REQUIRE(os::handle::wait_any(Slow, Fast) == 0);
+	}
+}
 
 TEST_CASE("platform.concurrency.event")
 {
@@ -523,6 +707,76 @@ TEST_CASE("platform.concurrency.event.posix")
 		REQUIRE(!os::handle::wait_any(0ms, Auto, Manual));
 	}
 
+	SECTION("all")
+	{
+		Auto.set();
+		REQUIRE(!os::handle::wait_all(0ms, Auto, Manual));
+		REQUIRE(!os::handle::wait_all(20ms, Auto, Manual));
+
+		// All or nothing, so it is still set
+		REQUIRE(Auto.is_signaled());
+
+		Auto.set();
+		Manual.set();
+		REQUIRE(os::handle::wait_all(0ms, Auto, Manual));
+		REQUIRE(!Auto.is_signaled());
+		REQUIRE(Manual.is_signaled());
+
+		REQUIRE_THROWS_AS(os::handle::wait_all(Manual, Manual), std::system_error);
+	}
+
+	SECTION("all, timeout after a failed acquisition")
+	{
+		// The same event under two descriptors: both are always ready, but it is never possible to take both
+		const auto Descriptor = fcntl(os::terminal::to_descriptor(Auto.native_handle()), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+		REQUIRE(Descriptor >= 0);
+		os::handle const Same(os::detail::make_automatic(os::terminal::to_handle(Descriptor)));
+
+		Auto.set();
+		REQUIRE(!os::handle::wait_all(0ms, Auto, Same));
+
+		const auto Start = std::chrono::steady_clock::now();
+		REQUIRE(!os::handle::wait_all(20ms, Auto, Same));
+		REQUIRE(std::chrono::steady_clock::now() - Start >= 20ms);
+
+		// Whatever was taken is returned
+		REQUIRE(Auto.is_signaled());
+		REQUIRE(!Same.is_signaled());
+	}
+
+	SECTION("all, concurrently")
+	{
+		event const Auto2(event::type::automatic, event::state::nonsignaled), Taken(event::type::automatic, event::state::nonsignaled);
+		std::atomic_size_t Count{};
+
+		std::vector<os::thread> Threads;
+		for (size_t i = 0; i != 4; ++i)
+		{
+			Threads.emplace_back([&, i]
+			{
+				if (i % 2)
+					os::handle::wait_all(Auto, Auto2);
+				else
+					os::handle::wait_all(Auto2, Auto);
+
+				++Count;
+				Taken.set();
+			});
+		}
+
+		for (size_t i = 0; i != 4; ++i)
+		{
+			Auto.set();
+			CHECK(!Taken.is_signaled(10ms));
+			CHECK(Count == i);
+			Auto2.set();
+			Taken.wait();
+		}
+
+		Threads.clear();
+		REQUIRE(Count == 4);
+	}
+
 	SECTION("one waiter per signal")
 	{
 		std::atomic_size_t Count{};
@@ -543,6 +797,138 @@ TEST_CASE("platform.concurrency.event.posix")
 	{
 		REQUIRE_THROWS_AS(event(event::type::manual, event::state::nonsignaled, L"name"sv), std::system_error);
 	}
+}
+
+TEST_CASE("platform.concurrency.thread.posix")
+{
+	const auto count_descriptors = []
+	{
+		return std::ranges::count_if(std::views::iota(0, 1024), [](int const i){ return fcntl(i, F_GETFD) >= 0; });
+	};
+
+	const auto Descriptors = count_descriptors();
+
+	SECTION("system id")
+	{
+		os::event const Finish(os::event::type::manual, os::event::state::nonsignaled);
+		os::thread const Thread([&]{ Finish.wait(); });
+		CHECK(!access(("/proc/self/task/" + std::to_string(Thread.get_id())).c_str(), F_OK));
+		Finish.set();
+	}
+
+	SECTION("signaled after thread_local destructors")
+	{
+		static std::atomic_bool Destroyed;
+		Destroyed = false;
+
+		struct slow
+		{
+			~slow()
+			{
+				std::this_thread::sleep_for(20ms);
+				Destroyed = true;
+			}
+
+			int Value{};
+		};
+
+		os::thread const Thread([]
+		{
+			thread_local slow Slow;
+			++Slow.Value;
+		});
+
+		Thread.wait();
+		REQUIRE(Destroyed);
+	}
+
+	SECTION("creation failure")
+	{
+		// Returns 0 or the number of the failed step
+		const auto run = []
+		{
+			const auto lowest_free_descriptor = []
+			{
+				const auto Descriptor = os::terminal::make_event();
+				close(Descriptor);
+				return Descriptor;
+			};
+
+			rlimit Initial;
+			if (getrlimit(RLIMIT_NOFILE, &Initial))
+				return 1;
+
+			const auto Free = lowest_free_descriptor();
+			if (Free < 0)
+				return 2;
+
+			const auto Ptr = std::make_shared<int>();
+
+			// 0: the event cannot be created, 1: it can, but its second descriptor cannot
+			for (const auto Available: { 0, 1 })
+			{
+				auto Limited = Initial;
+				Limited.rlim_cur = Free + Available;
+				if (setrlimit(RLIMIT_NOFILE, &Limited))
+					return 3;
+
+				auto Error = 0;
+				try
+				{
+					os::thread const Thread([Ptr]{});
+				}
+				catch (std::system_error const& e)
+				{
+					Error = e.code().value();
+				}
+
+				if (setrlimit(RLIMIT_NOFILE, &Initial))
+					return 4;
+
+				if (Error != EMFILE)
+					return 5;
+
+				if (Ptr.use_count() != 1)
+					return 6;
+
+				if (lowest_free_descriptor() != Free)
+					return 7;
+			}
+
+			// And it works again
+			os::thread([Ptr]{}).join();
+			return Ptr.use_count() == 1? 0 : 8;
+		};
+
+		// The limit is for the whole process, so use another one
+		const auto Child = fork();
+		REQUIRE(Child >= 0);
+
+		if (!Child)
+		{
+			auto Result = 9;
+			try
+			{
+				Result = run();
+			}
+			catch (...)
+			{
+			}
+			_exit(Result);
+		}
+
+		int Status;
+		pid_t Waited;
+		do
+			Waited = waitpid(Child, &Status, 0);
+		while (Waited < 0 && errno == EINTR);
+
+		REQUIRE(Waited == Child);
+		REQUIRE(WIFEXITED(Status));
+		REQUIRE(WEXITSTATUS(Status) == 0);
+	}
+
+	REQUIRE(count_descriptors() == Descriptors);
 }
 #endif
 #endif
