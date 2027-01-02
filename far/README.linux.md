@@ -16,10 +16,15 @@ far/Release.64.linux.notests.gcc/Far
 - SQLite is the bundled original, linked into `Far`. The other libraries are taken from the system.
 - 10 Windows-only units are not linked, see `WINDOWS_ONLY_SRCS`. Any other missing function is a linker error.
 - `DEBUG=1` makes a debug build in `Debug.64.linux.notests.gcc`.
+- On ARM64 the directories have `ARM64` instead of `64` in their names, e.g. `Release.ARM64.linux.notests.gcc`.
 
-Requirements: x86_64 Linux, glibc with `statx`, `renameat2` and `fchmodat` without following links, mounted `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config, libsystemd, libelf (elfutils), ICU (icu-i18n), GTK 3 with X11 support and libX11 1.7+ with their development files (e.g. `libsystemd-dev`, `libelf-dev`, `libicu-dev`, `libgtk-3-dev`, `libx11-dev`). The tests also need `xvfb-run` (e.g. `xvfb`, `xauth`), but not a graphical session.
+The GitHub Actions workflow [`port-artifacts.yml`](../.github/workflows/port-artifacts.yml) builds four packages:
+- `FarManager-linux-x64` and `FarManager-linux-arm64` (`.tar.gz`): built on Ubuntu 26.04, with the 10 ported plugins. Uploaded only if `Far -h` and `check` succeed. They use the system libraries, so they can fail to start on other distributions.
+- `FarManager-windows-x64` and `FarManager-windows-arm64` (`.zip`): built with LLVM-MinGW, with all 16 plugins. Only the contents and the architecture are checked, Far is not run.
 
-Tested only on x86_64 with glibc 2.43 and GCC 15.2.0. The minimum glibc version is not known, other C libraries have not been tested.
+Requirements: x86_64 or ARM64 (AArch64) Linux, glibc with `statx`, `renameat2` and `fchmodat` without following links, mounted `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config, libsystemd, libelf (elfutils), ICU (icu-i18n), GTK 3 with X11 support and libX11 1.7+ with their development files (e.g. `libsystemd-dev`, `libelf-dev`, `libicu-dev`, `libgtk-3-dev`, `libx11-dev`). The tests also need `xvfb-run` (e.g. `xvfb`, `xauth`), but not a graphical session.
+
+Tested locally only on x86_64 with glibc 2.43 and GCC 15.2.0. ARM64 support is experimental and has not been tested interactively. The minimum glibc version is not known, other C libraries have not been tested.
 
 Tested in the running Far, in an isolated VTE terminal:
 - the panels, Tab and the window title;

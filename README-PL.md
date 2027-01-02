@@ -24,12 +24,14 @@ Far Manager posiada wielojęzykowy, łatwy do skonfigurowania interfejs. Nawigac
 Funkcjonalność Far Manager jest znacznie rozszerzona o zewnętrzne moduły DLL — wtyczki (tworzone dzięki specjalnemu zestawowi interfejsów [API dla wtyczek](https://api.farmanager.com/)). Dla przykładu: obsługa archiwów, klient FTP, panel tymczasowy oraz przeglądarka sieci są zaimplementowane jako wtyczki zawarte w standardowej dystrybucji Far.
 
 ### Linux (wersja eksperymentalna)
-Z tych samych źródeł Fara można zbudować natywny program terminalowy dla Linuksa x86_64. Kompilacja dla Windows pozostaje bez zmian.
+Z tych samych źródeł Fara można zbudować natywny program terminalowy dla Linuksa x86_64 i ARM64. Kompilacja dla Windows pozostaje bez zmian. Workflow [Port artifacts](.github/workflows/port-artifacts.yml) tworzy pakiety dla Windows i Linuksa, x64 i ARM64.
 
 ```sh
 make -C far -f makefile_gcc_linux ENABLE_TESTS=0 -j8 far
 ./far/Release.64.linux.notests.gcc/Far
 ```
+
+Na ARM64 katalog nazywa się `Release.ARM64.linux.notests.gcc`.
 
 Nie wszystko, co działa w Windows, jest dostępne: przeniesiono na przykład 10 z 16 wtyczek. Zobacz [wymagania, stan testów i ograniczenia](far/README.linux-PL.md).
 

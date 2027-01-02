@@ -16,10 +16,15 @@ far/Release.64.linux.notests.gcc/Far
 - SQLite to dołączona oryginalna wersja, wlinkowana w `Far`. Pozostałe biblioteki pochodzą z systemu.
 - 10 plików przeznaczonych tylko dla Windows nie jest linkowanych, zob. `WINDOWS_ONLY_SRCS`. Każda inna brakująca funkcja to błąd linkera.
 - `DEBUG=1` tworzy wersję debug w `Debug.64.linux.notests.gcc`.
+- Na ARM64 nazwy katalogów zawierają `ARM64` zamiast `64`, np. `Release.ARM64.linux.notests.gcc`.
 
-Wymagania: Linux x86_64, glibc z `statx`, `renameat2` i `fchmodat` bez podążania za dowiązaniami, zamontowany `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config, libsystemd, libelf (elfutils), ICU (icu-i18n), GTK 3 z obsługą X11 i libX11 1.7+ z plikami deweloperskimi (np. `libsystemd-dev`, `libelf-dev`, `libicu-dev`, `libgtk-3-dev`, `libx11-dev`). Testy wymagają też `xvfb-run` (np. `xvfb`, `xauth`), ale nie sesji graficznej.
+Workflow GitHub Actions [`port-artifacts.yml`](../.github/workflows/port-artifacts.yml) buduje cztery pakiety:
+- `FarManager-linux-x64` i `FarManager-linux-arm64` (`.tar.gz`): budowane na Ubuntu 26.04, z 10 przeniesionymi wtyczkami. Publikowane tylko wtedy, gdy powiodą się `Far -h` i `check`. Korzystają z bibliotek systemowych, więc w innych dystrybucjach mogą się nie uruchomić.
+- `FarManager-windows-x64` i `FarManager-windows-arm64` (`.zip`): budowane przez LLVM-MinGW, ze wszystkimi 16 wtyczkami. Sprawdzana jest tylko zawartość i architektura, Far nie jest uruchamiany.
 
-Testowano tylko na x86_64 z glibc 2.43 i GCC 15.2.0. Minimalna wersja glibc nie jest znana, inne biblioteki C nie były testowane.
+Wymagania: Linux x86_64 lub ARM64 (AArch64), glibc z `statx`, `renameat2` i `fchmodat` bez podążania za dowiązaniami, zamontowany `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config, libsystemd, libelf (elfutils), ICU (icu-i18n), GTK 3 z obsługą X11 i libX11 1.7+ z plikami deweloperskimi (np. `libsystemd-dev`, `libelf-dev`, `libicu-dev`, `libgtk-3-dev`, `libx11-dev`). Testy wymagają też `xvfb-run` (np. `xvfb`, `xauth`), ale nie sesji graficznej.
+
+Lokalnie testowano tylko na x86_64 z glibc 2.43 i GCC 15.2.0. Obsługa ARM64 jest eksperymentalna i nie była testowana interaktywnie. Minimalna wersja glibc nie jest znana, inne biblioteki C nie były testowane.
 
 Przetestowane w działającym Farze, w izolowanym terminalu VTE:
 - panele, Tab i tytuł okna;

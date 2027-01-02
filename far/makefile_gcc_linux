@@ -25,8 +25,10 @@ override NO_LTO = 1
 override PYTHON = 1
 PYTHONBIN = python3
 
+include ./makefile_gcc_linux_arch
+
 # ENABLE_TESTS changes the content of the objects, so they must not be shared between the two modes
-override EXEDIR = $(DIRNAME).$(DIRBIT).linux$(if $(filter 1,$(ENABLE_TESTS)),,.notests).gcc/
+override EXEDIR = $(DIRNAME).$(BITPREFIX)$(DIRBIT).linux$(if $(filter 1,$(ENABLE_TESTS)),,.notests).gcc/
 # Everything must stay in the output directory: "clean" empties this one, and the default is shared with the Windows build
 override FARINCLUDE = $(EXEDIR)Include/
 
@@ -35,16 +37,9 @@ include ./makefile_gcc
 # An addition to the original list: the system side of the original console.cpp
 SRCS += platform.terminal.cpp
 
-# CC and CXX can be set independently or through an inherited GCC_PREFIX, so ask both what they really are.
-NATIVE_MACROS := $(sort __GNUC__ __linux__ __x86_64__)
-compiler_macros = $(sort $(filter $(NATIVE_MACROS) __ILP32__ __clang__ __INTEL_COMPILER,$(shell $(1) -dM -E -x $(2) /dev/null)))
-
-ifneq ($(NATIVE_MACROS),$(call compiler_macros,$(CC),c))
-$(error CC="$(CC)" is not a native x86_64 Linux GCC. Check CC and GCC_PREFIX ("$(GCC_PREFIX)"). Use makefile_gcc for Windows)
-endif
-
-ifneq ($(NATIVE_MACROS),$(call compiler_macros,$(CXX),c++))
-$(error CXX="$(CXX)" is not a native x86_64 Linux GCC. Check CXX and GCC_PREFIX ("$(GCC_PREFIX)"). Use makefile_gcc for Windows)
+# The original GCC rules assume x86 outside Windows.
+ifeq ($(BITPREFIX),ARM)
+CFLAGS := $(filter-out -m64 -masm=%,$(CFLAGS))
 endif
 
 # Windows-only flags:
@@ -137,7 +132,7 @@ FAR_HELP := $(patsubst %.hlf.m4,$(EXEDIR)%.hlf,$(wildcard Far*.hlf.m4))
 # In Windows it is a separate DLL. Here it is a part of the program, and hidden:
 # a library loaded into the process, e.g. by GTK, can bring the system SQLite with the same names.
 $(OBJDIR)sqlite.o: CFLAGS := $(filter-out -Wa$(comma)-mbig-obj,$(CFLAGS)) -fvisibility=hidden -MMD -MP
-$(OBJDIR)sqlite.o: makefile_gcc_linux makefile_gcc makefile_gcc_common | $(OBJDIR)
+$(OBJDIR)sqlite.o: makefile_gcc_linux makefile_gcc_linux_arch makefile_gcc makefile_gcc_common | $(OBJDIR)
 
 $(FAR_HELP): | $(OBJDIR)
 
@@ -145,7 +140,7 @@ $(FAR_HELP): | $(OBJDIR)
 # Not stripped: the symbols are needed for debuggers and core dumps.
 $(EXEFULLNAME): $(FAR_OBJS)
 	@echo Linking $@
-	$(CXX) -m$(DIRBIT) -o $@ $^ $(NATIVE_LIBS)
+	$(CXX) $(LINUX_LINK_ARCH) -o $@ $^ $(NATIVE_LIBS)
 
 # The language files are made together with lang.inc
 .PHONY: far
@@ -436,18 +431,20 @@ $(OBJDIR)%.no_tests.o: %.cpp
 	@echo "$< (without tests)"
 	$(CXX) -c $(subst -D ENABLE_TESTS,,$(CPPFLAGS)) $(FORCEINCLUDE) -o $@ $<
 
-$(TEST_DEPS): makefile_gcc_linux makefile_gcc makefile_gcc_common | $(OBJDIR) $(GENERATED)
+$(TEST_DEPS): makefile_gcc_linux makefile_gcc_linux_arch makefile_gcc makefile_gcc_common | $(OBJDIR) $(GENERATED)
 
 TEST_RUNNER = $(OBJDIR)testing_native
 TEST_OBJS = $(TEST_RUNNER).o $(patsubst %.cpp,$(OBJDIR)%.o,$(TEST_SRCS)) $(TEST_DEPS)
 
 $(TEST_RUNNER).o: | $(OBJDIR) $(GENERATED)
+ifeq ($(BITPREFIX),)
 # Catch2 uses AT&T syntax
 $(OBJDIR)testing.o: CPPFLAGS += -masm=att
+endif
 
 $(TEST_RUNNER): $(TEST_OBJS)
 	@echo Linking $@
-	$(CXX) -m$(DIRBIT) -o $@ $^ -Xlinker --gc-sections $(NATIVE_LIBS)
+	$(CXX) $(LINUX_LINK_ARCH) -o $@ $^ -Xlinker --gc-sections $(NATIVE_LIBS)
 
 # The real plugins, the tests load them.
 # Only the flags of make are passed: our command line variables do not apply there, and the unknown ones are errors.
@@ -490,7 +487,7 @@ test test_clipboard:
 endif
 
 # The flags are a part of the makefiles, so the objects built with the old ones are out of date
-$(NATIVE_OBJS) $(TEST_RUNNER).o: makefile_gcc_linux makefile_gcc makefile_gcc_common
+$(NATIVE_OBJS) $(TEST_RUNNER).o: makefile_gcc_linux makefile_gcc_linux_arch makefile_gcc makefile_gcc_common
 
 clean: clean_native
 

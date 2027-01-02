@@ -381,6 +381,10 @@ namespace crash
 		(Report << "\nRIP:     "sv).hex(Context.uc_mcontext.gregs[REG_RIP]);
 		(Report << "\nRSP:     "sv).hex(Context.uc_mcontext.gregs[REG_RSP]);
 		(Report << "\nEFLAGS:  "sv).hex(Context.uc_mcontext.gregs[REG_EFL]);
+#elif defined(__aarch64__)
+		(Report << "\nPC:      "sv).hex(Context.uc_mcontext.pc);
+		(Report << "\nSP:      "sv).hex(Context.uc_mcontext.sp);
+		(Report << "\nPSTATE:  "sv).hex(Context.uc_mcontext.pstate);
 #endif
 		Report << "\n"sv;
 
@@ -4016,7 +4020,12 @@ TEST_CASE("exception_handler.posix.signals")
 		{ SIGSEGV, []{ raise(SIGSEGV); },           "Sender:  "sv      },
 		{ SIGBUS,  []{ raise(SIGBUS); },            "Sender:  "sv      },
 		{ SIGFPE,  []{ raise(SIGFPE); },            "Sender:  "sv      },
+#ifdef __aarch64__
+		// GCC emits BRK for __builtin_trap on AArch64, which raises SIGTRAP.
+		{ SIGILL,  []{ __asm__ volatile("udf #0"); }, "Address: 0x"sv },
+#else
 		{ SIGILL,  []{ __builtin_trap(); },         "Address: 0x"sv    },
+#endif
 		{ SIGABRT, []{ std::abort(); },             "Sender:  "sv      },
 	};
 
@@ -4056,7 +4065,7 @@ TEST_CASE("exception_handler.posix.signals")
 			REQUIRE(Reports[0].contains("\nThread:  "sv));
 			REQUIRE(Reports[0].ends_with('\n'));
 
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__aarch64__)
 			const auto field = [&](std::string_view const Name)
 			{
 				const auto Begin = Reports[0].find(Name);
@@ -4065,6 +4074,7 @@ TEST_CASE("exception_handler.posix.signals")
 				return Value.substr(0, Value.find('\n'));
 			};
 
+#ifdef __x86_64__
 			REQUIRE(field("\nRIP:     "sv) != "0x0"sv);
 			REQUIRE(field("\nRSP:     "sv) != "0x0"sv);
 			REQUIRE(field("\nEFLAGS:  "sv).starts_with("0x"sv));
@@ -4072,6 +4082,13 @@ TEST_CASE("exception_handler.posix.signals")
 			// The address of an illegal instruction is the address of the instruction
 			if (i.Signal == SIGILL)
 				REQUIRE(field("\nRIP:     "sv) == field("\nAddress: "sv));
+#else
+			REQUIRE(field("\nPC:      "sv) != "0x0"sv);
+			REQUIRE(field("\nSP:      "sv) != "0x0"sv);
+			REQUIRE(field("\nPSTATE:  "sv).starts_with("0x"sv));
+			if (i.Signal == SIGILL)
+				REQUIRE(field("\nPC:      "sv) == field("\nAddress: "sv));
+#endif
 #endif
 			REQUIRE(Result.Output.contains(crash::signal_name(i.Signal)));
 			REQUIRE(Result.Output.contains(Directory.path()));

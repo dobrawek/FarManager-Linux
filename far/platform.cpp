@@ -1938,6 +1938,11 @@ static bool is_loaded(string_view const FileName)
 	return true;
 }
 
+#ifdef __aarch64__
+#define TEST_PLUGIN_DIR L"Release.ARM64.linux.gcc/"
+#else
+#define TEST_PLUGIN_DIR L"Release.64.linux.gcc/"
+#endif
 // Built by the test_plugins target, the current directory is far
 static constexpr struct
 {
@@ -1945,17 +1950,19 @@ static constexpr struct
 }
 TestPlugins[]
 {
-	{ L"../plugins/align/Release.64.linux.gcc/Align.so"sv,           L"Align"sv },
-	{ L"../plugins/autowrap/Release.64.linux.gcc/AutoWrap.so"sv,     L"AutoWrap"sv },
-	{ L"../plugins/brackets/Release.64.linux.gcc/Brackets.so"sv,     L"Brackets"sv },
-	{ L"../plugins/compare/Release.64.linux.gcc/Compare.so"sv,       L"Compare"sv },
-	{ L"../plugins/drawline/Release.64.linux.gcc/DrawLine.so"sv,     L"DrawLine"sv },
-	{ L"../plugins/editcase/Release.64.linux.gcc/EditCase.so"sv,     L"EditCase"sv },
-	{ L"../plugins/filecase/Release.64.linux.gcc/FileCase.so"sv,     L"FileCase"sv },
-	{ L"../plugins/hlfviewer/Release.64.linux.gcc/HlfViewer.so"sv,   L"HlfViewer"sv },
-	{ L"../plugins/samefolder/Release.64.linux.gcc/SameFolder.so"sv, L"SameFolder"sv },
-	{ L"../plugins/tmppanel/Release.64.linux.gcc/TmpPanel.so"sv,     L"TmpPanel"sv },
+	{ L"../plugins/align/" TEST_PLUGIN_DIR L"Align.so"sv,           L"Align"sv },
+	{ L"../plugins/autowrap/" TEST_PLUGIN_DIR L"AutoWrap.so"sv,     L"AutoWrap"sv },
+	{ L"../plugins/brackets/" TEST_PLUGIN_DIR L"Brackets.so"sv,     L"Brackets"sv },
+	{ L"../plugins/compare/" TEST_PLUGIN_DIR L"Compare.so"sv,       L"Compare"sv },
+	{ L"../plugins/drawline/" TEST_PLUGIN_DIR L"DrawLine.so"sv,     L"DrawLine"sv },
+	{ L"../plugins/editcase/" TEST_PLUGIN_DIR L"EditCase.so"sv,     L"EditCase"sv },
+	{ L"../plugins/filecase/" TEST_PLUGIN_DIR L"FileCase.so"sv,     L"FileCase"sv },
+	{ L"../plugins/hlfviewer/" TEST_PLUGIN_DIR L"HlfViewer.so"sv,   L"HlfViewer"sv },
+	{ L"../plugins/samefolder/" TEST_PLUGIN_DIR L"SameFolder.so"sv, L"SameFolder"sv },
+	{ L"../plugins/tmppanel/" TEST_PLUGIN_DIR L"TmpPanel.so"sv,     L"TmpPanel"sv },
 };
+
+#undef TEST_PLUGIN_DIR
 
 TEST_CASE("platform.rtdl.posix.plugins")
 {
@@ -2104,7 +2111,7 @@ TEST_CASE("platform.rtdl.posix.not_plugins")
 		REQUIRE(!Module.load_error().empty());
 	};
 
-	check_header(offsetof(Elf64_Ehdr, e_machine), EM_AARCH64);
+	check_header(offsetof(Elf64_Ehdr, e_machine), __ehdr_start.e_machine == EM_AARCH64? EM_X86_64 : EM_AARCH64);
 	check_header(offsetof(Elf64_Ehdr, e_type), ET_REL);
 }
 #endif

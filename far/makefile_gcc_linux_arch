@@ -1,0 +1,32 @@
+# Both Linux wrappers need the target before the original rules expand their paths.
+# Honour explicit compiler settings, including those from the environment.
+ifeq (,$(filter command environment,$(firstword $(origin CC))))
+override CC = $(GCC_PREFIX)gcc$(DW2)
+else
+override CC := $(CC)
+endif
+ifeq (,$(filter command environment,$(firstword $(origin CXX))))
+override CXX = $(GCC_PREFIX)g++$(DW2)
+else
+override CXX := $(CXX)
+endif
+
+# Ask both compilers. uname would describe the build host, not necessarily the target.
+linux_macros = $(sort $(filter __GNUC__ __linux__ __LP64__ __x86_64__ __aarch64__ __AARCH64EL__ __ILP32__ __clang__ __INTEL_COMPILER,$(shell $(1) -dM -E -x $(2) /dev/null)))
+C_MACROS := $(call linux_macros,$(CC),c)
+CXX_MACROS := $(call linux_macros,$(CXX),c++)
+
+ifneq ($(C_MACROS),$(CXX_MACROS))
+$(error CC="$(CC)" and CXX="$(CXX)" must target the same Linux GCC architecture. Check CC, CXX and GCC_PREFIX ("$(GCC_PREFIX)"))
+endif
+
+override DIRBIT := 64
+ifeq ($(C_MACROS),$(sort __GNUC__ __linux__ __LP64__ __x86_64__))
+override BITPREFIX :=
+LINUX_LINK_ARCH := -m64
+else ifeq ($(C_MACROS),$(sort __GNUC__ __linux__ __LP64__ __aarch64__ __AARCH64EL__))
+override BITPREFIX := ARM
+LINUX_LINK_ARCH :=
+else
+$(error CC="$(CC)" and CXX="$(CXX)" need Linux GCC for x86_64 or little-endian aarch64. Use makefile_gcc for Windows)
+endif

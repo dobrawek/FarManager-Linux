@@ -1,0 +1,307 @@
+name: Port artifacts
+
+on:
+  push:
+    branches: [linux, port-ci]
+  pull_request:
+    branches: [linux]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    # Unlike the default shell, this one also enables pipefail
+    shell: bash
+
+env:
+  LANGUAGES: Bel Cze Eng Ger Hun Ita Lit Pol Por Rus Sky Spa Ukr
+
+jobs:
+#------------------------------------------------------------------------------
+  windows:
+    name: windows-${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            machine_target: x86_64
+            dirbit: '64'
+            pe_machine: '0x8664'
+          - arch: arm64
+            machine_target: aarch64
+            dirbit: ARM64
+            pe_machine: '0xAA64'
+
+    env:
+      # The same settings as in build-llvm-mingw in build.yml
+      GCC_PREFIX: ${{ matrix.machine_target }}-w64-mingw32-
+      CLANG: 1
+      PYTHON: 1
+      PYTHONBIN: python3
+      SYS_LUA: 1
+      # The tests are run by the makefile right after linking, it is not possible here
+      ENABLE_TESTS: 0
+      LLVM_MINGW: llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64
+      LLVM_MINGW_URL: https://github.com/mstorsjo/llvm-mingw/releases/download/20261215
+      LLVM_MINGW_SHA256: 7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be
+      PACKAGE: FarManager-windows-${{ matrix.arch }}
+      PLUGINS: >-
+        align arclite autowrap brackets compare drawline editcase emenu farcmds
+        filecase hlfviewer luamacro network proclist samefolder tmppanel
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl gawk lua5.1 m4 make python3 unzip xz-utils zip
+
+      - name: Install llvm-mingw
+        run: |
+          archive="$RUNNER_TEMP/$LLVM_MINGW.tar.xz"
+          curl -fsSL --retry 3 -o "$archive" "$LLVM_MINGW_URL/$LLVM_MINGW.tar.xz"
+          echo "$LLVM_MINGW_SHA256  $archive" | sha256sum -c -
+          tar -xf "$archive" -C "$RUNNER_TEMP"
+          rm "$archive"
+          echo "$RUNNER_TEMP/$LLVM_MINGW/bin" >> "$GITHUB_PATH"
+
+      - name: Build Far
+        working-directory: far
+        run: |
+          ${GCC_PREFIX}clang --version
+          make -j "$(($(nproc)+1))" -f makefile_gcc
+
+      - name: Build plugins
+        working-directory: plugins
+        run: make -j "$(($(nproc)+1))" -f makefile_all_gcc
+
+      - name: Assemble package
+        env:
+          DIRBIT: ${{ matrix.dirbit }}
+        run: |
+          out="$RUNNER_TEMP/package/$PACKAGE"
+          mkdir -p "$out/Plugins"
+          cp -R "far/Release.$DIRBIT.clang/." "$out/"
+
+          for dir in $PLUGINS; do
+            name=$(sed -n 's/^NAME *= *//p' "plugins/$dir/makefile_gcc")
+            test -n "$name"
+            mkdir "$out/Plugins/$name"
+            cp -R "plugins/$dir/Release.$DIRBIT.clang/." "$out/Plugins/$name/"
+          done
+
+          # makefile_gcc of arclite takes 7z.dll from dll/64 on ARM64 too.
+          # Use the one for the target, as arclite.vcxproj does.
+          version_7z=$(sed -n 's/^VERSION_7Z *= *//p' plugins/arclite/makefile_gcc)
+          cp "plugins/arclite/7z/$version_7z/dll/$DIRBIT/7z.dll" "$out/Plugins/arclite/7z.dll"
+
+          cp LICENSE "$out/"
+
+          # Build leftovers
+          find "$out" -type d -name obj -prune -exec rm -r {} +
+          find "$out" -type f \( -name '*.map' -o -name '*.pdb' -o -name '*.lib' \) -delete
+
+      - name: Validate package
+        env:
+          PE_MACHINE: ${{ matrix.pe_machine }}
+        run: |
+          out="$RUNNER_TEMP/package/$PACKAGE"
+
+          for i in Far.exe sqlite3.dll lua51.dll luafar3.dll LICENSE Plugins/arclite/7z.dll; do
+            test -s "$out/$i" || { echo "::error::$i is missing"; exit 1; }
+          done
+          for i in $LANGUAGES; do
+            test -s "$out/Far$i.lng" || { echo "::error::Far$i.lng is missing"; exit 1; }
+          done
+          for i in far/Far*.hlf.m4; do
+            i=$(basename "$i" .m4)
+            test -s "$out/$i" || { echo "::error::$i is missing"; exit 1; }
+          done
+
+          # Every plugin: the library and all its language, help and script files
+          count=0
+          for dir in $PLUGINS; do
+            count=$((count + 1))
+            name=$(sed -n 's/^NAME *= *//p' "plugins/$dir/makefile_gcc")
+            test -s "$out/Plugins/$name/$name.dll" || { echo "::error::$name.dll is missing"; exit 1; }
+            for i in "plugins/$dir"/*.lng "plugins/$dir"/*.hlf "plugins/$dir"/*.lua "plugins/$dir"/*.farconfig "plugins/$dir/changelog"; do
+              test -e "$i" || continue
+              cmp "$i" "$out/Plugins/$name/$(basename "$i")"
+            done
+          done
+          test "$count" -eq 16 || { echo "::error::$count plugins instead of 16"; exit 1; }
+
+          python3 - "$out" "$PE_MACHINE" <<'EOF'
+          import pathlib, struct, sys
+
+          root, expected = pathlib.Path(sys.argv[1]), int(sys.argv[2], 16)
+          files = sorted(i for i in root.rglob('*') if i.suffix.lower() in ('.exe', '.dll'))
+          failed = False
+          for i in files:
+              data = i.read_bytes()
+              machine = None
+              if data[:2] == b'MZ' and len(data) >= 0x40:
+                  offset = struct.unpack_from('<I', data, 0x3C)[0]
+                  if data[offset:offset + 4] == b'PE\0\0':
+                      machine = struct.unpack_from('<H', data, offset + 4)[0]
+              ok = machine == expected
+              failed |= not ok
+              print('OK    ' if ok else 'FAILED', i.relative_to(root), 'not a PE file' if machine is None else hex(machine))
+          sys.exit(failed or not files)
+          EOF
+
+          # The toolchain runtime must be linked statically
+          find "$out" -type f \( -name '*.exe' -o -name '*.dll' \) -print0 |
+          while IFS= read -r -d '' i; do
+            imports=$(llvm-objdump -p "$i" | sed -n 's/^ *DLL Name: *//p')
+            test -n "$imports" || { echo "::error::Cannot read the imports of $i"; exit 1; }
+            if grep -iE '^lib(c\+\+|unwind|winpthread|gcc|stdc\+\+)' <<< "$imports"; then
+              echo "::error::$i needs the toolchain runtime"
+              exit 1
+            fi
+          done
+
+      - name: Pack
+        run: |
+          cd "$RUNNER_TEMP/package"
+          zip -qr9 "$RUNNER_TEMP/$PACKAGE.zip" "$PACKAGE"
+          unzip -tq "$RUNNER_TEMP/$PACKAGE.zip"
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}
+          path: ${{ runner.temp }}/${{ env.PACKAGE }}.zip
+          if-no-files-found: error
+          compression-level: 0
+
+#------------------------------------------------------------------------------
+  linux:
+    name: linux-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-26.04
+            dirbit: '64'
+            elf_machine: Advanced Micro Devices X86-64
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+            dirbit: ARM64
+            elf_machine: AArch64
+
+    env:
+      PACKAGE: FarManager-linux-${{ matrix.arch }}
+      PLUGINS: align autowrap brackets compare drawline editcase filecase hlfviewer samefolder tmppanel
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils g++ gawk gcc m4 make pkg-config python3 xauth xvfb \
+            libelf-dev libgtk-3-dev libicu-dev libsystemd-dev libx11-dev
+
+      - name: Build Far and plugins
+        working-directory: far
+        run: |
+          g++ --version
+          make -j "$(($(nproc)+1))" -f makefile_gcc_linux ENABLE_TESTS=0 far
+
+      - name: Assemble package
+        env:
+          DIRBIT: ${{ matrix.dirbit }}
+        run: |
+          out="$RUNNER_TEMP/package/$PACKAGE"
+          mkdir -p "$out"
+          cp -R "far/Release.$DIRBIT.linux.notests.gcc/." "$out/"
+          rm -rf "$out/obj" "$out/Include"
+          cp LICENSE "$out/"
+
+      - name: Validate package
+        env:
+          ELF_MACHINE: ${{ matrix.elf_machine }}
+        run: |
+          out="$RUNNER_TEMP/package/$PACKAGE"
+
+          test -x "$out/Far" || { echo "::error::Far is missing"; exit 1; }
+          test -s "$out/LICENSE"
+          for i in $LANGUAGES; do
+            test -s "$out/Far$i.lng" || { echo "::error::Far$i.lng is missing"; exit 1; }
+          done
+          for i in far/Far*.hlf.m4; do
+            i=$(basename "$i" .m4)
+            test -s "$out/$i" || { echo "::error::$i is missing"; exit 1; }
+          done
+
+          # Every plugin: the library and all its language, help and script files
+          for dir in $PLUGINS; do
+            name=$(sed -n 's/^NAME *= *//p' "plugins/$dir/makefile_gcc")
+            test -s "$out/Plugins/$name/$name.so" || { echo "::error::$name.so is missing"; exit 1; }
+            for i in "plugins/$dir"/*.lng "plugins/$dir"/*.hlf "plugins/$dir"/*.lua "plugins/$dir"/*.farconfig "plugins/$dir/changelog"; do
+              test -e "$i" || continue
+              cmp "$i" "$out/Plugins/$name/$(basename "$i")"
+            done
+          done
+
+          mapfile -t libraries < <(find "$out/Plugins" -type f -name '*.so' | sort)
+          test "${#libraries[@]}" -eq 10 || { echo "::error::${#libraries[@]} plugins instead of 10"; exit 1; }
+
+          for i in "$out/Far" "${libraries[@]}"; do
+            header=$(LC_ALL=C readelf -h "$i")
+            grep -qE '^ *Class: *ELF64$' <<< "$header" || { echo "::error::$i is not ELF64"; exit 1; }
+            grep -qE "^ *Machine: *$ELF_MACHINE\$" <<< "$header" || { echo "::error::$i is not for $ELF_MACHINE"; exit 1; }
+            dependencies=$(ldd "$i")
+            if grep 'not found' <<< "$dependencies"; then
+              echo "::error::$i has missing dependencies"
+              exit 1
+            fi
+            echo "OK $i"
+          done
+
+      - name: Pack
+        run: |
+          tar -C "$RUNNER_TEMP/package" --owner=0 --group=0 --numeric-owner \
+            -czf "$RUNNER_TEMP/$PACKAGE.tar.gz" "$PACKAGE"
+
+      - name: Smoke test of the packed Far
+        run: |
+          dir=$(mktemp -d)
+          mkdir "$dir/home"
+          tar -C "$dir" -xzf "$RUNNER_TEMP/$PACKAGE.tar.gz"
+          output=$(HOME="$dir/home" timeout 60 "$dir/$PACKAGE/Far" -h)
+          printf '%s\n' "$output"
+          grep -qF 'Usage: far [switches]' <<< "$output"
+
+      - name: Run tests
+        working-directory: far
+        run: make -j "$(($(nproc)+1))" -f makefile_gcc_linux check
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}
+          path: ${{ runner.temp }}/${{ env.PACKAGE }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0

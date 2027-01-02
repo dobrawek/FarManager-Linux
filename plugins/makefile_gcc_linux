@@ -59,26 +59,18 @@ override BUILD = 1
 
 # Everything must stay in a separate directory, not shared with the Windows build.
 # The makefiles included below cannot change these.
-override DIRBIT := 64
-override BITPREFIX :=
+include ../../far/makefile_gcc_linux_arch
 override DIRSUFFIX := linux.gcc
 override DIRNAME := $(if $(DEBUG),Debug,Release)
-override BASEDIR := ./$(DIRNAME).$(DIRBIT).$(DIRSUFFIX)
+override BASEDIR := ./$(DIRNAME).$(BITPREFIX)$(DIRBIT).$(DIRSUFFIX)
 override OBJDIR := $(BASEDIR)/obj
 override DLLDIR := $(BASEDIR)
 
 include ./makefile_gcc
 
-# CC and CXX can be set independently or through an inherited GCC_PREFIX, so ask both what they really are.
-NATIVE_MACROS := $(sort __GNUC__ __linux__ __x86_64__)
-compiler_macros = $(sort $(filter $(NATIVE_MACROS) __ILP32__ __clang__ __INTEL_COMPILER,$(shell $(1) -dM -E -x $(2) /dev/null)))
-
-ifneq ($(NATIVE_MACROS),$(call compiler_macros,$(CC),c))
-$(error CC="$(CC)" is not a native x86_64 Linux GCC. Check CC and GCC_PREFIX ("$(GCC_PREFIX)"). Use makefile_gcc for Windows)
-endif
-
-ifneq ($(NATIVE_MACROS),$(call compiler_macros,$(CXX),c++))
-$(error CXX="$(CXX)" is not a native x86_64 Linux GCC. Check CXX and GCC_PREFIX ("$(GCC_PREFIX)"). Use makefile_gcc for Windows)
+# The original GCC rules assume x86 outside Windows.
+ifeq ($(BITPREFIX),ARM)
+CFLAGS := $(filter-out -m64 -masm=%,$(CFLAGS))
 endif
 
 # CPPFLAGS include CFLAGS.
@@ -106,7 +98,7 @@ $(OBJDIR):
 	$(MKDIR) $@
 
 # The flags are a part of the makefiles, so the objects built with the old ones are out of date
-$(OBJS) $(LOAD_TEST).o $(addsuffix .o,$(FUNC_TEST)): $(MAKEFILE_DIR)makefile_gcc_linux $(MAKEFILE_DIR)makefile_gcc_def_inc $(MAKEFILE_DIR)makefile_gcc_target_inc makefile_gcc | $(OBJDIR)
+$(OBJS) $(LOAD_TEST).o $(addsuffix .o,$(FUNC_TEST)): $(MAKEFILE_DIR)makefile_gcc_linux ../../far/makefile_gcc_linux_arch $(MAKEFILE_DIR)makefile_gcc_def_inc $(MAKEFILE_DIR)makefile_gcc_target_inc makefile_gcc | $(OBJDIR)
 
 ifdef PRECOMPILED_HEADER
 PCH = $(OBJDIR)/$(PRECOMPILED_HEADER).gch
@@ -121,7 +113,7 @@ $(VERSION_SCRIPT): $(DEF) $(MAKEFILE_DIR)makefile_gcc_linux | $(OBJDIR)
 # ld silently ignores missing functions in the version script, hence --require-defined.
 $(SO): $(OBJS) $(VERSION_SCRIPT)
 	@echo Linking $@
-	$(CXX) -m$(DIRBIT) -shared -o $@ $(OBJS) \
+	$(CXX) $(LINUX_LINK_ARCH) -shared -o $@ $(OBJS) \
 		-Wl,-soname,$(SONAME) \
 		-Wl,-z,defs \
 		-Wl,--version-script=$(VERSION_SCRIPT) \
@@ -146,14 +138,14 @@ $(LOAD_TEST).o: $(COMMON)/posix/plugin_load_test.cpp | $(SO)
 	$(CXX) -c $(CPPFLAGS) -I . -o $@ $<
 
 $(LOAD_TEST): $(LOAD_TEST).o
-	$(CXX) -m$(DIRBIT) -o $@ $< -ldl
+	$(CXX) $(LINUX_LINK_ARCH) -o $@ $< -ldl
 
 ifneq (,$(FUNC_TEST))
 $(FUNC_TEST).o: posix_test.cpp | $(SO)
 	$(CXX) -c $(CPPFLAGS) -I . -o $@ $<
 
 $(FUNC_TEST): $(FUNC_TEST).o
-	$(CXX) -m$(DIRBIT) -o $@ $< -ldl
+	$(CXX) $(LINUX_LINK_ARCH) -o $@ $< -ldl
 endif
 
 # The library must be a shared ELF object, export exactly what the DLL does, load and describe itself correctly.
