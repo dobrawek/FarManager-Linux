@@ -6,7 +6,16 @@
 #include "ui.hpp"
 #include "archive.hpp"
 #include "options.hpp"
+#ifdef _WIN32
 #include "sfx.hpp"
+#else
+#include "posix_archive.hpp"
+
+#include <string_utils.hpp>
+
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 static string format_time(std::chrono::steady_clock::duration t)
 {
@@ -142,6 +151,10 @@ public:
 	{
 	}
 	virtual void clean_files() noexcept = 0;
+#ifndef _WIN32
+	// Called when everything is written
+	virtual void finish() {}
+#endif
 };
 
 
@@ -152,7 +165,11 @@ public:
 		UpdateStream(progress)
 	{
 		RETRY_OR_IGNORE_BEGIN
+#ifdef _WIN32
 			open(file_path, GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS, 0);
+#else
+			open(file_path, GENERIC_WRITE, FILE_SHARE_READ, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY);
+#endif
 		RETRY_END(*progress)
 	}
 
@@ -205,10 +222,13 @@ public:
 		delete_file_nt(m_file_path);
 	}
 
+#ifdef _WIN32
 	using File::copy_ctime_from;
+#endif
 };
 
 
+#ifdef _WIN32
 class SfxUpdateStream: public UpdateStream, public ComBase, File
 {
 public:
@@ -288,6 +308,7 @@ public:
 private:
 	UInt64 start_offset;
 };
+#endif
 
 
 class MultiVolumeUpdateStream: public UpdateStream, public ComBase
@@ -299,7 +320,7 @@ public:
 		volume_size(volume_size)
 	{
 		RETRY_OR_IGNORE_BEGIN
-			volume.open(get_volume_path(0), GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS, 0);
+			create_volume(0);
 		RETRY_END(*progress)
 	}
 
@@ -321,7 +342,7 @@ public:
 				{
 					last_volume_idx += 1;
 					RETRY_OR_IGNORE_BEGIN
-						volume.open(get_volume_path(last_volume_idx), GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS, 0);
+						create_volume(last_volume_idx);
 					volume.set_pos(volume_size);
 					volume.set_end();
 					RETRY_END(*progress)
@@ -331,7 +352,7 @@ public:
 					last_volume_idx += 1;
 					assert(last_volume_idx == volume_idx);
 					RETRY_OR_IGNORE_BEGIN
-						volume.open(get_volume_path(last_volume_idx), GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS, 0);
+						create_volume(last_volume_idx);
 					RETRY_END(*progress)
 				}
 				else
@@ -356,7 +377,7 @@ public:
 					if (volume_idx > get_last_volume_idx())
 					{
 						RETRY_OR_IGNORE_BEGIN
-							volume.open(get_volume_path(volume_idx), GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS, 0);
+							create_volume(volume_idx);
 						RETRY_END(*progress)
 					}
 					else
@@ -434,7 +455,7 @@ public:
 			{
 				last_volume_idx += 1;
 				RETRY_OR_IGNORE_BEGIN
-					volume.open(get_volume_path(last_volume_idx), GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS, 0);
+					create_volume(last_volume_idx);
 				volume.set_pos(volume_size);
 				volume.set_end();
 				RETRY_END(*progress)
@@ -444,7 +465,7 @@ public:
 				{
 					last_volume_idx += 1;
 					assert(last_volume_idx == volume_idx);
-					volume.open(get_volume_path(last_volume_idx), GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS, 0);
+					create_volume(last_volume_idx);
 				}
 				else
 				{
@@ -468,14 +489,39 @@ public:
 	void clean_files() noexcept override
 	{
 		volume.close();
+#ifdef _WIN32
 		UInt64 last_volume_idx = get_last_volume_idx();
 		for (UInt64 volume_idx = 0; volume_idx <= last_volume_idx; ++volume_idx)
 		{
 			File::delete_file_nt(get_volume_path(volume_idx));
 		}
+#else
+		for (const auto& volume_idx: created_volumes)
+			File::delete_file_nt(get_volume_path(volume_idx));
+#endif
 	}
 
+#ifndef _WIN32
+	void finish() override
+	{
+		// It would be taken for a part of this archive
+		if (const auto next_path = get_volume_path(get_last_volume_idx() + 1); File::exists(next_path))
+			throw Error(HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS), next_path, __FILE__, __LINE__);
+	}
+#endif
+
 private:
+	void create_volume(UInt64 volume_idx)
+	{
+#ifdef _WIN32
+		volume.open(get_volume_path(volume_idx), GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS, 0);
+#else
+		// Nobody has been asked about overwriting of volumes
+		volume.open(get_volume_path(volume_idx), GENERIC_WRITE, FILE_SHARE_READ, created_volumes.contains(volume_idx)? TRUNCATE_EXISTING : CREATE_NEW, 0);
+		created_volumes.insert(volume_idx);
+#endif
+	}
+
 	string get_volume_path(UInt64 volume_idx) const
 	{
 		auto volume_ext = uint_to_str(volume_idx + 1);
@@ -505,6 +551,9 @@ private:
 	UInt64 seek_stream_pos{};
 	UInt64 stream_size{};
 	bool next_volume{};
+#ifndef _WIN32
+	std::set<UInt64> created_volumes;
+#endif
 	File volume;
 };
 
@@ -641,10 +690,27 @@ private:
 			filter_data.ChangeTime = src_find_data.ftChangeTime;
 			filter_data.FileSize = src_find_data.size();
 			filter_data.AllocationSize = 0;
+#ifdef _WIN32
 			filter_data.FileName = const_cast<wchar_t*>(src_find_data.cFileName);
+#else
+			filter_data.FileName = src_find_data.cFileName.c_str();
+#endif
 			if (!filter->match(filter_data))
 				return false;
 		}
+
+#ifndef _WIN32
+		if (src_find_data.is_special())
+		{
+			// Do not lose it if the files are moved
+			skipped_files = true;
+			const auto full_path = add_trailing_slash(add_trailing_slash(src_dir) + sub_dir) + src_find_data.cFileName;
+			RETRY_OR_IGNORE_BEGIN
+				throw Error(HRESULT_FROM_WIN32(ENOTSUP), full_path, __FILE__, __LINE__);
+			IGNORE_END(ignore_errors, error_log, *this)
+			return false;
+		}
+#endif
 
 		FileIndexInfo file_index_info;
 		file_index_info.rel_path = sub_dir;
@@ -854,6 +920,26 @@ public:
 				prop = file_index_info.find_data.ftLastWriteTime; break;
 			case kpidChangeTime:
 				prop = file_index_info.find_data.ftChangeTime; break;
+#ifndef _WIN32
+			case kpidPosixAttrib:
+				prop = static_cast<UInt32>(file_index_info.find_data.mode); break;
+			case kpidSymLink:
+				if (file_index_info.find_data.is_link())
+					prop = read_symlink(add_trailing_slash(add_trailing_slash(src_dir) + file_index_info.rel_path) + file_index_info.find_data.cFileName);
+				break;
+			case kpidUserId:
+				prop = static_cast<UInt32>(file_index_info.find_data.uid); break;
+			case kpidGroupId:
+				prop = static_cast<UInt32>(file_index_info.find_data.gid); break;
+			case kpidUser:
+				if (const auto name = get_user_name(file_index_info.find_data.uid); !name.empty())
+					prop = name;
+				break;
+			case kpidGroup:
+				if (const auto name = get_group_name(file_index_info.find_data.gid); !name.empty())
+					prop = name;
+				break;
+#endif
 			}
 			prop.detach(value);
 			return S_OK;
@@ -954,10 +1040,10 @@ void Archive::set_properties(IOutArchive* out_arc, const UpdateOptions& options)
 			if (!v.empty())
 			{
 				wchar_t* endptr{};
-				UINT64 v64 = _wcstoui64(v.c_str(), &endptr, 10);
+				UInt64 v64 = std::wcstoull(v.c_str(), &endptr, 10);
 				if (endptr && !*endptr)
 				{
-					if (v64 <= UINT_MAX)
+					if (v64 <= std::numeric_limits<UInt32>::max())
 						var = static_cast<UInt32>(v64);
 					else
 						var = v64;
@@ -1107,6 +1193,16 @@ void Archive::set_properties(IOutArchive* out_arc, const UpdateOptions& options)
 			names.emplace_back(L"x"sv); values.push_back(level);
 		}
 
+#ifndef _WIN32
+		if (options.arc_type == c_tar)
+		{
+			if (const auto filter = get_tar_filter(options.arc_path); !filter.empty())
+			{
+				names.emplace_back(L"filter"sv); values.emplace_back(filter);
+			}
+		}
+#endif
+
 		int n_shift = (adv_have_0 || adv_have_1)? n_01 : 0;
 		for (const auto& param: adv_params)
 		{
@@ -1186,7 +1282,12 @@ void Archive::set_properties(IOutArchive* out_arc, const UpdateOptions& options)
 			string_to_integer(str, &wcstoull, i) || string_to_integer(str, &wcstoll, i);
 		}
 
+#ifdef _WIN32
 		CHECK_COM(set_props->SetProperties(name_ptrs.data(), values.data(), static_cast<UInt32>(values.size())));
+#else
+		// With the explanation
+		COM_ERROR_CHECK(set_props->SetProperties(name_ptrs.data(), values.data(), static_cast<UInt32>(values.size())));
+#endif
 	}
 }
 
@@ -1228,6 +1329,7 @@ private:
 	{
 		update_progress(file_path);
 		RETRY_OR_IGNORE_BEGIN
+#ifdef _WIN32
 			try
 			{
 				File::delete_file(file_path);
@@ -1239,6 +1341,9 @@ private:
 				File::set_attr_nt(file_path, FILE_ATTRIBUTE_NORMAL);
 				File::delete_file(file_path);
 			}
+#else
+			File::delete_file(file_path);
+#endif
 		RETRY_OR_IGNORE_END(ignore_errors, error_log, *this)
 	}
 
@@ -1258,6 +1363,7 @@ private:
 		}
 
 		RETRY_OR_IGNORE_BEGIN
+#ifdef _WIN32
 			try
 			{
 				File::remove_dir(dir_path);
@@ -1269,6 +1375,9 @@ private:
 				File::set_attr_nt(dir_path, FILE_ATTRIBUTE_NORMAL);
 				File::remove_dir(dir_path);
 			}
+#else
+			File::remove_dir(dir_path);
+#endif
 		RETRY_OR_IGNORE_END(ignore_errors, error_log, *this)
 	}
 
@@ -1281,7 +1390,16 @@ private:
 
 void Archive::create(const string_view src_dir, const std::vector<string>& file_names, const UpdateOptions& options, const std::shared_ptr<ErrorLog>& error_log)
 {
+#ifdef _WIN32
 	DisableSleepMode dsm;
+#else
+	if (options.create_sfx && options.arc_type == c_7z)
+		FAIL_MSG(L"SFX archives can be created only on Windows"s);
+	if (options.enable_volumes && !parse_size_string(options.volume_size))
+		FAIL_MSG(Far::get_msg(MSG_UPDATE_DLG_WRONG_VOLUME_SIZE));
+	// The caller has asked about it. If it appears later, it is somebody else's.
+	const bool overwrite = File::exists(options.arc_path);
+#endif
 
 	const auto ignore_errors = std::make_shared<bool>(options.ignore_errors);
 	UInt32 new_index = 0;
@@ -1300,17 +1418,34 @@ void Archive::create(const string_view src_dir, const std::vector<string>& file_
 
 	prepare_dst_dir(extract_file_path(options.arc_path));
 	UpdateStream* stream_impl;
+#ifndef _WIN32
+	// An existing archive stays intact until the new one is ready
+	string temp_arc_name;
+#endif
 	if (options.enable_volumes)
 		stream_impl = new MultiVolumeUpdateStream(options.arc_path, parse_size_string(options.volume_size), progress);
+#ifdef _WIN32
 	else if (options.create_sfx && options.arc_type == c_7z)
 		stream_impl = new SfxUpdateStream(options.arc_path, options.sfx_options, progress);
 	else
 		stream_impl = new SimpleUpdateStream(options.arc_path, progress);
+#else
+	else
+	{
+		temp_arc_name = add_trailing_slash(extract_file_path(options.arc_path)) + create_guid() + L".tmp"sv;
+		stream_impl = new SimpleUpdateStream(temp_arc_name, progress);
+	}
+#endif
 	ComObject<IOutStream> update_stream(stream_impl);
 
 	try
 	{
 		COM_ERROR_CHECK(out_arc->UpdateItems(update_stream, new_index, updater));
+#ifndef _WIN32
+		stream_impl->finish();
+		if (!temp_arc_name.empty())
+			File::replace(temp_arc_name, options.arc_path, overwrite);
+#endif
 	}
 	catch (...)
 	{
@@ -1324,7 +1459,9 @@ void Archive::create(const string_view src_dir, const std::vector<string>& file_
 
 void Archive::update(const string_view src_dir, const std::vector<string>& file_names, const string_view dst_dir, const UpdateOptions& options, const std::shared_ptr<ErrorLog>& error_log)
 {
+#ifdef _WIN32
 	DisableSleepMode dsm;
+#endif
 
 	const auto ignore_errors = std::make_shared<bool>(options.ignore_errors);
 	UInt32 new_index = m_num_indices; // starting index for new files
@@ -1346,11 +1483,18 @@ void Archive::update(const string_view src_dir, const std::vector<string>& file_
 
 		COM_ERROR_CHECK(copy_prologue(update_stream));
 		COM_ERROR_CHECK(out_arc->UpdateItems(update_stream, new_index, updater));
+#ifdef _WIN32
 		update_stream->copy_ctime_from(arc_path);
 
 		close();
 		update_stream.Release();
 		File::move_file(temp_arc_name, arc_path, MOVEFILE_REPLACE_EXISTING);
+#else
+		// If it fails the old archive is still open
+		update_stream.Release();
+		File::replace(temp_arc_name, arc_path, true);
+		close();
+#endif
 	}
 	catch (...)
 	{
@@ -1366,20 +1510,35 @@ void Archive::update(const string_view src_dir, const std::vector<string>& file_
 
 void Archive::create_dir(const string_view dir_name, const string_view dst_dir)
 {
+#ifdef _WIN32
 	DisableSleepMode dsm;
+#endif
 
 	const auto file_index_map = std::make_shared<FileIndexMap>();
 	FileIndexInfo file_index_info{};
 	file_index_info.find_data.dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY;
+#ifdef _WIN32
 	SYSTEMTIME sys_time;
 	GetSystemTime(&sys_time);
 	FILETIME file_time;
 	SystemTimeToFileTime(&sys_time, &file_time);
+#else
+	timespec sys_time;
+	CHECK_SYS(!clock_gettime(CLOCK_REALTIME, &sys_time));
+	const auto file_time = to_filetime(sys_time);
+	file_index_info.find_data.mode = S_IFDIR | 0755;
+	file_index_info.find_data.uid = geteuid();
+	file_index_info.find_data.gid = getegid();
+#endif
 	file_index_info.find_data.ftCreationTime = file_time;
 	file_index_info.find_data.ftLastAccessTime = file_time;
 	file_index_info.find_data.ftLastWriteTime = file_time;
 	file_index_info.find_data.ftChangeTime = file_time;
+#ifdef _WIN32
 	copy_to_fixed_null_terminated_buffer(dir_name, file_index_info.find_data.cFileName);
+#else
+	file_index_info.find_data.cFileName = dir_name;
+#endif
 	(*file_index_map)[m_num_indices] = file_index_info;
 
 	UpdateOptions options;
@@ -1405,10 +1564,18 @@ void Archive::create_dir(const string_view dir_name, const string_view dst_dir)
 		ComObject<IArchiveUpdateCallback> updater(new ArchiveUpdater({}, dst_dir, m_num_indices, file_index_map, options, ignore_errors, error_log, progress));
 		ComObject<IOutStream> update_stream(new SimpleUpdateStream(temp_arc_name, progress));
 
+#ifdef _WIN32
 		COM_ERROR_CHECK(out_arc->UpdateItems(update_stream, m_num_indices + 1, updater));
 		close();
 		update_stream.Release();
 		File::move_file(temp_arc_name, arc_path, MOVEFILE_REPLACE_EXISTING);
+#else
+		COM_ERROR_CHECK(copy_prologue(update_stream));
+		COM_ERROR_CHECK(out_arc->UpdateItems(update_stream, m_num_indices + 1, updater));
+		update_stream.Release();
+		File::replace(temp_arc_name, arc_path, true);
+		close();
+#endif
 	}
 	catch (...)
 	{

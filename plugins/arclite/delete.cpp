@@ -61,7 +61,11 @@ public:
 		progress(progress)
 	{
 		RETRY_OR_IGNORE_BEGIN
+#ifdef _WIN32
 			open(file_path, GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS, 0);
+#else
+			open(file_path, GENERIC_WRITE, FILE_SHARE_READ, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY);
+#endif
 		RETRY_END(*progress)
 	}
 
@@ -107,7 +111,9 @@ public:
 		COM_ERROR_HANDLER_END
 	}
 
+#ifdef _WIN32
 	using File::copy_ctime_from;
+#endif
 
 private:
 	std::shared_ptr<ProgressMonitor> progress;
@@ -224,11 +230,18 @@ void Archive::delete_files(const std::vector<UInt32>& src_indices)
 
 		COM_ERROR_CHECK(copy_prologue(update_stream));
 		COM_ERROR_CHECK(out_arc->UpdateItems(update_stream, static_cast<UInt32>(new_indices.size()), deleter));
+#ifdef _WIN32
 		update_stream->copy_ctime_from(arc_path);
 
 		close();
 		update_stream.Release();
 		File::move_file(temp_arc_name, arc_path, MOVEFILE_REPLACE_EXISTING);
+#else
+		// If it fails the old archive is still open
+		update_stream.Release();
+		File::replace(temp_arc_name, arc_path, true);
+		close();
+#endif
 	}
 	catch (...)
 	{

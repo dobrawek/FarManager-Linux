@@ -11,7 +11,9 @@
 
 #include <string_utils.hpp>
 
+#ifdef _WIN32
 #include <sddl.h>
+#endif
 
 static string uint_to_hex_str(UInt64 val, unsigned num_digits = 0)
 {
@@ -49,14 +51,12 @@ static string format_str_prop(const PropVariant& prop)
 
 static string format_int_prop(const PropVariant& prop)
 {
-	wchar_t buf[32];
-	return string(_i64tow(prop.get_int(), buf, 10));
+	return std::to_wstring(prop.get_int());
 }
 
 static string format_uint_prop(const PropVariant& prop)
 {
-	wchar_t buf[32];
-	return string(_ui64tow(prop.get_uint(), buf, 10));
+	return std::to_wstring(prop.get_uint());
 }
 
 static string format_size_prop(const PropVariant& prop)
@@ -77,6 +77,9 @@ static string format_filetime_prop(const PropVariant& prop)
 	if (!prop.is_filetime())
 		return {};
 
+#ifndef _WIN32
+	return format_file_time(prop.get_filetime());
+#else
 	FILETIME prop_file_time = prop.get_filetime();
 	FILETIME local_file_time;
 	if (!FileTimeToLocalFileTime(&prop_file_time, &local_file_time))
@@ -96,6 +99,7 @@ static string format_filetime_prop(const PropVariant& prop)
 
 	date_time = date_time + L" "sv + buf;
 	return date_time;
+#endif
 }
 
 static string format_crc_prop(const PropVariant& prop)
@@ -328,6 +332,7 @@ static const PropInfo* find_prop_info(PROPID prop_id)
 	return c_prop_info + (prop_id - kpidPath);
 }
 
+#ifdef _WIN32
 static string decode_nt_security_decriptor(const void* data)
 {
 	LPWSTR sddl_string{};
@@ -360,6 +365,7 @@ static string decode_nt_reparse_buffer(const void* data)
 	// For now, we just display the reparse tag as a hex string.
 	return uint_to_hex_str(Buffer->ReparseTag, sizeof(Buffer->ReparseTag) * 2);
 }
+#endif
 
 AttrList Archive::get_attr_list(UInt32 item_index) const
 {
@@ -438,6 +444,7 @@ AttrList Archive::get_attr_list(UInt32 item_index) const
 
 		switch (const auto prop_info = find_and_handle_prop_info(prop_id, name, attr); prop_info->prop_id)
 		{
+#ifdef _WIN32
 		case kpidNtSecure:
 			attr.value = decode_nt_security_decriptor(data);
 			attr.ignore_value_length = true; // SDDL string can be very long, no point in stretching the dialog to accommodate it
@@ -446,6 +453,7 @@ AttrList Archive::get_attr_list(UInt32 item_index) const
 		case kpidNtReparse:
 			attr.value = decode_nt_reparse_buffer(data);
 			break;
+#endif
 
 		default:
 			attr.value.append(std::to_wstring(data_size).append(L" "sv).append(Far::get_msg(MSG_SUFFIX_SIZE_B)));

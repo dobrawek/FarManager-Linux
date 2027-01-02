@@ -322,6 +322,12 @@ public:
 	FindData get_file_info(UInt32 index);
 	bool get_main_file(UInt32& index) const;
 	DWORD get_attr(UInt32 index) const;
+#ifndef _WIN32
+	// st_mode, 0 if it is not known
+	unsigned get_mode(UInt32 index) const;
+	// The target if it is a symbolic link
+	string get_symlink(UInt32 index) const;
+#endif
 	UInt64 get_size(UInt32 index) const;
 	UInt64 get_psize(UInt32 index) const;
 	FILETIME get_ctime(UInt32 index) const;

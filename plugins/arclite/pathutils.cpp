@@ -2,6 +2,101 @@
 
 #include <string_utils.hpp>
 
+#ifndef _WIN32
+
+// There is one root and one separator, a backslash is an ordinary character
+
+string long_path(const string_view path)
+{
+	return string(path);
+}
+
+string long_path_norm(const string_view path)
+{
+	return string(path);
+}
+
+string add_trailing_slash(const string_view path)
+{
+	if (path.empty() || path.ends_with(L'/'))
+		return string(path);
+
+	return path + L'/';
+}
+
+string del_trailing_slash(const string_view path)
+{
+	if (path.size() < 2 || !path.ends_with(L'/'))
+		return string(path);
+
+	return string(path.substr(0, path.size() - 1));
+}
+
+string extract_path_root(const string_view path)
+{
+	return path.starts_with(L'/')? L"/"s : string{};
+}
+
+string extract_file_name(const string_view path)
+{
+	return string{ path.substr(path.rfind(L'/') + 1) };
+}
+
+string extract_file_path(const string_view path)
+{
+	const auto pos = path.rfind(L'/');
+	if (pos == path.npos)
+		return {};
+
+	return string{ path.substr(0, pos? pos : 1) };
+}
+
+string extract_file_ext(const string_view path)
+{
+	const auto ext_pos = path.rfind(L'.');
+	if (ext_pos == path.npos || ext_pos <= path.rfind(L'/') + 1)
+		return {};
+
+	return string{ path.substr(ext_pos) };
+}
+
+bool is_root_path(const string_view path)
+{
+	return path.find_first_not_of(L'/') == path.npos;
+}
+
+bool is_unc_path(string_view)
+{
+	return false;
+}
+
+bool is_absolute_path(const string_view path)
+{
+	if (!path.starts_with(L'/'))
+		return false;
+
+	return std::ranges::none_of(split_to_list(path, L'/'), [](const string& i){ return i == L"."sv || i == L".."sv; });
+}
+
+string remove_path_root(const string_view path)
+{
+	return string{ path.substr(path.starts_with(L'/')? 1 : 0) };
+}
+
+// The result is always the name of a file in the same directory. Everything else is allowed by the system,
+// so the modes, which are about the limitations of Windows, are not used.
+string correct_filename(const string_view orig_name, int, bool)
+{
+	if (orig_name.empty() || orig_name == L"."sv || orig_name == L".."sv)
+		return L'_' + string{ orig_name };
+
+	string name{ orig_name };
+	std::ranges::replace_if(name, [](const wchar_t chr){ return !chr || chr == L'/'; }, L'_');
+	return name;
+}
+
+#else
+
 string long_path(const string_view path)
 {
 	if (path.starts_with(L"\\\\"sv))
@@ -404,3 +499,5 @@ string correct_filename(const string_view orig_name, int mode, bool alt_stream)
 
 	return name;
 }
+
+#endif

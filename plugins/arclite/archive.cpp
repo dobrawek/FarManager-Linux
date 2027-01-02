@@ -8,6 +8,10 @@
 
 #include <string_utils.hpp>
 
+#ifndef _WIN32
+#include "posix_archive.hpp"
+#endif
+
 const string_view
 	// pseudo method
 	c_method_copy          = L"Copy"sv,
@@ -203,6 +207,7 @@ string ArcChain::to_string() const
 	return result;
 }
 
+#ifdef _WIN32
 static bool GetCoderInfo(Func_GetMethodProperty getMethodProperty, UInt32 index, CDllCodecInfo& info)
 {
 	info.DecoderIsAssigned = info.EncoderIsAssigned = false;
@@ -370,11 +375,13 @@ private:
 	ArcCodecs codecs_;
 	ArcHashers hashers_;
 };
+#endif
 
 ArcAPI* ArcAPI::arc_api{};
 
 ArcAPI::~ArcAPI()
 {
+#ifdef _WIN32
 	for (auto& arc_lib: arc_libs)
 	{
 		if (arc_lib.h_module && arc_lib.SetCodecs)
@@ -389,6 +396,7 @@ ArcAPI::~ArcAPI()
 			FreeLibrary(arc_lib->h_module);
 		}
 	}
+#endif
 }
 
 ArcAPI* ArcAPI::get()
@@ -397,12 +405,15 @@ ArcAPI* ArcAPI::get()
 	{
 		arc_api = new ArcAPI();
 		arc_api->load();
+#ifdef _WIN32
 		Patch7zCP::SetCP(static_cast<UINT>(g_options.oemCP), static_cast<UINT>(g_options.ansiCP));
+#endif
 	}
 
 	return arc_api;
 }
 
+#ifdef _WIN32
 void ArcAPI::load_libs(const string_view path)
 {
 	FileEnum file_enum(path);
@@ -561,6 +572,7 @@ void ArcAPI::load_codecs(const string_view path)
 		}
 	}
 }
+#endif
 
 struct SfxModuleInfo
 {
@@ -611,6 +623,7 @@ bool SfxModule::install_config() const
 	return info? info->install_config : true;
 }
 
+#ifdef _WIN32
 void ArcAPI::find_sfx_modules(const string_view path)
 {
 	FileEnum file_enum(path);
@@ -635,6 +648,7 @@ void ArcAPI::find_sfx_modules(const string_view path)
 		sfx_modules.push_back(sfx_module);
 	}
 }
+#endif
 
 static bool ParseSignatures(const Byte* data, size_t size, std::vector<ByteVector>& signatures)
 {
@@ -657,6 +671,7 @@ static bool ParseSignatures(const Byte* data, size_t size, std::vector<ByteVecto
 
 void ArcAPI::load()
 {
+#ifdef _WIN32
 	auto dll_path = add_trailing_slash(Far::get_plugin_module_path());
 	load_libs(dll_path + L"*.dll"sv);
 	find_sfx_modules(dll_path + L"*.sfx"sv);
@@ -699,6 +714,11 @@ void ArcAPI::load()
 	load_libs(dll_path + L"Formats\\*.format"sv);
 	n_format_libs = arc_libs.size();
 	load_codecs(dll_path + L"Codecs\\*.codec"sv);
+#else
+	// There are neither external modules nor sfx modules
+	arc_libs.push_back(get_system_archive_lib());
+	n_base_format_libs = n_format_libs = arc_libs.size();
+#endif
 
 	for (size_t i = 0; i != n_format_libs; ++i)
 	{
@@ -824,10 +844,14 @@ string Archive::get_default_name() const
 
 string Archive::get_temp_file_name() const
 {
+#ifdef _WIN32
 	GUID guid;
 	CHECK_COM(CoCreateGuid(&guid));
 	wchar_t guid_str[50];
 	CHECK(StringFromGUID2(guid, guid_str, std::size(guid_str)));
+#else
+	const auto guid_str = create_guid();
+#endif
 	return add_trailing_slash(arc_dir()) + guid_str + L".tmp"sv;
 }
 
@@ -837,7 +861,7 @@ bool ArcFileInfo::operator<(const ArcFileInfo& file_info) const
 	return
 		parent == file_info.parent?
 			is_dir == file_info.is_dir?
-				less_icase(name, file_info.name) :
+				less_name(name, file_info.name) :
 				is_dir :
 			parent < file_info.parent;
 }
@@ -856,7 +880,7 @@ void Archive::make_index()
 		{
 			return
 				parent == dir_info.parent?
-					less_icase(name, dir_info.name) :
+					less_name(name, dir_info.name) :
 					parent < dir_info.parent;
 		}
 
@@ -870,7 +894,11 @@ void Archive::make_index()
 	DirList dir_list;
 
 	// https://forum.farmanager.com/viewtopic.php?p=169196#p169196
+#ifdef _WIN32
 	const auto is_dir_split = [](const wchar_t ch) { return ch == L'\xf05c' || is_slash(ch); };
+#else
+	const auto is_dir_split = is_slash;
+#endif
 
 	DirInfo dir_info;
 	UInt32 dir_index = 0;
@@ -1042,7 +1070,7 @@ string Archive::get_path(UInt32 index)
 	UInt32 file_parent = file_list[index].parent;
 	while (file_parent != c_root_index)
 	{
-		file_path.insert(0, 1, L'\\').insert(0, file_list[file_parent].name);
+		file_path.insert(0, 1, c_path_sep).insert(0, file_list[file_parent].name);
 		file_parent = file_list[file_parent].parent;
 	}
 	return file_path;
@@ -1054,7 +1082,12 @@ FindData Archive::get_file_info(UInt32 index)
 		make_index();
 
 	FindData file_info{};
+#ifdef _WIN32
 	copy_to_fixed_null_terminated_buffer(file_list[index].name, file_info.cFileName);
+#else
+	file_info.cFileName = file_list[index].name;
+	file_info.mode = get_mode(index);
+#endif
 	file_info.dwFileAttributes = get_attr(index);
 	file_info.set_size(get_size(index));
 	file_info.ftCreationTime = get_ctime(index);
@@ -1089,6 +1122,24 @@ DWORD Archive::get_attr(UInt32 index) const
 
 	return attr;
 }
+
+#ifndef _WIN32
+unsigned Archive::get_mode(UInt32 index) const
+{
+	PropVariant prop;
+	if (index < m_num_indices && in_arc->GetProperty(index, kpidPosixAttrib, prop.ref()) == S_OK && prop.is_uint())
+		return static_cast<unsigned>(prop.get_uint());
+	return 0;
+}
+
+string Archive::get_symlink(UInt32 index) const
+{
+	PropVariant prop;
+	if (index < m_num_indices && in_arc->GetProperty(index, kpidSymLink, prop.ref()) == S_OK && prop.is_str())
+		return prop.get_str();
+	return {};
+}
+#endif
 
 UInt64 Archive::get_size(UInt32 index) const
 {
@@ -1322,9 +1373,8 @@ static std::list<string> flags2texts(UInt32 flags)
 
 		if (flags != 0)
 		{
-			wchar_t buf[32];
 			texts.emplace_back(L"Unknown error: "sv);
-			texts.back().append(_ui64tow(flags, buf, 10));
+			texts.back().append(uint_to_str(flags));
 		}
 	}
 

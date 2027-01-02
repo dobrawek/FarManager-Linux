@@ -32,6 +32,18 @@ bool end_with_icase(string_view str, string_view suffix);
 bool equal_icase(string_view str1, string_view str2);
 bool less_icase(string_view str1, string_view str2);
 
+// The separator of system paths
+inline constexpr wchar_t c_path_sep =
+#ifdef _WIN32
+	L'\\';
+#else
+	L'/';
+#endif
+
+// Names of files, compared as the system does it
+bool equal_name(string_view str1, string_view str2);
+bool less_name(string_view str1, string_view str2);
+
 string long_path(string_view path);
 string long_path_norm(string_view path);
 

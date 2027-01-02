@@ -38,6 +38,15 @@ DOCS = \
 	arclite.xml \
 	$(7ZDLL) \
 
+ifeq ($(FAR_POSIX),1)
+# The system libarchive is used instead of 7z.dll.
+# The rest patches the code of 7z.dll or the resources of the Windows SFX modules.
+POSIX_LIBS = -larchive
+SRCS := $(filter-out Patch7zCP.cpp rsrc.cpp sfx.cpp,$(SRCS)) posix_archive.cpp posix_extract.cpp posix_sysutils.cpp
+DOCS := arclite.xml
+7ZDLL :=
+endif
+
 include ../makefile_gcc_def_inc
 
 ifndef BUILD
@@ -52,9 +61,11 @@ depfile:
 	@echo Rebuilding dependencies
 	$(LS) *.cpp *.hpp *.rc | $(GAWK) -f $(FARDIR)/scripts/mkdep.awk -v compiler=gcc - > $(OBJDIR)/$(NAME).dep
 
+ifneq ($(FAR_POSIX),1)
 $(7ZDLL):
 	@echo Downloading 7-Zip binaries
 	curl -o 7z/7z-$(VERSION_7Z).zip https://raw.githubusercontent.com/FarGroup/thirdparty/master/7z-$(VERSION_7Z).zip && unzip 7z/7z-$(VERSION_7Z).zip -d 7z/$(VERSION_7Z)
+endif
 
 clean:
 	$(MAKE) -f makefile_gcc $(MK_FLAGS) clean BUILD=1

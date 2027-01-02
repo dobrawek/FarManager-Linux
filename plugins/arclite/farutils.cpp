@@ -21,7 +21,11 @@ namespace Far
 
 	string get_plugin_module_path()
 	{
+#ifdef _WIN32
 		return search_and_replace(extract_file_path(g_far.ModuleName), L"/"sv, L"\\"sv);
+#else
+		return extract_file_path(g_far.ModuleName);
+#endif
 	}
 
 	const wchar_t* msg_ptr(int id)
@@ -902,7 +906,7 @@ namespace Far
 				{
 					get_panel_item(h_panel, FCTL_GETPANELITEM, i, buf);
 					const auto& panel_item = *reinterpret_cast<const PluginPanelItem*>(buf.data());
-					if (isdigit(panel_item.FileName[0]) && pidx == _wtoi(panel_item.FileName))
+					if (isdigit(panel_item.FileName[0]) && pidx == str_to_int(string(panel_item.FileName)))
 					{
 						panel_ri.CurrentItem = i;
 						break;
@@ -929,7 +933,7 @@ namespace Far
 		fpd.StructSize = sizeof(FarPanelDirectory);
 		fpd.Name = dir.c_str();
 		// we don't want to call FCTL_SETPANELDIRECTORY unless needed to not lose previous selection
-		if (!equal_icase(get_panel_dir(h_panel), extract_file_path(file_path)))
+		if (!equal_name(get_panel_dir(h_panel), extract_file_path(file_path)))
 		{
 			if (!g_far.PanelControl(h_panel, FCTL_SETPANELDIRECTORY, 0, &fpd))
 				return false;
@@ -949,7 +953,7 @@ namespace Far
 		{
 			get_panel_item(h_panel, FCTL_GETPANELITEM, i, buf);
 			const auto& panel_item = *reinterpret_cast<const PluginPanelItem*>(buf.data());
-			if (equal_icase(file_name, panel_item.FileName))
+			if (equal_name(file_name, panel_item.FileName))
 			{
 				panel_ri.CurrentItem = i;
 				break;
@@ -964,7 +968,11 @@ namespace Far
 
 	DWORD get_lang_id()
 	{
+#ifdef _WIN32
 		return MAKELANGID(LANG_NEUTRAL, SUBLANG_NEUTRAL);
+#else
+		return 0; // messages are in the language of the system
+#endif
 	}
 
 	void close_panel(HANDLE h_panel, const string& dir)
@@ -974,7 +982,11 @@ namespace Far
 
 	void open_help(const string& topic)
 	{
+#ifdef _WIN32
 		g_far.ShowHelp(search_and_replace(g_far.ModuleName, L"/"sv, L"\\"sv).c_str(), topic.c_str(), FHELP_SELFHELP);
+#else
+		g_far.ShowHelp(g_far.ModuleName, topic.c_str(), FHELP_SELFHELP);
+#endif
 	}
 
 

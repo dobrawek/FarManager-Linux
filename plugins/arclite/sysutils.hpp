@@ -8,11 +8,19 @@
 #define DEBUG_OUTPUT(msg)
 #endif
 
+#ifdef _WIN32
 extern HINSTANCE g_h_instance;
+#else
+#include <locale.h>
+
+using CRITICAL_SECTION = std::recursive_mutex;
+#endif
 
 string get_system_message(HRESULT hr, DWORD lang_id = 0);
+#ifdef _WIN32
 string get_console_title();
 bool wait_for_single_object(HANDLE handle, DWORD timeout);
+#endif
 string ansi_to_unicode(std::string_view str, unsigned code_page);
 std::string unicode_to_ansi(string_view str, unsigned code_page);
 string expand_env_vars(const string& str);
@@ -24,12 +32,16 @@ class CriticalSection: NonCopyable, CRITICAL_SECTION
 public:
 	CriticalSection()
 	{
+#ifdef _WIN32
 		InitializeCriticalSection(this);
+#endif
 	}
 
 	virtual ~CriticalSection()
 	{
+#ifdef _WIN32
 		DeleteCriticalSection(this);
+#endif
 	}
 
 	friend class CriticalSectionLock;
@@ -44,17 +56,42 @@ public:
 	explicit CriticalSectionLock(CriticalSection& cs):
 		m_cs(cs)
 	{
+#ifdef _WIN32
 		EnterCriticalSection(&m_cs);
+#else
+		m_cs.lock();
+#endif
 	}
 
 	~CriticalSectionLock()
 	{
+#ifdef _WIN32
 		LeaveCriticalSection(&m_cs);
+#else
+		m_cs.unlock();
+#endif
 	}
 
 private:
 	CriticalSection& m_cs;
 };
+
+#ifndef _WIN32
+// A name of any length and the native metadata. A link is never a directory here, regardless of its target.
+struct WIN32_FIND_DATAW
+{
+	DWORD dwFileAttributes{};
+	FILETIME ftCreationTime{};
+	FILETIME ftLastAccessTime{};
+	FILETIME ftLastWriteTime{};
+	DWORD nFileSizeHigh{};
+	DWORD nFileSizeLow{};
+	string cFileName;
+	unsigned mode{}; // st_mode, 0 if it is not known
+	unsigned uid{};
+	unsigned gid{};
+};
+#endif
 
 struct FindData: WIN32_FIND_DATAW
 {
@@ -74,6 +111,18 @@ struct FindData: WIN32_FIND_DATAW
 		nFileSizeHigh = static_cast<DWORD>(size >> 32);
 	}
 
+#ifndef _WIN32
+	bool is_link() const
+	{
+		return (dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+	}
+
+	bool is_special() const
+	{
+		return (dwFileAttributes & FILE_ATTRIBUTE_DEVICE) != 0;
+	}
+#endif
+
 	FILETIME ftChangeTime;
 };
 
@@ -89,13 +138,19 @@ public:
 
 	bool is_open() const noexcept
 	{
+#ifdef _WIN32
 		return h_file != INVALID_HANDLE_VALUE;
+#else
+		return h_file != -1;
+#endif
 	}
 
+#ifdef _WIN32
 	HANDLE handle() const noexcept
 	{
 		return h_file;
 	}
+#endif
 
 	const string& path() const noexcept
 	{
@@ -110,11 +165,14 @@ public:
 	bool write_nt(const void* data, size_t size, size_t& size_written) const noexcept;
 	void set_time(const FILETIME& ctime, const FILETIME& atime, const FILETIME& mtime, const FILETIME& chtime) const;
 	bool set_time_nt(const FILETIME& ctime, const FILETIME& atime, const FILETIME& mtime, const FILETIME& chtime) const noexcept;
+#ifdef _WIN32
 	bool copy_ctime_from(string_view source_file) const noexcept;
+#endif
 	uint64_t set_pos(int64_t offset, DWORD method = FILE_BEGIN) const;
 	bool set_pos_nt(int64_t offset, DWORD method = FILE_BEGIN, uint64_t* new_pos = {}) const noexcept;
 	void set_end() const;
 	bool set_end_nt() const noexcept;
+#ifdef _WIN32
 	bool get_info_nt(BY_HANDLE_FILE_INFORMATION& info) const noexcept;
 
 	template<typename Type> bool io_control_out_nt(DWORD code, Type& data) noexcept
@@ -122,12 +180,20 @@ public:
 		DWORD size_ret;
 		return DeviceIoControl(h_file, code, {}, 0, &data, sizeof(Type), &size_ret, {}) != 0;
 	}
+#else
+	bool get_info_nt(FindData& info) const noexcept;
+#endif
 
 	static DWORD attributes(string_view file_path) noexcept;
-	static bool attributes_ex(string_view file_path, WIN32_FILE_ATTRIBUTE_DATA* ex_attrs) noexcept;
 	static bool exists(string_view file_path) noexcept;
+#ifdef _WIN32
+	static bool attributes_ex(string_view file_path, WIN32_FILE_ATTRIBUTE_DATA* ex_attrs) noexcept;
 	static void set_attr(string_view file_path, DWORD attr);
 	static bool set_attr_nt(string_view file_path, DWORD attr) noexcept;
+#else
+	// Replaces the archive only when the new one is completely on the disk
+	static void replace(string_view temp_path, string_view file_path, bool overwrite);
+#endif
 	static void delete_file(string_view file_path);
 	static bool delete_file_nt(string_view file_path) noexcept;
 	static void create_dir(string_view dir_path);
@@ -140,10 +206,15 @@ public:
 	static bool get_find_data_nt(string_view file_path, FindData& find_data) noexcept;
 
 protected:
+#ifdef _WIN32
 	HANDLE h_file;
+#else
+	int h_file;
+#endif
 	string m_file_path;
 };
 
+#ifdef _WIN32
 class Key: NonCopyable
 {
 public:
@@ -179,10 +250,12 @@ public:
 protected:
 	HKEY h_key{};
 };
+#endif
 
 class FileEnum: NonCopyable
 {
 public:
+	// On non-Windows platforms it is exactly this file: the characters of masks are valid in names
 	explicit FileEnum(string_view file_mask) noexcept;
 	~FileEnum();
 
@@ -194,14 +267,22 @@ public:
 		return find_data;
 	}
 
+#ifdef _WIN32
 	int far_enum_cb(const PluginPanelItem& item);
+#endif
 
 protected:
 	string file_mask;
-	HANDLE h_find{ INVALID_HANDLE_VALUE };
 	FindData find_data{};
+#ifdef _WIN32
+	HANDLE h_find{ INVALID_HANDLE_VALUE };
 	int n_far_items{-1};
 	std::list<FindData> far_items;
+#else
+	void* dir{}; // DIR
+	bool list_dir{};
+	bool finished{};
+#endif
 };
 
 class DirList: public FileEnum
@@ -230,9 +311,30 @@ private:
 string format_file_time(const FILETIME& file_time);
 string upcase(string_view str);
 string create_guid();
+#ifdef _WIN32
 void enable_lfh();
 string search_path(const string& file_name);
+#else
+wchar_t upcase_char(wchar_t chr);
 
+// Names are in UTF-8 regardless of the locale of the process
+locale_t get_ctype_locale();
+
+FILETIME to_filetime(const timespec& time);
+timespec to_timespec(const FILETIME& time);
+
+// The same relative to a directory descriptor, links are not followed
+bool get_find_data_at(int dir, const char* name, FindData& data) noexcept;
+bool rename_no_replace(int dir, const char* name, int new_dir, const char* new_name) noexcept;
+bool set_fd_time(int fd, const FILETIME& atime, const FILETIME& mtime) noexcept;
+
+string read_symlink(string_view path);
+// Empty if there is no such user or group
+string get_user_name(unsigned uid);
+string get_group_name(unsigned gid);
+#endif
+
+#ifdef _WIN32
 class DisableSleepMode
 {
 public:
@@ -258,5 +360,6 @@ class Patch7zCP
 public:
 	static void SetCP(UINT oemCP, UINT ansiCP);
 };
+#endif
 
 std::pair<DWORD, DWORD> get_posix_and_nt_attributes(DWORD RawAttributes);

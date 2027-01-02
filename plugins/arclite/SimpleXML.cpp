@@ -4,7 +4,7 @@
 
 namespace SimpleXML
 {
-#ifdef _DEBUG
+#if defined _DEBUG && defined _WIN32
 	static const wchar_t* texts[]
 	{
 		L"ok",
@@ -111,7 +111,7 @@ namespace SimpleXML
 
 		auto res = parseRet::Ok;
 
-#ifndef _DEBUG
+#if !defined _DEBUG || !defined _WIN32
 		[[maybe_unused]]
 #endif
 		bool attr = false;
@@ -288,7 +288,7 @@ namespace SimpleXML
 
 		catch (const ParseException& ex)
 		{
-#ifdef _DEBUG
+#if defined _DEBUG && defined _WIN32 // There is no debug output elsewhere and stderr is the screen of Far
 			wchar_t out[256];
 
 			wsprintf(
@@ -359,7 +359,11 @@ static const struct self_test
 			if (!value)
 			{
 				std::cerr << "FAIL: "sv << label << '\n';
+#ifdef _WIN32
 				DebugBreak();
+#else
+				std::abort();
+#endif
 			}
 		};
 
@@ -450,7 +454,9 @@ static const struct self_test
 		for (int i = 0; i != 33; ++i) deep += "<a>";
 		check(run(deep, cb) == parseRet::DepthOvflow, "depth limit"sv);
 
+#ifdef _WIN32
 		OutputDebugStringA("All SimpleXML checks passed\n");
+#endif
 	}
 }
 test;

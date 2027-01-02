@@ -6,7 +6,9 @@
 # pragma warning (disable: 4996)
 #endif
 
+#ifdef _WIN32
 HINSTANCE g_h_instance;
+#endif
 
 CriticalSection& GetSync()
 {
@@ -19,6 +21,8 @@ CriticalSection& GetExportSync()
 	static CriticalSection sync;
 	return sync;
 }
+
+#ifdef _WIN32 // See posix_sysutils.cpp for the other platforms
 
 string get_system_message(HRESULT hr, DWORD lang_id)
 {
@@ -938,6 +942,8 @@ string search_path(const string& file_name)
 		path.resize(size);
 	}
 }
+
+#endif // _WIN32
 
 std::pair<DWORD, DWORD> get_posix_and_nt_attributes(DWORD const RawAttributes)
 {

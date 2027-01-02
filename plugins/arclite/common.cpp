@@ -35,6 +35,7 @@ unsigned calc_percent(UInt64 completed, UInt64 total)
 	return percent;
 }
 
+#ifdef _WIN32
 UInt64 get_module_version(const string& file_path)
 {
 	UInt64 version = 0;
@@ -54,6 +55,7 @@ UInt64 get_module_version(const string& file_path)
 	}
 	return version;
 }
+#endif
 
 UInt64 parse_size_string(const string_view str)
 {
@@ -132,7 +134,22 @@ string load_file(const string_view file_path, unsigned* code_page)
 	{
 		if (code_page)
 			*code_page = CP_UTF16LE;
+#ifdef _WIN32
 		return { reinterpret_cast<wchar_t*>(buffer.data() + 2), (buffer.size() - 2) / 2 };
+#else
+		string result;
+		for (size_t i = 2; i + 1 < size; i += 2)
+		{
+			const auto byte = [&](size_t idx){ return static_cast<unsigned>(static_cast<unsigned char>(buffer.data()[idx])); };
+			const auto unit = byte(i) | byte(i + 1) << 8;
+			const auto last = result.empty()? 0u : static_cast<unsigned>(result.back());
+			if (unit >= 0xDC00 && unit <= 0xDFFF && last >= 0xD800 && last <= 0xDBFF)
+				result.back() = static_cast<wchar_t>(0x10000 + ((last - 0xD800) << 10) + (unit - 0xDC00));
+			else
+				result.push_back(static_cast<wchar_t>(unit));
+		}
+		return result;
+#endif
 	}
 
 	if (size >= 3 && buffer.data()[0] == '\xEF' && buffer.data()[1] == '\xBB' && buffer.data()[2] == '\xBF')

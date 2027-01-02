@@ -5,6 +5,9 @@
 #include "archive.hpp"
 #include "options.hpp"
 #include "cmdline.hpp"
+#ifndef _WIN32
+#include "posix_archive.hpp"
+#endif
 
 #include <string_utils.hpp>
 
@@ -14,7 +17,11 @@ static string lc(const string_view str)
 {
 	string res;
 	res.reserve(str.size());
+#ifdef _WIN32
 	std::ranges::transform(str, std::back_inserter(res), &tolower);
+#else
+	std::ranges::transform(str, std::back_inserter(res), [](const wchar_t i){ return static_cast<wchar_t>(std::towlower(static_cast<wint_t>(i))); });
+#endif
 	return res;
 }
 
@@ -109,7 +116,12 @@ struct Param
 
 static bool is_param(const string_view param_str)
 {
+#ifdef _WIN32
 	return !param_str.empty() && (param_str[0] == L'-' || param_str[0] == L'/');
+#else
+	// A slash is the beginning of a path
+	return param_str.starts_with(L'-');
+#endif
 }
 
 static Param parse_param(const string_view param_str)
@@ -397,6 +409,11 @@ UpdateCommand parse_update_command(const CommandArgs& ca)
 		ArcTypes arc_types = ArcAPI::formats().find_by_ext(extract_file_ext(command.options.arc_path));
 		if (!arc_types.empty())
 			command.options.arc_type = arc_types.front();
+#ifndef _WIN32
+		// name.tar.gz
+		if (const auto& path = command.options.arc_path; !get_tar_filter(path).empty() && equal_icase(extract_file_ext(path.substr(0, path.size() - extract_file_ext(path).size())), L".tar"sv))
+			command.options.arc_type = c_tar;
+#endif
 	}
 	for (; i != args.size(); ++i)
 	{
@@ -423,6 +440,10 @@ UpdateCommand parse_update_command(const CommandArgs& ca)
 static void parse_extract_params(const CommandArgs& ca, ExtractOptions& o, std::vector<string>& items)
 {
 	bool options_enabled = true;
+#ifndef _WIN32
+	// Overwriting without questions only on demand
+	o.overwrite = oaAsk;
+#endif
 	for (const auto& a: ca.args)
 	{
 		if (options_enabled && a == L"--"sv)

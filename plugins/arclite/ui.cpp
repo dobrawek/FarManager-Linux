@@ -10,6 +10,17 @@
 
 #include <string_utils.hpp>
 
+#ifdef _WIN32
+static constexpr bool c_sfx_supported = true;
+#else
+#include "posix_archive.hpp"
+
+#include <posix/native_name.hpp>
+
+// SFX modules are Windows programs
+static constexpr bool c_sfx_supported = false;
+#endif
+
 static const auto
 	first_delay = 500ms,
 	update_delay = 500ms;
@@ -26,7 +37,9 @@ ProgressMonitor::ProgressMonitor(const string_view progress_title, bool progress
 	time_update{ lazy? first_delay : 0s }
 {
 	CHECK(get_app_option(FSSF_CONFIRMATIONS, c_esc_confirmation_option, confirm_esc));
+#ifdef _WIN32
 	initial_priority = GetPriorityClass(GetCurrentProcess());
+#endif
 }
 
 ProgressMonitor::~ProgressMonitor()
@@ -66,7 +79,9 @@ void ProgressMonitor::display()
 	}
 
 	Far::message(c_progress_dialog_guid, title + L'\n' + progress_text, 0, FMSG_LEFTALIGN);
+#ifdef _WIN32
 	SetConsoleTitle(title.c_str());
+#endif
 }
 
 void ProgressMonitor::update_ui(bool force)
@@ -78,9 +93,16 @@ void ProgressMonitor::update_ui(bool force)
 		if (!h_scr)
 		{
 			h_scr = Far::save_screen();
+#ifdef _WIN32
 			con_title = get_console_title();
+#endif
 		}
 
+#ifndef _WIN32
+		// The input belongs to the application, only Esc is available
+		if (Far::adv_control(ACTL_CHECKESCAPE))
+			handle_esc();
+#else
 		HANDLE h_con = GetStdHandle(STD_INPUT_HANDLE);
 		INPUT_RECORD rec;
 		DWORD read_cnt;
@@ -124,6 +146,7 @@ void ProgressMonitor::update_ui(bool force)
 				}
 			}
 		}
+#endif
 		display();
 	}
 }
@@ -148,12 +171,16 @@ void ProgressMonitor::clean()
 	if (h_scr)
 	{
 		Far::restore_screen(h_scr);
+#ifdef _WIN32
 		SetConsoleTitle(con_title.c_str());
+#endif
 		Far::set_progress_state(TBPF_NOPROGRESS);
 		h_scr = {};
 	}
 
+#ifdef _WIN32
 	SetPriorityClass(GetCurrentProcess(), initial_priority);
+#endif
 }
 
 void ProgressMonitor::update_time()
@@ -613,8 +640,10 @@ void show_error_log(const ErrorLog& error_log)
 	TempFile temp_file;
 	File file(temp_file.get_path(), GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL);
 
+#ifdef _WIN32
 	const wchar_t sig = 0xFEFF;
 	file.write(&sig, sizeof(sig));
+#endif
 	string line;
 	for (const auto& error: error_log)
 	{
@@ -640,7 +669,12 @@ void show_error_log(const ErrorLog& error_log)
 		for (const auto& w: error.warnings)
 			line.append(L"  "sv).append(w).append(1, L'\n');
 		line.append(1, L'\n');
+#ifdef _WIN32
 		file.write(line.data(), static_cast<unsigned>(line.size()) * sizeof(wchar_t));
+#else
+		const auto native_line = posix::to_native(line);
+		file.write(native_line.data(), native_line.size());
+#endif
 	}
 	file.close();
 
@@ -894,7 +928,7 @@ public:
 
 		if (new_arc)
 		{
-			create_sfx_ctrl_id = check_box(Far::get_msg(MSG_UPDATE_DLG_CREATE_SFX), m_options.create_sfx);
+			create_sfx_ctrl_id = check_box(Far::get_msg(MSG_UPDATE_DLG_CREATE_SFX), c_sfx_supported && m_options.create_sfx);
 			spacer(2);
 			sfx_options_ctrl_id = button(Far::get_msg(MSG_UPDATE_DLG_SFX_OPTIONS), DIF_BTNNOCLOSE);
 			new_line();
@@ -1099,7 +1133,7 @@ private:
 			if (create_sfx && enable_volumes)
 				enable_volumes = false;
 
-			enable(create_sfx_ctrl_id, is_7z && !enable_volumes);
+			enable(create_sfx_ctrl_id, c_sfx_supported && is_7z && !enable_volumes);
 
 			for (auto i = create_sfx_ctrl_id + 1; i <= sfx_options_ctrl_id; ++i)
 				enable(i, is_7z && create_sfx && !enable_volumes);
@@ -1120,8 +1154,13 @@ private:
 	string eval_arc_path() const
 	{
 		auto arc_path = expand_env_vars(search_and_replace(expand_macros(strip(get_text(arc_path_ctrl_id))), L"\""sv, {}));
-		if (arc_path.empty() || arc_path.back() == L'\\')
+		if (arc_path.empty() || arc_path.back() == c_path_sep)
 			arc_path += default_arc_name + get_default_ext();
+#ifndef _WIN32
+		// name.tar.gz is a complete name
+		if (arc_type == c_tar && !get_tar_filter(arc_path).empty())
+			return Far::get_absolute_path(arc_path);
+#endif
 		if (get_check(append_ext_ctrl_id))
 		{
 			const auto ext = get_default_ext();
@@ -1325,7 +1364,7 @@ private:
 
 		if (new_arc)
 		{
-			set_check(create_sfx_ctrl_id, options.create_sfx);
+			set_check(create_sfx_ctrl_id, c_sfx_supported && options.create_sfx);
 			m_options.sfx_options = options.sfx_options;
 
 			set_check(enable_volumes_ctrl_id, options.enable_volumes);
@@ -1510,11 +1549,13 @@ private:
 				m_options.filter.reset();
 			set_control_state();
 		}
+#ifdef _WIN32
 		else if (msg == DN_BTNCLICK && static_cast<size_t>(param1) == sfx_options_ctrl_id)
 		{
 			sfx_options_dialog(m_options.sfx_options, profiles);
 			set_control_state();
 		}
+#endif
 		else if (msg == DN_BTNCLICK && static_cast<size_t>(param1) == save_params_ctrl_id)
 		{
 			UpdateOptions options;

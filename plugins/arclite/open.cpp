@@ -154,6 +154,10 @@ public:
 			file_name = path();
 
 		FindData file_info{};
+#ifndef _WIN32
+		get_info_nt(file_info);
+		file_info.cFileName = file_name;
+#else
 		copy_to_fixed_null_terminated_buffer(file_name, file_info.cFileName);
 
 		if (BY_HANDLE_FILE_INFORMATION fi; get_info_nt(fi))
@@ -166,6 +170,7 @@ public:
 			file_info.nFileSizeLow = fi.nFileSizeLow;
 			file_info.nFileSizeHigh = fi.nFileSizeHigh;
 		}
+#endif
 
 		return file_info;
 	}
@@ -178,6 +183,7 @@ private:
 		if (size_nt(device_size))
 			return;
 
+#ifdef _WIN32
 		PARTITION_INFORMATION part_info;
 		if (io_control_out_nt(IOCTL_DISK_GET_PARTITION_INFO, part_info))
 		{
@@ -199,6 +205,7 @@ private:
 			device_file = true;
 			return;
 		}
+#endif
 	}
 
 	bool device_file{};
@@ -281,12 +288,21 @@ public:
 	STDMETHODIMP GetStream(const wchar_t* name, IInStream** inStream) noexcept override
 	{
 		COM_ERROR_HANDLER_BEGIN
+#ifndef _WIN32
+			// A volume is always near the first one
+			if (string_view(name).empty() || correct_filename(name, 0, false) != name)
+				return S_FALSE;
+#endif
 			const auto file_path = add_trailing_slash(archive->arc_dir()) + name;
 			FindData find_data;
 			if (!File::get_find_data_nt(file_path, find_data))
 				return S_FALSE;
 			if (find_data.is_dir())
 				return S_FALSE;
+#ifndef _WIN32
+			if (find_data.is_special())
+				return S_FALSE;
+#endif
 			archive->volume_names.insert(name);
 			volume_file_info = find_data;
 			ComObject<IInStream> file_stream(new ArchiveOpenStream(file_path));

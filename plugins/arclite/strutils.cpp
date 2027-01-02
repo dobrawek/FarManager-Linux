@@ -1,4 +1,7 @@
 ﻿#include "utils.hpp"
+#ifndef _WIN32
+#include "sysutils.hpp"
+#endif
 
 string word_wrap(const string_view str, size_t wrap_bound)
 {
@@ -86,13 +89,16 @@ int str_to_int(const std::string& str)
 
 int str_to_int(const string& str)
 {
+#ifdef _WIN32
 	return _wtoi(str.c_str());
+#else
+	return static_cast<int>(std::clamp<long>(std::wcstol(str.c_str(), {}, 10), std::numeric_limits<int>::min(), std::numeric_limits<int>::max()));
+#endif
 }
 
 string int_to_str(int val)
 {
-	wchar_t str[64];
-	return _itow(val, str, 10);
+	return std::to_wstring(val);
 }
 
 uint64_t str_to_uint(const string_view str)
@@ -206,15 +212,12 @@ string format_data_size(uint64_t value, std::span<const string> suffixes)
 	}
 
 	string result;
-	wchar_t buf[65];
-	_ui64tow(v1, buf, 10);
-	result += buf;
+	result += uint_to_str(v1);
 	if (v2 != 0)
 	{
 		result += L'.';
 		if ((v1 < 10) && (v2 < 10)) result += L'0';
-		_ui64tow(v2, buf, 10);
-		result += buf;
+		result += uint_to_str(v2);
 	}
 	if (!suffixes[f].empty())
 	{
@@ -226,7 +229,11 @@ string format_data_size(uint64_t value, std::span<const string> suffixes)
 
 bool is_slash(wchar_t c)
 {
+#ifdef _WIN32
 	return c == L'\\' || c == L'/';
+#else
+	return c == L'/';
+#endif
 }
 
 string remove_outer_quotes(string_view str)
@@ -283,7 +290,12 @@ static auto three_way_compare(wchar_t const char1, wchar_t const char2)
 		return std::strong_ordering::equal;
 
 	wchar_t buffer[]{ char1, char2 };
+#ifdef _WIN32
 	CharUpperBuff(buffer, std::size(buffer));
+#else
+	for (auto& i: buffer)
+		i = upcase_char(i);
+#endif
 
 	return buffer[0] <=> buffer[1];
 }
@@ -308,6 +320,24 @@ bool less_icase(const string_view str1, const string_view str2)
 	{
 		return std::is_lt(three_way_compare(char1, char2));
 	});
+}
+
+bool equal_name(const string_view str1, const string_view str2)
+{
+#ifdef _WIN32
+	return equal_icase(str1, str2);
+#else
+	return str1 == str2;
+#endif
+}
+
+bool less_name(const string_view str1, const string_view str2)
+{
+#ifdef _WIN32
+	return less_icase(str1, str2);
+#else
+	return str1 < str2;
+#endif
 }
 
 void copy_to_fixed_null_terminated_buffer(string_view str, std::span<wchar_t> buffer)

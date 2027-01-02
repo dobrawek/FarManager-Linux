@@ -48,10 +48,10 @@ public:
 			const ArcFileInfo& file_info = archive->file_list[index];
 			file_path = file_info.name;
 			UInt32 parent_index = file_info.parent;
-			while (parent_index != src_dir_index)
+			while (parent_index != src_dir_index && parent_index != c_root_index)
 			{
 				const ArcFileInfo& parent_file_info = archive->file_list[parent_index];
-				file_path.insert(0, 1, L'\\').insert(0, parent_file_info.name);
+				file_path.insert(0, 1, c_path_sep).insert(0, parent_file_info.name);
 				parent_index = parent_file_info.parent;
 			}
 			update_ui();
@@ -147,7 +147,9 @@ void Archive::prepare_test(UInt32 file_index, std::list<UInt32>& indices)
 
 void Archive::test(UInt32 src_dir_index, const std::vector<UInt32>& src_indices)
 {
+#ifdef _WIN32
 	DisableSleepMode dsm;
+#endif
 
 	std::list<UInt32> file_indices;
 

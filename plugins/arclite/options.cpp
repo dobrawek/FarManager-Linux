@@ -29,6 +29,9 @@ static const auto
 
 static string utf8_to_wstring(const std::string_view view)
 {
+#ifndef _WIN32
+	return ansi_to_unicode(view, CP_UTF8);
+#else
 	auto nw = MultiByteToWideChar(CP_UTF8, 0, view.data(), static_cast<int>(view.size()), {}, 0);
 	if (nw <= 0)
 		return {};
@@ -36,6 +39,7 @@ static string utf8_to_wstring(const std::string_view view)
 	string ret(static_cast<size_t>(nw), L'\0');
 	MultiByteToWideChar(CP_UTF8, 0, view.data(), static_cast<int>(view.size()), &ret.front(), nw);
 	return ret;
+#endif
 }
 
 static void parse_uints(const std::string_view view, unsigned* p1, unsigned* p2 = {}, unsigned* p3 = {}, unsigned* p4 = {}, unsigned* p5 = {})
@@ -167,6 +171,11 @@ static bool load_arclite_xml(Options& options)
 	auto r1 = xml.parse(plugin_path + L"arclite.xml"sv);
 	xml.parse(plugin_path + L"arclite.xml.custom"sv);
 	auto profile_path = expand_env_vars(L"%FARPROFILE%"s);
+#ifndef _WIN32
+	// Not defined. It is not a name of a directory.
+	if (!profile_path.starts_with(L'/'))
+		profile_path.clear();
+#endif
 	if (!profile_path.empty())
 		xml.parse(add_trailing_slash(profile_path) + L"arclite.xml.custom"sv);
 	return r1;
@@ -423,7 +432,8 @@ const string_view
 
 static string get_profile_key_name(const string_view name)
 {
-	return add_trailing_slash(c_profiles_key_name) + name;
+	// It is not a path in the file system, see Far::Settings::set_dir
+	return string{ c_profiles_key_name } + L'\\' + name;
 }
 
 ProfileOptions::ProfileOptions():

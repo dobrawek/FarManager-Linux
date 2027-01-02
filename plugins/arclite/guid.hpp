@@ -1,0 +1,4 @@
+// The same as c_plugin_guid in guids.hpp, for the load test in common/posix
+
+// {65642111-AA69-4B84-B4B8-9249579EC4FA}
+DEFINE_GUID(MainGuid, 0x65642111, 0xaa69, 0x4b84, 0xb4, 0xb8, 0x92, 0x49, 0x57, 0x9e, 0xc4, 0xfa);
