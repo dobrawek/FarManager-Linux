@@ -51,7 +51,7 @@ Zasady:
 - `equal_paths` rozróżnia wielkość liter, `/tmp/A` i `/tmp/a` to różne katalogi. Na razie używają go tylko katalogi paneli i wiersza poleceń oraz ścieżki profili.
 - `ConvertNameToReal` rozwija dowiązania. Nieistniejąca część jest dołączana bez zmian.
 - Nie ma krótkich nazw: `ConvertNameToShort` i `ConvertNameToLong` zwracają nazwę źródłową.
-- Nieprzeniesione: `ConvertNameToUNC` (błąd linkera), `kernel_path` i `get_volume_drive` (błędy kompilacji). `unique_name` jest przeniesione, ale wymaga nieprzeniesionego `datetime`, więc nie da się go jeszcze zlinkować ani przetestować.
+- Nieprzeniesione: `ConvertNameToUNC` (błąd linkera), `kernel_path` i `get_volume_drive` (błędy kompilacji). `unique_name` jest przeniesione, ale nieprzetestowane.
 
 Katalogi (`dirmix`) w Linuksie:
 - `FarChDir` wymaga prawa zarówno do odczytu, jak i do przeszukiwania katalogu. Ścieżka przez dowiązanie jest zachowywana, ale `..` po dowiązaniu to katalog nadrzędny jego celu. Po błędzie bieżący katalog się nie zmienia, a przyczyna jest w `errno`. Tak jak w Windows, jest to katalog samego Fara, a nie procesu.
@@ -61,7 +61,7 @@ Katalogi (`dirmix`) w Linuksie:
 - `CutToExistingParent` zwraca tylko katalogi lub dowiązania do nich, nigdy pliki.
 - `/` w ustawieniach panelu to katalog główny, a nie katalog Fara. Jeśli folder nie jest katalogiem, panel zaczyna w najbliższym istniejącym katalogu nadrzędnym.
 - `CreatePath` podąża za dowiązaniami do katalogów, ale niczego nie zastępuje: plik lub zerwane dowiązanie na drodze to błąd.
-- Testy obejmują `TestFolder`, `CutToExistingParent` oraz kod wywoływany przez `FarChDir` i `CreatePath` (`change_directory`, `create_path`). Powiadomienie konsoli i `TreeList::AddTreeName` kompilują się, ale nie da się ich zlinkować ani przetestować, dopóki nie zostaną przeniesione `interf` i `treelist`.
+- Testy obejmują `TestFolder`, `CutToExistingParent` oraz kod wywoływany przez `FarChDir` i `CreatePath` (`change_directory`, `create_path`). Powiadomienie konsoli i `TreeList::AddTreeName` kompilują się, ale nie da się ich zlinkować ani przetestować, dopóki nie zostaną przeniesione `treelist` i reszta `interf`.
 - Nieprzeniesione: `drivemix`. `drives_set` mieści tylko litery A - Z, a pusty zbiór po cichu wyłączyłby menu dysków i wyszukiwanie na wszystkich dyskach. Punkty montowania Linuksa wymagają innego typu tam i w kodzie, który z niego korzysta.
 
 Terminal (`console`, `platform.terminal`) w Linuksie:
@@ -90,8 +90,23 @@ Terminal (`console`, `platform.terminal`) w Linuksie:
 - Testy używają prawdziwych pseudoterminali, ale nie prawdziwych emulatorów terminala.
 - Nieprzeniesione, błędy linkera: ekran i jego zawartość, kursor, kolory i paleta, zmiana rozmiaru okna, przewijanie, aliasy, strony kodowe, układy klawiatury, `SetControlHandler`, wykrywanie szerokości znaków. Z tego samego powodu test `console.vt_sequence` działa tylko w Windows.
 
+Klawiatura (`keyboard`) w Linuksie:
+- Obliczanie i konwersja klawiszy są oryginalne: `InputRecordToKey`, `KeyToInputRecord`, `TranslateKeyToVK`, `FarKeyToInputRecord`, `KeyNameToKey`, `KeyToText`, `KeyToKeyLayout`.
+- `GetInputRecord` czeka jednocześnie na konsolę i na zdarzenie z `main_loop_process_messages`, bez aktywnego odpytywania. Zdarzenie można ustawić z dowolnego wątku, przed oczekiwaniem lub w jego trakcie, także w środku sekwencji. Kilka sygnałów przed oczekiwaniem to jeden. Jeśli jest też wejście, ma pierwszeństwo, a zdarzenie pozostaje. Wejście powinien czytać tylko jeden wątek.
+- `GetInputRecord`, `PeekInputRecord` i `WaitKey` kompilują się, ale nie da się ich jeszcze zlinkować: wymagają makr, wtyczek i menedżera okien. Testy obejmują to, z czego korzystają: oczekiwanie i obliczenia.
+- Jeśli terminal zniknął, a `SIGHUP` jest ignorowany (w przeciwnym razie kończy proces), Far dostaje polecenie zakończenia, tak jak po zamknięciu okna w Windows. Wszystko, co nadal czeka na klawisz, dostaje Esc, najwyżej 5 razy na sekundę. Ta część nie jest przetestowana.
+- Znak powyżej U+FFFF, np. emoji, nie ma kodu klawisza: klawisz to `KEY_NONE`, a znak jest tylko w `INPUT_RECORD`. Nie da się go więc jeszcze wpisać.
+- Układ to zawsze US: nie ma układów narodowych, martwych klawiszy ani wykrywania AltGr. Alt+ą to `KEY_ALT` + U+0105, a nie Alt+A. `KeyToKeyLayout` znajduje odpowiednik z układu US tylko wtedy, gdy jest on w tabelach XLat.
+- Terminale nie udostępniają ustawień systemu, więc obowiązują wartości domyślne: kółko przewija 3 wiersze lub znaki, a powtarzanie to 500 ms i około 16 na sekundę.
+- `interf` jest przeniesiony tylko na tyle, żeby się skompilował i żeby dało się zlinkować `UpdateScreenSize`, jego testy nie są linkowane. `InitConsole`, `CloseConsole`, ikony, tryb pełnoekranowy i Ctrl+Break to błędy linkera. Tak samo `SetFLockState` (klawisze Lock) i `xlat_initialize`. `Xlat` konwertuje tekst, ale nie przełącza układu.
+
+Tekst, czas i oczekiwanie w Linuksie:
+- Zmiana wielkości liter i klasy znaków używają locale `C.UTF-8`, niezależnie od ustawień użytkownika. Jeśli go nie ma, używane jest locale użytkownika, a w ostateczności tylko ASCII. Dla rzadkich znaków wyniki mogą się różnić od Windows.
+- Przeniesione: nienazwane zdarzenia, `wait_any`, porównywanie binarne i funkcje czasu niezależne od locale użytkownika. Błędy zdarzeń to `std::system_error`.
+- Nieprzeniesione, błędy linkera: wątki, muteksy, timery, `wait_all`, sortowanie językowe i niezmienne (invariant), wyszukiwanie rozmyte, locale użytkownika. Nazwane zdarzenia kończą się błędem `ENOTSUP`.
+
 Interfejs użytkownika i ustawienia w Linuksie:
-- Dialogi, menu, pola edycji, filtry, kolorowanie plików, historia, makra, menedżer wtyczek i bazy danych kompilują się, ale wyświetlanie na ekranie, `interf` i `keyboard` nie są jeszcze przeniesione, więc niczego z tego nie da się uruchomić.
+- Dialogi, menu, pola edycji, filtry, kolorowanie plików, historia, makra, menedżer wtyczek i bazy danych kompilują się, ale wyświetlanie na ekranie i większość `interf` nie są jeszcze przeniesione, więc niczego z tego nie da się uruchomić.
 - Testy obejmują pola edycji, `use_forward_slashes`, `open_stream`, `copy_file` i rezerwowanie skrótów w menu. `configdb`, `fnparse`, `hilight`, `map_file`, `plugins` i `sqlitedb` są tylko kompilowane: ich testów nie da się zlinkować, dopóki nie zostaną przeniesione `log` i inne.
 - Czas podwójnego kliknięcia to 500 ms, czyli wartość domyślna w Windows: terminale go nie udostępniają.
 - Kody klawiszy mają tylko 16 bitów na znak, więc znaki powyżej U+FFFF nie mogą być jeszcze klawiszami. W ustawieniach kolorowania plików są zapisywane w `Mark`, a dawne `MarkChar` ma wartość 0.
@@ -114,7 +129,7 @@ Wtyczki w Linuksie. Polecenia należy uruchamiać w katalogu `plugins`:
 - Linkowanie z `-z defs`: użycie nieprzeniesionego API jest błędem kompilacji lub linkowania.
 
 Uruchamianie (`main.cpp`) w Linuksie:
-- Kompiluje się, ale nie da się go jeszcze zlinkować ani uruchomić: duża część wywoływanego kodu jest w nieprzeniesionych plikach, np. `interf`, `keyboard`, `treelist`, `exception_handler`.
+- Kompiluje się, ale nie da się go jeszcze zlinkować ani uruchomić: duża część wywoływanego kodu jest w nieprzeniesionych plikach, np. `interf`, `treelist`, `exception_handler`.
 - Argumenty są czytane z `/proc/self/cmdline`: mogą być potrzebne jeszcze przed `main()`.
 - Tylko `-` rozpoczyna przełącznik: `/` rozpoczyna ścieżkę. Nazwy zaczynające się od `-` należy podawać jako `./-nazwa`.
 - Domyślny profil: `$XDG_CONFIG_HOME/Far Manager/Profile` (`~/.config`), profil lokalny: `$XDG_STATE_HOME/Far Manager/Profile` (`~/.local/state`). Brakujące katalogi są tworzone z domyślnymi uprawnieniami (`umask`), a nie z zalecanymi przez specyfikację XDG 0700. Testy tworzą je tak samo jak `InitProfile`, ale samego `InitProfile` nie da się jeszcze uruchomić.

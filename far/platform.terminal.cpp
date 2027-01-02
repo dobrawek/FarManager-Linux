@@ -69,6 +69,20 @@ namespace os::terminal
 		return static_cast<int>(std::bit_cast<intptr_t>(Handle) - 1);
 	}
 
+	// If any of the standard descriptors are closed, the system would happily reuse their numbers
+	int make_event()
+	{
+		const auto Event = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+		if (Event < 0 || Event > STDERR_FILENO)
+			return Event;
+
+		const auto Result = fcntl(Event, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+		const auto Errno = errno;
+		close(Event);
+		errno = Errno;
+		return Result;
+	}
+
 	static constexpr auto replacement_character = L'\uFFFD';
 
 	static bool write_bytes(int const Descriptor, std::string_view Data)
@@ -374,7 +388,8 @@ namespace os::terminal
 			case VK_OEM_4:      return 26;
 			case VK_OEM_6:      return 27;
 			case VK_RETURN:     return 28;
-			case VK_CONTROL:    return 29;
+			case VK_CONTROL:
+			case VK_RCONTROL:   return 29;
 			case VK_OEM_1:      return 39;
 			case VK_OEM_7:      return 40;
 			case VK_OEM_3:      return 41;
@@ -384,13 +399,16 @@ namespace os::terminal
 			case VK_OEM_PERIOD: return 52;
 			case VK_OEM_2:
 			case VK_DIVIDE:     return 53;
+			case VK_RSHIFT:     return 54;
 			case VK_MULTIPLY:
 			case VK_SNAPSHOT:   return 55;
-			case VK_MENU:       return 56;
+			case VK_MENU:
+			case VK_RMENU:      return 56;
 			case VK_SPACE:      return 57;
 			case VK_CAPITAL:    return 58;
 			case VK_NUMLOCK:
 			case VK_PAUSE:      return 69;
+			case VK_CANCEL:
 			case VK_SCROLL:     return 70;
 			case VK_HOME:
 			case VK_NUMPAD7:    return 71;
@@ -656,6 +674,53 @@ namespace os::terminal
 			std::vector<std::vector<std::optional<unsigned>>> m_Values;
 			bool m_IsValid{ true };
 		};
+	}
+
+	WORD key_to_scan_code(int const Key)
+	{
+		return get_scan_code(Key);
+	}
+
+	wchar_t key_to_character(int const Key, bool const Shift)
+	{
+		if (!Key)
+			return {};
+
+		for (unsigned i = L' '; i != 0x7F; ++i)
+		{
+			if (const auto Info = get_ascii_key(i); Info.Key == Key && (Info.State == SHIFT_PRESSED) == Shift)
+				return Info.Char;
+		}
+
+		if (Shift)
+			return {};
+
+		for (const unsigned i: { '\b', '\t', '\r', '\x1B' })
+		{
+			if (const auto Info = get_functional_key(i); Info.Key == Key)
+				return Info.Char;
+		}
+
+		// The numeric keypad
+		for (unsigned i = 57399; i != 57414; ++i)
+		{
+			if (const auto Info = get_functional_key(i); Info.Key == Key)
+				return Info.Char;
+		}
+
+		return {};
+	}
+
+	std::pair<WORD, DWORD> character_to_key(wchar_t const Char)
+	{
+		if (any_of(Char, L'\b', L'\t', L'\r', L'\x1B'))
+			return { get_functional_key(Char).Key, 0 };
+
+		if (in_closed_range(L'\x01', Char, L'\x1A'))
+			return { static_cast<WORD>(L'A' + Char - 1), LEFT_CTRL_PRESSED };
+
+		const auto Info = get_ascii_key(Char);
+		return { Info.Key, Info.State };
 	}
 
 	void input_decoder::set_erase_character(char const Char)
@@ -1236,8 +1301,7 @@ namespace os::terminal
 				return;
 
 			// Up, down, left, right. In Windows up and right are positive.
-			constexpr auto WheelDelta = 120;
-			const auto Delta = any_of(Index, 0u, 3u)? WheelDelta : -WheelDelta;
+			const auto Delta = any_of(Index, 0u, 3u)? WHEEL_DELTA : -WHEEL_DELTA;
 			Event.dwButtonState = static_cast<DWORD>(static_cast<WORD>(Delta)) << 16 | m_Buttons;
 			Event.dwEventFlags = Index < 2? MOUSE_WHEELED : MOUSE_HWHEELED;
 			Records.emplace_back(Record);
@@ -1331,21 +1395,6 @@ namespace os::terminal
 			int Event;
 		}
 		s_Session{ .Event = -1 };
-
-		// If any of the standard descriptors are closed, the system would happily reuse their numbers.
-		// Returns -1 on failure, never 0, 1 or 2.
-		int make_event()
-		{
-			const auto Event = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-			if (Event < 0 || Event > STDERR_FILENO)
-				return Event;
-
-			const auto Result = fcntl(Event, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
-			const auto Errno = errno;
-			close(Event);
-			errno = Errno;
-			return Result;
-		}
 
 		bool ensure_event()
 		{
@@ -1968,7 +2017,7 @@ namespace os::terminal
 	{
 		for (;;)
 		{
-			if (!wait({}))
+			if (wait({}) != wait_result::record)
 				return false;
 
 			SCOPED_ACTION(std::scoped_lock)(m_Lock);
@@ -2034,7 +2083,7 @@ namespace os::terminal
 		return { ALL_CONST_RANGE(m_Decoder.Records) };
 	}
 
-	bool device::wait(std::optional<std::chrono::milliseconds> const Timeout)
+	device::wait_result device::wait(std::optional<std::chrono::milliseconds> const Timeout, HANDLE const Event)
 	{
 		const auto End = Timeout? std::optional(clock::now() + *Timeout) : std::nullopt;
 
@@ -2046,28 +2095,29 @@ namespace os::terminal
 				SCOPED_ACTION(std::scoped_lock)(m_Lock);
 
 				if (!pump())
-					return false;
+					return wait_result::error;
 
 				if (!m_Decoder.Records.empty())
-					return true;
+					return wait_result::record;
 
 				if (m_HungUp)
 				{
 					errno = EIO;
-					return false;
+					return wait_result::error;
 				}
 
 				if (const auto Deadline = m_Decoder.deadline(); Deadline && (!WakeUp || *Deadline < *WakeUp))
 					WakeUp = Deadline;
 			}
 
+			// It stays signaled until someone waits for it, so if it happens right after this, poll returns immediately
+			if (Event && handle::is_signaled(Event))
+				return wait_result::event;
+
 			const auto Now = clock::now();
 
 			if (End && Now >= *End)
-			{
-				errno = 0;
-				return false;
-			}
+				return wait_result::timeout;
 
 			const auto PollTimeout = WakeUp?
 				static_cast<int>(std::clamp<long long>(std::chrono::ceil<std::chrono::milliseconds>(*WakeUp - Now).count(), 0, std::numeric_limits<int>::max())) :
@@ -2077,10 +2127,12 @@ namespace os::terminal
 			{
 				{ STDIN_FILENO, POLLIN, 0 },
 				{ s_Session.Event, POLLIN, 0 },
+				// Negative descriptors are ignored
+				{ Event? to_descriptor(Event) : -1, POLLIN, 0 },
 			};
 
 			if (poll(Poll, std::size(Poll), PollTimeout) < 0 && errno != EINTR)
-				return false;
+				return wait_result::error;
 		}
 	}
 

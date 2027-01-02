@@ -39,9 +39,12 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // Internal:
 #include "config.hpp"
+#include "encoding.hpp"
 #include "global.hpp"
 #include "locale.hpp"
+#ifdef _WIN32
 #include "log.hpp"
+#endif
 #include "strmix.hpp"
 
 // Platform:
@@ -61,7 +64,9 @@ static unsigned full_year(unsigned const Year)
 		return Year;
 
 	DWORD TwoDigitYearMax = 0;
+#ifdef _WIN32
 	if(!GetCalendarInfo(LOCALE_USER_DEFAULT, CAL_GREGORIAN, CAL_ITWODIGITYEARMAX|CAL_RETURN_NUMBER, nullptr, 0, &TwoDigitYearMax))
+#endif
 	{
 		// Current default value (as of 4 Dec 2019 / Windows 10)
 		TwoDigitYearMax = 2049;
@@ -108,6 +113,16 @@ static std::optional<time_zone_information> time_zone()
 {
 	using namespace std::chrono;
 
+#ifndef _WIN32
+	// As in Windows, it is the current time zone, not the one that was in effect at some other moment
+	const auto Now = std::time({});
+	tm Time;
+	tzset();
+	if (!localtime_r(&Now, &Time))
+		return {};
+
+	return { { encoding::utf8::get_chars(Time.tm_zone), duration_cast<minutes>(seconds(Time.tm_gmtoff)) } };
+#else
 	TIME_ZONE_INFORMATION Tz;
 	switch (GetTimeZoneInformation(&Tz))
 	{
@@ -122,6 +137,7 @@ static std::optional<time_zone_information> time_zone()
 	default:
 		return {};
 	}
+#endif
 }
 
 static string StrFTime(string_view const Format, const tm& Time)
@@ -398,7 +414,11 @@ string MkStrFTime(string_view const Format)
 {
 	const auto Time = os::chrono::nt_clock::to_time_t(os::chrono::nt_clock::now());
 
+#ifdef _WIN32
 	_tzset();
+#else
+	tzset();
+#endif
 	return StrFTime(Format.empty()? Global->Opt->Macro.strDateFormat : Format, *std::localtime(&Time));
 }
 
@@ -808,13 +828,16 @@ string timestamp(os::chrono::time_point const Point)
 	os::chrono::utc_time UtcTime;
 	if (!timepoint_to_utc(Point, UtcTime))
 	{
+#ifdef _WIN32
 		LOGWARNING(L"FileTimeToSystemTime(): {}"sv, os::last_error());
+#endif
 		return far::format(L"{:16X}"sv, Point.time_since_epoch().count());
 	}
 
 	return timestamp(UtcTime);
 }
 
+#ifdef _WIN32
 string pe_timestamp()
 {
 	const auto FarModule = GetModuleHandle({});
@@ -830,6 +853,7 @@ string pe_timestamp()
 
 	return PeTimestamp;
 }
+#endif
 
 template<typename T>
 static std::chrono::milliseconds till_next_unit(os::chrono::nt_clock::time_point const Point)

@@ -134,6 +134,7 @@ struct ordinal_comparer_icase
 	static constexpr bool ignore_case = true;
 };
 
+#ifdef _WIN32
 static auto windows_to_std(int const Value)
 {
 	switch (Value)
@@ -145,23 +146,28 @@ static auto windows_to_std(int const Value)
 		std::unreachable();
 	}
 }
+#endif
 
 template<typename Comparer>
 static auto compare_ordinal_t(const string_view Str1, const string_view Str2)
 {
+#ifdef _WIN32
 	if (os::imports.CompareStringOrdinal)
 	{
 		if (const auto Result = os::imports.CompareStringOrdinal(Str1.data(), static_cast<int>(Str1.size()), Str2.data(), static_cast<int>(Str2.size()), Comparer::ignore_case))
 			return windows_to_std(Result);
 	}
+#endif
 
 	return std::lexicographical_compare_three_way(ALL_CONST_RANGE(Str1), ALL_CONST_RANGE(Str2), Comparer{});
 }
 
+#ifdef _WIN32
 static auto compare_ordinal(const string_view Str1, const string_view Str2)
 {
 	return compare_ordinal_t<ordinal_comparer>(Str1, Str2);
 }
+#endif
 
 static auto compare_ordinal_icase(const string_view Str1, const string_view Str2)
 {
@@ -184,11 +190,14 @@ static auto compare_ordinal_numeric(const string_view Str1, const string_view St
 	return compare_numeric_t<ordinal_comparer>(Str1, Str2);
 }
 
+[[maybe_unused]]
 static auto compare_ordinal_numeric_icase(const string_view Str1, const string_view Str2)
 {
 	return compare_numeric_t<ordinal_comparer_icase>(Str1, Str2);
 }
 
+// The invariant and the linguistic order are not ported yet: they need the sort tables of Windows
+#ifdef _WIN32
 static const auto& create_alt_sort_table()
 {
 	static_assert(sizeof(wchar_t) == 2, "4 GB for a sort table is too much, rewrite it.");
@@ -379,6 +388,7 @@ void string_sort::adjust_comparer(size_t const Collation, bool const CaseSensiti
 
 	DefaultComparer = Comparers[CollationIndex][DigitsAsNumbers][CaseSensitive];
 }
+#endif
 
 bool string_sort::ordinal::less_icase_t::operator()(string_view Str1, string_view Str2) const
 {
@@ -449,13 +459,15 @@ TEST_CASE("strings.sorting")
 	{
 		REQUIRE(compare_ordinal_numeric(i.Str1, i.Str2) == i.CaseResult);
 		REQUIRE(compare_ordinal_numeric_icase(i.Str1, i.Str2) == i.IcaseResult);
-		REQUIRE(compare_invariant_numeric(i.Str1, i.Str2) == i.CaseResult);
-		REQUIRE(compare_invariant_numeric_icase(i.Str1, i.Str2) == i.IcaseResult);
-
 		REQUIRE(invert(compare_ordinal_numeric(i.Str2, i.Str1)) == i.CaseResult);
 		REQUIRE(invert(compare_ordinal_numeric_icase(i.Str2, i.Str1)) == i.IcaseResult);
+
+#ifdef _WIN32
+		REQUIRE(compare_invariant_numeric(i.Str1, i.Str2) == i.CaseResult);
+		REQUIRE(compare_invariant_numeric_icase(i.Str1, i.Str2) == i.IcaseResult);
 		REQUIRE(invert(compare_invariant_numeric(i.Str2, i.Str1)) == i.CaseResult);
 		REQUIRE(invert(compare_invariant_numeric_icase(i.Str2, i.Str1)) == i.IcaseResult);
+#endif
 	}
 }
 #endif

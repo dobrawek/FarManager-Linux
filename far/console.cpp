@@ -2803,6 +2803,30 @@ protected:
 		return true;
 	}
 
+#ifndef _WIN32
+	std::optional<size_t> console::WaitForInput(HANDLE const Event, std::optional<std::chrono::milliseconds> const Timeout) const
+	{
+		if (m_QueuedKeys.wRepeatCount)
+			return 0;
+
+		using enum os::terminal::device::wait_result;
+
+		switch (m_Terminal->wait(Timeout, Event))
+		{
+		case event:
+			return 1;
+
+		case timeout:
+			return {};
+
+		case record:
+		case error:
+		default:
+			return 0;
+		}
+	}
+#endif
+
 #ifdef _WIN32
 	bool console::GetAlias(string_view const Name, string& Value, string_view const ExeName) const
 	{
@@ -3141,9 +3165,14 @@ protected:
 		return csbiex.bFullscreenSupported != FALSE;
 #endif
 	}
+#endif
 
 	bool console::ResetViewportPosition() const
 	{
+#ifndef _WIN32
+		// See IsViewportShifted
+		return true;
+#else
 		CONSOLE_SCREEN_BUFFER_INFO csbi;
 		if (!get_console_screen_buffer_info(GetOutputHandle(), &csbi))
 			return false;
@@ -3162,8 +3191,10 @@ protected:
 			(void)SetCursorRealPosition(SavedCursorPosition);
 
 		return true;
+#endif
 	}
 
+#ifdef _WIN32
 	short console::GetDelta() const
 	{
 		CONSOLE_SCREEN_BUFFER_INFO csbi;
@@ -3177,7 +3208,7 @@ protected:
 	bool console::input_queue_inspector::search(function_ref<bool(INPUT_RECORD const&)> Predicate)
 	{
 #ifndef _WIN32
-		if (!::console.m_Terminal->wait(100ms))
+		if (::console.m_Terminal->wait(100ms) != os::terminal::device::wait_result::record)
 			return false;
 
 		m_Buffer = ::console.m_Terminal->snapshot();
@@ -3276,9 +3307,15 @@ protected:
 
 		return csbi.srWindow.Bottom >= csbi.dwSize.Y - Height && csbi.srWindow.Left < Width;
 	}
+#endif
 
 	bool console::IsViewportShifted() const
 	{
+#ifndef _WIN32
+		// The window is the whole buffer. The scrollback belongs to the terminal:
+		// we do not know if the user is looking at it, and the terminal returns from there itself on any key.
+		return false;
+#else
 		if (!sWindowMode)
 			return false;
 
@@ -3287,8 +3324,10 @@ protected:
 			return false;
 
 		return csbi.srWindow.Left || csbi.srWindow.Bottom + 1 != csbi.dwSize.Y;
+#endif
 	}
 
+#ifdef _WIN32
 	bool console::IsPositionVisible(point const Position) const
 	{
 		CONSOLE_SCREEN_BUFFER_INFO csbi;

@@ -41,15 +41,21 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "pathmix.hpp"
 #include "string_utils.hpp"
 #include "exception.hpp"
+#ifdef _WIN32
 #include "log.hpp"
+#endif
 #include "encoding.hpp"
 
 // Platform:
 #include "platform.fs.hpp"
 #include "platform.imports.hpp"
 #include "platform.memory.hpp"
+#ifdef _WIN32
 #include "platform.reg.hpp"
 #include "platform.version.hpp"
+#else
+#include "platform.terminal.hpp"
+#endif
 
 // Common:
 #include "common/algorithm.hpp"
@@ -59,12 +65,19 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // External:
 #include "format.hpp"
 
+#ifndef _WIN32
+#include <poll.h>
+#endif
+
 //----------------------------------------------------------------------------
+
+// In POSIX what is under _WIN32 only is not ported yet. Any attempt to use it is a linker error.
 
 namespace os
 {
 	namespace detail
 	{
+#ifdef _WIN32
 		UNICODE_STRING make_readonly_unicode_string(string_view const Str)
 		{
 			const auto Size = static_cast<USHORT>(Str.size() * sizeof(wchar_t));
@@ -86,6 +99,7 @@ namespace os
 		{
 			return any_of(Status, STATUS_INFO_LENGTH_MISMATCH, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL);
 		}
+#endif
 
 		static bool ApiDynamicStringReceiverImpl(
 			string& Destination,
@@ -124,6 +138,7 @@ namespace os
 			);
 		}
 
+#ifdef _WIN32
 		bool ApiDynamicErrorBasedStringReceiver(
 			DWORD const ExpectedErrorCode,
 			string& Destination,
@@ -187,6 +202,85 @@ namespace os
 
 			std::unreachable();
 		}
+#else
+		[[noreturn]]
+		static void throw_errno(char const* const Function)
+		{
+			throw std::system_error(errno, std::generic_category(), Function);
+		}
+
+		// If it is an automatic event, a ready descriptor is not enough: another thread could have been faster
+		static bool acquire(HANDLE const Handle)
+		{
+			if (!is_automatic(Handle))
+				return true;
+
+			for (;;)
+			{
+				uint64_t Value;
+				if (::read(terminal::to_descriptor(Handle), &Value, sizeof(Value)) == sizeof(Value))
+					return true;
+
+				if (errno == EAGAIN)
+					return false;
+
+				if (errno != EINTR)
+					throw_errno("read");
+			}
+		}
+
+		// Not for the console input: if there are some bytes, it does not mean that there is a record. See console::WaitForInput.
+		[[nodiscard]]
+		static std::optional<size_t> multi_wait(std::span<HANDLE const> const Handles, std::optional<std::chrono::milliseconds> const Timeout = {})
+		{
+			assert(!Handles.empty());
+
+			using clock = std::chrono::steady_clock;
+			const auto End = Timeout? std::optional(clock::now() + *Timeout) : std::nullopt;
+
+			std::vector<pollfd> Poll;
+			Poll.reserve(Handles.size());
+			std::ranges::transform(Handles, std::back_inserter(Poll), [](HANDLE const Handle)
+			{
+				return pollfd{ terminal::to_descriptor(Handle), POLLIN, 0 };
+			});
+
+			for (;;)
+			{
+				const auto PollTimeout = End?
+					static_cast<int>(std::clamp<long long>(std::chrono::ceil<std::chrono::milliseconds>(*End - clock::now()).count(), 0, std::numeric_limits<int>::max())) :
+					-1;
+
+				const auto Result = ::poll(Poll.data(), Poll.size(), PollTimeout);
+
+				if (Result < 0 && errno != EINTR)
+					throw_errno("poll");
+
+				if (Result > 0)
+				{
+					for (const auto i: std::views::iota(0uz, Poll.size()))
+					{
+						if (Poll[i].revents & POLLNVAL)
+						{
+							errno = EBADF;
+							throw_errno("poll");
+						}
+
+						if (Poll[i].revents && acquire(Handles[i]))
+							return i;
+					}
+				}
+
+				if (End && clock::now() >= *End)
+					return {};
+			}
+		}
+
+		static bool single_wait(HANDLE const Handle, std::optional<std::chrono::milliseconds> const Timeout = {})
+		{
+			return multi_wait({ &Handle, 1 }, Timeout).has_value();
+		}
+#endif
 
 		void handle_implementation::wait(HANDLE const Handle)
 		{
@@ -200,14 +294,23 @@ namespace os
 
 		size_t handle_implementation::wait_any(span<HANDLE const> const Handles)
 		{
+#ifdef _WIN32
 			return *multi_wait(Handles, false);
+#else
+			return *multi_wait(Handles);
+#endif
 		}
 
 		std::optional<size_t> handle_implementation::wait_any(std::chrono::milliseconds const Timeout, span<HANDLE const> const Handles)
 		{
+#ifdef _WIN32
 			return multi_wait(Handles, false, Timeout);
+#else
+			return multi_wait(Handles, Timeout);
+#endif
 		}
 
+#ifdef _WIN32
 		bool handle_implementation::wait_all(std::chrono::milliseconds const Timeout, span<HANDLE const> const Handles)
 		{
 			return multi_wait(Handles, true, Timeout).has_value();
@@ -217,6 +320,7 @@ namespace os
 		{
 			(void)multi_wait(Handles, true);
 		}
+#endif
 
 		HANDLE handle_implementation::normalise(HANDLE const Handle)
 		{
@@ -225,10 +329,15 @@ namespace os
 
 		void handle_closer::operator()(HANDLE Handle) const noexcept
 		{
+#ifdef _WIN32
 			if (!CloseHandle(Handle))
 				LOGERROR(L"CloseHandle(): {}"sv, last_error());
+#else
+			::close(terminal::to_descriptor(Handle));
+#endif
 		}
 
+#ifdef _WIN32
 		void nt_handle_closer::operator()(HANDLE Handle) const noexcept
 		{
 			if (const auto Status = os::imports.NtClose(Handle); !NT_SUCCESS(Status))
@@ -240,9 +349,10 @@ namespace os
 			if (!ClosePrinter(Handle))
 				LOGERROR(L"ClosePrinter(): {}"sv, last_error());
 		}
+#endif
 	}
 
-
+#ifdef _WIN32
 	void set_error_mode(unsigned Mask)
 	{
 		// TODO: Use GetErrorMode
@@ -1114,6 +1224,7 @@ namespace rtdl
 			return Uuid;
 		}
 	}
+#endif
 }
 
 #ifdef ENABLE_TESTS
@@ -1135,7 +1246,7 @@ TEST_CASE("platform.string.receiver")
 	{
 		for (const auto i: std::views::iota(0uz, Data.size()))
 		{
-			if (Data[i] != i + 1)
+			if (static_cast<size_t>(Data[i]) != i + 1)
 				return false;
 		}
 
@@ -1165,6 +1276,7 @@ TEST_CASE("platform.string.receiver")
 	}
 }
 
+#ifdef _WIN32
 TEST_CASE("platform.rtdl")
 {
 	{
@@ -1263,4 +1375,5 @@ TEST_CASE("error_state")
 		REQUIRE(far::format(L"{}"sv, ErrorState) == far::format(L"Error: {{{}}}{}"sv, FullStr, i.Location.file_name()? far::format(L" ({})"sv, source_location_to_string(i.Location)) : L""s));
 	}
 }
+#endif
 #endif

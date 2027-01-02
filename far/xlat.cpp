@@ -54,6 +54,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 //----------------------------------------------------------------------------
 
+// Not ported yet: this is only about the layouts to switch, and a terminal can neither report nor switch them
+#ifdef _WIN32
 void xlat_initialize()
 {
 	auto& XLat = Global->Opt->XLat;
@@ -84,6 +86,7 @@ void xlat_initialize()
 	if (I < 2) // если указано меньше двух - "отключаем" эту
 		XLat.Layouts[0] = nullptr;
 }
+#endif
 
 void Xlat(std::span<wchar_t> const Data, unsigned long long const Flags)
 {
@@ -132,12 +135,14 @@ void Xlat(std::span<wchar_t> const Data, unsigned long long const Flags)
 		      снова конвертим и...
 		*/
 
+#ifdef _WIN32
 		if (const auto Hkl = console.GetKeyboardLayout())
 		{
 			RulesNamed = ConfigProvider().GeneralCfg()->GetValue<string>(L"XLat"sv, far::format(L"{:08X}"sv, static_cast<int32_t>(std::bit_cast<intptr_t>(Hkl))));
 			if (!RulesNamed.empty())
 				ProcessLayoutName = true;
 		}
+#endif
 	}
 
 	// цикл по всей строке
@@ -209,6 +214,7 @@ void Xlat(std::span<wchar_t> const Data, unsigned long long const Flags)
 		}
 	}
 
+#ifdef _WIN32
 	// переключаем раскладку клавиатуры?
 	if (Flags & XLAT_SWITCHKEYBLAYOUT)
 	{
@@ -231,6 +237,7 @@ void Xlat(std::span<wchar_t> const Data, unsigned long long const Flags)
 				MessageBeep(0);
 		}
 	}
+#endif
 }
 
 void xlat_observe_tables(function_ref<void(wchar_t, wchar_t)> const Observer)

@@ -139,6 +139,7 @@ READY_SRCS = \
 	constitle.cpp \
 	ctrlobj.cpp \
 	cvtname.cpp \
+	datetime.cpp \
 	desktop.cpp \
 	dialog.cpp \
 	dirmix.cpp \
@@ -164,8 +165,11 @@ READY_SRCS = \
 	hilight.cpp \
 	history.cpp \
 	hmenu.cpp \
+	interf.cpp \
 	keybar.cpp \
+	keyboard.cpp \
 	language.cpp \
+	locale.cpp \
 	lockscrn.cpp \
 	macro.cpp \
 	main.cpp \
@@ -181,6 +185,8 @@ READY_SRCS = \
 	panelmix.cpp \
 	pathmix.cpp \
 	platform.chrono.cpp \
+	platform.concurrency.cpp \
+	platform.cpp \
 	platform.env.cpp \
 	platform.fs.cpp \
 	platform.security.cpp \
@@ -200,6 +206,8 @@ READY_SRCS = \
 	setcolor.cpp \
 	shortcuts.cpp \
 	sqlitedb.cpp \
+	string_sort.cpp \
+	string_utils.cpp \
 	tinyxml.cpp \
 	tvar.cpp \
 	uchardet.cpp \
@@ -207,6 +215,7 @@ READY_SRCS = \
 	vmenu.cpp \
 	vmenu2.cpp \
 	window.cpp \
+	xlat.cpp \
 
 .PHONY: check
 check: $(patsubst %.cpp,$(OBJDIR)%.o,$(READY_SRCS))
@@ -225,22 +234,27 @@ TEST_SRCS = \
 	dirmix.cpp \
 	edit.cpp \
 	filepanels.cpp \
+	keyboard.cpp \
 	pathmix.cpp \
 	platform.chrono.cpp \
+	platform.concurrency.cpp \
+	platform.cpp \
 	platform.env.cpp \
 	platform.fs.cpp \
 	platform.terminal.cpp \
+	string_sort.cpp \
+	string_utils.cpp \
 	vmenu.cpp \
 
 # More tests without editing this file: EXTRA_TEST_SRCS=my_test.cpp
 TEST_SRCS += $(EXTRA_TEST_SRCS)
 
-# The tested units also need these two, but their usual objects cannot be linked yet:
-# - The tests in colormix.cpp need the units that are not ported, so here it is compiled without them.
+# The tested units also need these, but their usual objects cannot be linked yet:
+# - The tests in *.no_tests.o need the units that are not ported, so here they are compiled without them.
 # - format.cpp adds the thousands separator from locale.cpp, so here it is the same fmt without that addition.
-TEST_DEPS = $(OBJDIR)colormix.no_tests.o $(OBJDIR)fmt.o
+TEST_DEPS = $(patsubst %,$(OBJDIR)%.no_tests.o,colormix datetime interf locale scrbuf) $(OBJDIR)fmt.o
 
-$(OBJDIR)colormix.no_tests.o: colormix.cpp
+$(OBJDIR)%.no_tests.o: %.cpp
 	@echo "$< (without tests)"
 	$(CXX) -c $(subst -D ENABLE_TESTS,,$(CPPFLAGS)) $(FORCEINCLUDE) -o $@ $<
 

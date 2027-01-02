@@ -61,6 +61,24 @@ namespace os::terminal
 	[[nodiscard]]
 	int to_descriptor(HANDLE Handle);
 
+	// A non-blocking eventfd. Never 0, 1 or 2, even if they are free. Returns -1 on failure.
+	[[nodiscard]]
+	int make_event();
+
+	// Terminals do not expose the keyboard layout, so the input is decoded with the US one.
+	// These are for the code that needs the same mapping. 0 means that there is no such key or character.
+
+	// The scan code on the standard PC keyboard
+	[[nodiscard]]
+	WORD key_to_scan_code(int Key);
+
+	[[nodiscard]]
+	wchar_t key_to_character(int Key, bool Shift);
+
+	// The key and the state: SHIFT_PRESSED, LEFT_CTRL_PRESSED or 0
+	[[nodiscard]]
+	std::pair<WORD, DWORD> character_to_key(wchar_t Char);
+
 	// Control sequences are written as is. Whatever cannot be represented in UTF-8 is replaced with U+FFFD.
 	bool write(int Descriptor, string_view Str);
 
@@ -171,9 +189,18 @@ namespace os::terminal
 		bool count(size_t& Count);
 		[[nodiscard]]
 		std::vector<INPUT_RECORD> snapshot();
-		// True if there is a complete record, not just some bytes. Errors: errno is not 0.
+
+		enum class wait_result
+		{
+			record,  // A complete one, not just some bytes
+			event,
+			timeout,
+			error,   // See errno. EIO: the terminal does not exist anymore.
+		};
+
+		// The event is optional. If there are both a record and the event, it is the record, and the event stays signaled.
 		[[nodiscard]]
-		bool wait(std::optional<std::chrono::milliseconds> Timeout);
+		wait_result wait(std::optional<std::chrono::milliseconds> Timeout, HANDLE Event = {});
 
 		// Plain text, not records. Blocks until there is something, 0 is the end of the input.
 		[[nodiscard]]

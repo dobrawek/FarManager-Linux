@@ -39,11 +39,16 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // Internal:
 #include "exception.hpp"
 #include "pathmix.hpp"
+#ifdef _WIN32
 #include "log.hpp"
+#endif
 
 // Platform:
 #include "platform.hpp"
 #include "platform.imports.hpp"
+#ifndef _WIN32
+#include "platform.terminal.hpp"
+#endif
 
 // Common:
 #include "common.hpp"
@@ -102,7 +107,9 @@ namespace os::concurrency
 	}
 #endif
 
+	// In POSIX what is under _WIN32 only is not ported yet. Any attempt to use it is a linker error.
 
+#ifdef _WIN32
 	thread::~thread()
 	{
 		finalise();
@@ -269,6 +276,37 @@ namespace os::concurrency
 		handle(CreateEvent(nullptr, Type == type::manual, InitialState == state::signaled, EmptyToNull(null_terminated(Name))))
 	{
 	}
+#else
+	[[noreturn]]
+	static void throw_errno(char const* const Function)
+	{
+		throw std::system_error(errno, std::generic_category(), Function);
+	}
+
+	static HANDLE create_event(event::type const Type, string_view const Name)
+	{
+		// Named events are visible to other processes, descriptors are not
+		if (!Name.empty())
+		{
+			errno = ENOTSUP;
+			throw_errno("create_event");
+		}
+
+		const auto Descriptor = terminal::make_event();
+		if (Descriptor < 0)
+			throw_errno("eventfd");
+
+		const auto Handle = terminal::to_handle(Descriptor);
+		return Type == event::type::automatic? os::detail::make_automatic(Handle) : Handle;
+	}
+
+	event::event(type const Type, state const InitialState, string_view const Name):
+		handle(create_event(Type, Name))
+	{
+		if (InitialState == state::signaled)
+			set();
+	}
+#endif
 
 	string_view event::get_namespace()
 	{
@@ -277,16 +315,43 @@ namespace os::concurrency
 
 	void event::set() const
 	{
+#ifdef _WIN32
 		if (!SetEvent(get()))
 			throw far_fatal_exception(L"SetEvent failed"sv);
+#else
+		const uint64_t Value = 1;
+		while (::write(terminal::to_descriptor(get()), &Value, sizeof(Value)) < 0)
+		{
+			// An overflow, i.e. it is already set
+			if (errno == EAGAIN)
+				return;
+
+			if (errno != EINTR)
+				throw_errno("write");
+		}
+#endif
 	}
 
 	void event::reset() const
 	{
+#ifdef _WIN32
 		if (!ResetEvent(get()))
 			throw far_fatal_exception(L"ResetEvent failed"sv);
+#else
+		uint64_t Value;
+		while (::read(terminal::to_descriptor(get()), &Value, sizeof(Value)) < 0)
+		{
+			// It is not set
+			if (errno == EAGAIN)
+				return;
+
+			if (errno != EINTR)
+				throw_errno("read");
+		}
+#endif
 	}
 
+#ifdef _WIN32
 	void event::associate(OVERLAPPED& o) const
 	{
 		o.hEvent = get();
@@ -309,6 +374,7 @@ namespace os::concurrency
 		while (!(DeleteTimerQueueTimer({}, Handle, INVALID_HANDLE_VALUE) || GetLastError() == ERROR_IO_PENDING))
 			LOGWARNING(L"DeleteTimerQueueTimer(): {}"sv, last_error());
 	}
+#endif
 }
 
 #ifdef ENABLE_TESTS
@@ -332,6 +398,7 @@ TEST_CASE("platform.concurrency.make_name")
 	REQUIRE(Name.ends_with(Suffix));
 }
 
+#ifdef _WIN32
 TEMPLATE_TEST_CASE("platform.concurrency.locking", "", os::critical_section, os::mutex, os::shared_mutex)
 {
 	std::atomic_int Cookie;
@@ -379,6 +446,7 @@ TEST_CASE("platform.concurrency.thread.forwarding")
 	}
 	SUCCEED();
 }
+#endif
 
 TEST_CASE("platform.concurrency.event")
 {
@@ -407,6 +475,7 @@ TEST_CASE("platform.concurrency.event")
 	}
 }
 
+#ifdef _WIN32
 TEST_CASE("platform.concurrency.timer")
 {
 	size_t Count{};
@@ -424,4 +493,56 @@ TEST_CASE("platform.concurrency.timer")
 	Event.wait();
 	REQUIRE(Max == Count);
 }
+#else
+TEST_CASE("platform.concurrency.event.posix")
+{
+	using os::event;
+
+	event const
+		Auto(event::type::automatic, event::state::nonsignaled),
+		Manual(event::type::manual, event::state::nonsignaled);
+
+	SECTION("timeout")
+	{
+		const auto Start = std::chrono::steady_clock::now();
+		REQUIRE(!os::handle::wait_any(20ms, Auto, Manual));
+		REQUIRE(std::chrono::steady_clock::now() - Start >= 20ms);
+	}
+
+	SECTION("any")
+	{
+		Auto.set();
+		Auto.set();
+		Manual.set();
+
+		// The first one wins, the rest are not touched
+		REQUIRE(os::handle::wait_any(Auto, Manual) == 0);
+		REQUIRE(os::handle::wait_any(Auto, Manual) == 1);
+		REQUIRE(os::handle::wait_any(0ms, Auto, Manual) == 1);
+		Manual.reset();
+		REQUIRE(!os::handle::wait_any(0ms, Auto, Manual));
+	}
+
+	SECTION("one waiter per signal")
+	{
+		std::atomic_size_t Count{};
+		std::vector<std::jthread> Threads;
+		for (size_t i = 0; i != 4; ++i)
+			Threads.emplace_back([&]{ Auto.wait(); ++Count; Manual.set(); });
+
+		for (size_t i = 0; i != 4; ++i)
+		{
+			CHECK(Count == i);
+			Auto.set();
+			Manual.wait();
+			Manual.reset();
+		}
+	}
+
+	SECTION("named")
+	{
+		REQUIRE_THROWS_AS(event(event::type::manual, event::state::nonsignaled, L"name"sv), std::system_error);
+	}
+}
+#endif
 #endif

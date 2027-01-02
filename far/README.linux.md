@@ -51,7 +51,7 @@ Paths (`pathmix`, `cvtname`) on Linux:
 - `equal_paths` compares the actual case, `/tmp/A` and `/tmp/a` are different directories. So far only the panel and command line directories and the profile paths use it.
 - `ConvertNameToReal` resolves links. The part that does not exist is appended as is.
 - There are no short names: `ConvertNameToShort` and `ConvertNameToLong` return the source name.
-- Not ported: `ConvertNameToUNC` (a linker error), `kernel_path` and `get_volume_drive` (compilation errors). `unique_name` is ported, but needs `datetime`, which is not, so it cannot be linked or tested yet.
+- Not ported: `ConvertNameToUNC` (a linker error), `kernel_path` and `get_volume_drive` (compilation errors). `unique_name` is ported, but not tested.
 
 Directories (`dirmix`) on Linux:
 - `FarChDir` requires the permissions to both list and search the directory. The path through a link is preserved, but `..` after a link is the parent of its target. After a failure the current directory stays the same and the reason is in `errno`. Same as in Windows, this is the directory of Far itself, not of the process.
@@ -61,7 +61,7 @@ Directories (`dirmix`) on Linux:
 - `CutToExistingParent` returns only directories or links to them, never files.
 - `/` in the panel settings is the root directory, not the directory of Far. If the folder is not a directory, the panel starts in the closest existing parent.
 - `CreatePath` follows links to directories, but never replaces anything: a file or a broken link in the way is an error.
-- The tests cover `TestFolder`, `CutToExistingParent` and the code that `FarChDir` and `CreatePath` call (`change_directory`, `create_path`). The console notification and `TreeList::AddTreeName` are compiled, but cannot be linked or tested until `interf` and `treelist` are ported.
+- The tests cover `TestFolder`, `CutToExistingParent` and the code that `FarChDir` and `CreatePath` call (`change_directory`, `create_path`). The console notification and `TreeList::AddTreeName` are compiled, but cannot be linked or tested until `treelist` and the rest of `interf` are ported.
 - Not ported: `drivemix`. `drives_set` can contain only the letters A - Z, and an empty set would silently disable the drive menu and the search on all drives. Linux mount points need a different type there and in the code that uses it.
 
 Terminal (`console`, `platform.terminal`) on Linux:
@@ -90,8 +90,23 @@ Terminal (`console`, `platform.terminal`) on Linux:
 - The tests use real pseudoterminals, but not real terminal emulators.
 - Not ported, linker errors: the screen and its contents, cursor, colours and palette, window size changes, scrolling, aliases, code pages, keyboard layouts, `SetControlHandler`, character width detection. The test `console.vt_sequence` is Windows only for the same reason.
 
+Keyboard (`keyboard`) on Linux:
+- Key calculations and conversions are the original ones: `InputRecordToKey`, `KeyToInputRecord`, `TranslateKeyToVK`, `FarKeyToInputRecord`, `KeyNameToKey`, `KeyToText`, `KeyToKeyLayout`.
+- `GetInputRecord` waits for the console and the event of `main_loop_process_messages` at the same time, without polling. The event can be set from any thread, before or during the wait, including in the middle of a sequence. Several signals before the wait are one. If there is also input, it is first, and the event remains. Only one thread should read the input.
+- `GetInputRecord`, `PeekInputRecord` and `WaitKey` compile, but cannot be linked yet: they need the macros, plugins and window manager. The tests cover what they use: the wait and the calculations.
+- If the terminal is gone and `SIGHUP` is ignored (otherwise it ends the process), Far is told to exit as if its window was closed in Windows. Whatever is still waiting for a key gets Esc, at most 5 times per second. This part is not tested.
+- A character above U+FFFF, e.g. an emoji, has no key code: the key is `KEY_NONE`, and the character is only in the `INPUT_RECORD`. So it cannot be typed yet.
+- The layout is always US: no national layouts, dead keys or AltGr detection. Alt+ą is `KEY_ALT` + U+0105, not Alt+A. `KeyToKeyLayout` finds the US equivalent only if it is in the XLat tables.
+- Terminals do not expose system settings, so these are the defaults: the wheel scrolls 3 lines or characters, the repeat is 500 ms and about 16 per second.
+- `interf` is ported only as much as it is needed to compile it and link `UpdateScreenSize`, its tests are not linked. `InitConsole`, `CloseConsole`, icons, full screen mode and Ctrl+Break are linker errors. So are `SetFLockState` (the lock keys) and `xlat_initialize`. `Xlat` converts the text, but does not switch the layout.
+
+Text, time and waiting on Linux:
+- Case conversion and character classes use the `C.UTF-8` locale, whatever the user has. If there is none, the locale of the user, then only ASCII. The results can differ from Windows for rare characters.
+- Ported: unnamed events, `wait_any`, ordinal comparison, the time functions that do not depend on the locale of the user. Failures of events are `std::system_error`.
+- Not ported, linker errors: threads, mutexes, timers, `wait_all`, linguistic and invariant sorting, fuzzy search, the locale of the user. Named events fail with `ENOTSUP`.
+
 User interface and settings on Linux:
-- Dialogs, menus, edit controls, filters, highlighting, history, macros, the plugin manager and the databases compile, but the screen output, `interf` and `keyboard` are not ported yet, so none of them can be run.
+- Dialogs, menus, edit controls, filters, highlighting, history, macros, the plugin manager and the databases compile, but the screen output and most of `interf` are not ported yet, so none of them can be run.
 - The tests cover the edit controls, `use_forward_slashes`, `open_stream`, `copy_file` and the hotkey reservation in menus. `configdb`, `fnparse`, `hilight`, `map_file`, `plugins` and `sqlitedb` are only compiled: their tests cannot be linked until `log` and others are ported.
 - The double click time is 500 ms, the default one in Windows: terminals do not expose it.
 - Key codes have only 16 bits for a character, so characters above U+FFFF cannot be keys yet. In the highlighting settings they are stored in `Mark`, and the legacy `MarkChar` is 0.
@@ -114,7 +129,7 @@ Plugins on Linux. Run in the `plugins` directory:
 - Link with `-z defs`: an API that is not ported is a build error.
 
 Startup (`main.cpp`) on Linux:
-- It compiles, but cannot be linked or run yet: much of what it calls is in the units that are not ported, e.g. `interf`, `keyboard`, `treelist`, `exception_handler`.
+- It compiles, but cannot be linked or run yet: much of what it calls is in the units that are not ported, e.g. `interf`, `treelist`, `exception_handler`.
 - The arguments are read from `/proc/self/cmdline`: they can be needed before `main()`.
 - Only `-` starts a switch: `/` starts a path. Use `./-name` for names that start with `-`.
 - Default profile: `$XDG_CONFIG_HOME/Far Manager/Profile` (`~/.config`), local profile: `$XDG_STATE_HOME/Far Manager/Profile` (`~/.local/state`). Missing directories are created with the default permissions (`umask`), not with 0700 recommended by the XDG specification. The tests create them in the same way as `InitProfile`, but `InitProfile` itself cannot be run yet.

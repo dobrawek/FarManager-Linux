@@ -105,6 +105,24 @@ namespace os
 		[[nodiscard]]
 		bool ApiDynamicErrorBasedStringReceiver(DWORD ExpectedErrorCode, string& Destination, function_ref<size_t(std::span<wchar_t> WritableBuffer)> Callable);
 
+#ifndef _WIN32
+		// A handle is a descriptor (see os::terminal::to_handle), and descriptors do not know that they should be reset after a successful wait
+		static_assert(sizeof(HANDLE) == 8);
+		constexpr inline auto automatic_flag = intptr_t{ 1 } << 32;
+
+		[[nodiscard]]
+		inline HANDLE make_automatic(HANDLE const Handle)
+		{
+			return std::bit_cast<HANDLE>(std::bit_cast<intptr_t>(Handle) | automatic_flag);
+		}
+
+		[[nodiscard]]
+		inline bool is_automatic(HANDLE const Handle)
+		{
+			return (std::bit_cast<intptr_t>(Handle) & automatic_flag) != 0;
+		}
+#endif
+
 		template<typename type>
 		concept handle_like = std::same_as<type, HANDLE> || requires(type t)
 		{

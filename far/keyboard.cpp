@@ -56,11 +56,16 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "datetime.hpp"
 #include "string_utils.hpp"
 #include "global.hpp"
+#ifdef _WIN32
 #include "log.hpp"
+#endif
 #include "xlat.hpp"
 
 // Platform:
 #include "platform.hpp"
+#ifndef _WIN32
+#include "platform.terminal.hpp"
+#endif
 
 // Common:
 #include "common/algorithm.hpp"
@@ -84,7 +89,16 @@ FarKeyboardState IntKeyState{};
 
 /* end Глобальные переменные */
 
-static std::array<short, WCHAR_MAX + 1> KeyToVKey;
+// The key codes have exactly 16 bits for the characters, whatever the size of wchar_t is. Everything above is taken by other keys.
+constexpr auto key_char_max = 0xFFFF;
+
+// If wchar_t is wider than that, a character above the limit must not become a code of some other key, e.g. U+10070 is not F1
+static constexpr bool is_key_char(unsigned const Char)
+{
+	return Char <= key_char_max;
+}
+
+static std::array<short, key_char_max + 1> KeyToVKey;
 static std::array<wchar_t, 512> VKeyToLatin;
 
 static unsigned int AltValue=0;
@@ -105,6 +119,8 @@ static TBitFlags<size_t> PressedLast;
 
 static std::chrono::steady_clock::time_point KeyPressedLastTime;
 
+// A terminal reports only the size
+#ifdef _WIN32
 static struct window_state
 {
 	struct state
@@ -135,6 +151,7 @@ static struct window_state
 	}
 }
 WindowState;
+#endif
 
 static bool s_WakeupForClock{};
 void wakeup_for_clock(bool Value)
@@ -282,18 +299,78 @@ static const TFKey ModifKeyName[]
 	{ KEY_SHIFT,    lng::MKeyShift,  L"Shift"sv, },
 };
 
+#ifdef _WIN32
 static const auto& Layouts()
 {
 	static const auto s_Layouts = os::get_keyboard_layout_list();
 	return s_Layouts;
 }
+#endif
 
-/*
-   Инициализация массива клавиш.
-   Вызывать только после CopyGlobalSettings, потому что только тогда GetRegKey
-   считает правильные данные.
-*/
-void InitKeysArray()
+// There is no way to ask a terminal about the keyboard layout, so in POSIX these three use the same US one as the input decoder
+
+static WORD vk_to_scan_code(int const Vk)
+{
+#ifdef _WIN32
+	return MapVirtualKeyEx(Vk, MAPVK_VK_TO_VSC, console.GetKeyboardLayout());
+#else
+	return os::terminal::key_to_scan_code(Vk);
+#endif
+}
+
+static wchar_t vk_to_char(int const Vk)
+{
+#ifdef _WIN32
+	// https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-mapvirtualkeyexw
+	// an unshifted character value in the low order word of the return value
+	return extract_integer<wchar_t, 0>(MapVirtualKeyEx(Vk, MAPVK_VK_TO_CHAR, console.GetKeyboardLayout()));
+#else
+	// Unshifted, but the letters are in the upper case, as in Windows
+	return upper(os::terminal::key_to_character(Vk, false));
+#endif
+}
+
+// The low byte is VK, the high one is the state: 1 - Shift, 2 - Ctrl, 4 - Alt. -1 if there is no such key.
+static short char_to_vk(wchar_t const Char)
+{
+#ifdef _WIN32
+	if (const auto Vk = VkKeyScanEx(Char, console.GetKeyboardLayout()); Vk != -1)
+		return Vk;
+
+	for (const auto& i: Layouts())
+	{
+		if (const auto Vk = VkKeyScanEx(Char, i); Vk != -1)
+			return Vk;
+	}
+
+	return -1;
+#else
+	const auto [Vk, State] = os::terminal::character_to_key(Char);
+	if (!Vk)
+		return -1;
+
+	return static_cast<short>(Vk | (State & SHIFT_PRESSED? 0x100 : 0) | (State & LEFT_CTRL_PRESSED? 0x200 : 0));
+#endif
+}
+
+static void map_key(wchar_t const Char, int const Vk, bool const IsShift)
+{
+	if (!is_key_char(Char))
+		return;
+
+	const auto VkWithShift = Vk + IsShift * 0x100;
+
+	if (!KeyToVKey[Char])
+		KeyToVKey[Char] = VkWithShift;
+
+	// VKeyToLatin - используется вместе с KeyToVKey чтоб подменить нац. символ на Latin
+	// Имея мапирование юникод -> VK строим обратное мапирование
+	// VK -> символы с кодом меньше latin_end
+	if (Char < latin_end && !VKeyToLatin[VkWithShift])
+		VKeyToLatin[VkWithShift] = upper(Char);
+}
+
+static void init_layout_keys()
 {
 	KeyToVKey.fill(0);
 	VKeyToLatin.fill(0);
@@ -308,10 +385,13 @@ void InitKeysArray()
 	//раскладки которая вернула этот символ
 	//
 
+#ifdef _WIN32
 	BYTE KeyState[256]{};
+#endif
 
 	for (const auto j: std::views::iota(0, 2))
 	{
+#ifdef _WIN32
 		KeyState[VK_SHIFT] = j * 0x80;
 
 		for (const auto& i: Layouts())
@@ -319,35 +399,56 @@ void InitKeysArray()
 			for (const auto VK : std::views::iota(0, 256))
 			{
 				if (wchar_t Buffer[2]; os::to_unicode(VK, 0, KeyState, Buffer, 0, i) > 0)
-				{
-					const auto idx = Buffer[0];
-					if (!KeyToVKey[idx])
-						KeyToVKey[idx] = VK + j * 0x100;
-
-					// VKeyToLatin - используется вместе с KeyToVKey чтоб подменить нац. символ на Latin
-					// Имея мапирование юникод -> VK строим обратное мапирование
-					// VK -> символы с кодом меньше latin_end
-					if (idx < latin_end && !VKeyToLatin[VK + j * 0x100])
-						VKeyToLatin[VK + j * 0x100] = upper(idx);
-				}
+					map_key(Buffer[0], VK, j != 0);
 			}
 		}
+#else
+		for (const auto VK : std::views::iota(0, 256))
+		{
+			if (const auto Char = os::terminal::key_to_character(VK, j != 0))
+				map_key(Char, VK, j != 0);
+		}
+#endif
 	}
+}
+
+/*
+   Инициализация массива клавиш.
+   Вызывать только после CopyGlobalSettings, потому что только тогда GetRegKey
+   считает правильные данные.
+*/
+void InitKeysArray()
+{
+	init_layout_keys();
 
 	// If the user has the 'X' UI language, but doesn't have the 'X' keyboard layout for whatever reason,
 	// this would allow to map that language via user-defined XLat tables
 	xlat_observe_tables([](wchar_t const Local, wchar_t const English)
 	{
+		if (!is_key_char(Local) || !is_key_char(English))
+			return;
+
 		if (!KeyToVKey[Local])
 			KeyToVKey[Local] = KeyToVKey[English];
 	});
 }
 
+static int key_to_vkey(int const Key)
+{
+#ifndef _WIN32
+	// It could be a wide character, and its lower half is a completely different one
+	if (!is_key_char(Key & ~KEY_CTRLMASK))
+		return 0;
+#endif
+
+	return KeyToVKey[Key & key_char_max];
+}
+
 //Сравнивает если Key и CompareKey это одна и та же клавиша в разных раскладках
 bool KeyToKeyLayoutCompare(int Key, int CompareKey)
 {
-	Key = KeyToVKey[Key&0xFFFF]&0xFF;
-	CompareKey = KeyToVKey[CompareKey&0xFFFF]&0xFF;
+	Key = key_to_vkey(Key)&0xFF;
+	CompareKey = key_to_vkey(CompareKey)&0xFF;
 
 	return Key && Key == CompareKey;
 }
@@ -358,7 +459,7 @@ int KeyToKeyLayout(int Key)
 	if (Key < latin_end)
 		return Key;
 
-	const auto VK = KeyToVKey[Key&0xFFFF];
+	const auto VK = key_to_vkey(Key);
 
 	if (VK && VKeyToLatin[VK])
 		return VKeyToLatin[VK];
@@ -366,6 +467,8 @@ int KeyToKeyLayout(int Key)
 	return Key;
 }
 
+// Not ported yet: a terminal can neither report nor change the state of the lock keys
+#ifdef _WIN32
 /*
   State:
     -1 get state, 0 off, 1 on, 2 flip
@@ -405,6 +508,7 @@ int SetFLockState(unsigned const vkKey, int const State)
 
 	return oldState;
 }
+#endif
 
 static unsigned int ShieldCalcKeyCode(INPUT_RECORD* rec, bool RealKey);
 
@@ -435,13 +539,8 @@ void FarKeyToInputRecord(const FarKey& Key,INPUT_RECORD* Rec)
 		Rec->Event.KeyEvent.bKeyDown=1;
 		Rec->Event.KeyEvent.wRepeatCount=1;
 		Rec->Event.KeyEvent.wVirtualKeyCode=Key.VirtualKeyCode;
-
-		const auto Layout = console.GetKeyboardLayout();
-		Rec->Event.KeyEvent.wVirtualScanCode = MapVirtualKeyEx(Rec->Event.KeyEvent.wVirtualKeyCode, MAPVK_VK_TO_VSC, Layout);
-		// https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-mapvirtualkeyexw
-		// an unshifted character value in the low order word of the return value
-		Rec->Event.KeyEvent.uChar.UnicodeChar = extract_integer<wchar_t, 0>(MapVirtualKeyEx(Rec->Event.KeyEvent.wVirtualKeyCode,MAPVK_VK_TO_CHAR, Layout));
-
+		Rec->Event.KeyEvent.wVirtualScanCode = vk_to_scan_code(Rec->Event.KeyEvent.wVirtualKeyCode);
+		Rec->Event.KeyEvent.uChar.UnicodeChar = vk_to_char(Rec->Event.KeyEvent.wVirtualKeyCode);
 		Rec->Event.KeyEvent.dwControlKeyState=Key.ControlKeyState;
 	}
 }
@@ -461,7 +560,9 @@ DWORD IsMouseButtonPressed()
 static std::chrono::milliseconds keyboard_delay()
 {
 	DWORD RepeatDelay;
+#ifdef _WIN32
 	if (!SystemParametersInfo(SPI_GETKEYBOARDDELAY, 0, &RepeatDelay, 0))
+#endif
 		RepeatDelay = 1;
 
 	// 0...3: 250...1000 ms
@@ -471,7 +572,9 @@ static std::chrono::milliseconds keyboard_delay()
 static std::chrono::steady_clock::duration keyboard_rate()
 {
 	DWORD RepeatSpeed;
+#ifdef _WIN32
 	if (!SystemParametersInfo(SPI_GETKEYBOARDSPEED, 0, &RepeatSpeed, 0))
+#endif
 		RepeatSpeed = 15;
 
 	// 0...31: approximately 2.5...30 repetitions per second
@@ -556,6 +659,7 @@ int get_wheel_threshold(int ConfigValue)
 	return ConfigValue? ConfigValue : WHEEL_DELTA;
 }
 
+#ifdef _WIN32
 static int get_wheel_scroll(unsigned const Type, int const ConfigValue)
 {
 	if (ConfigValue)
@@ -566,15 +670,27 @@ static int get_wheel_scroll(unsigned const Type, int const ConfigValue)
 
 	return 1;
 }
+#else
+// There is no such system setting, so it is the same as the default one in Windows
+constexpr auto default_wheel_scroll = 3;
+#endif
 
 int get_wheel_scroll_lines(int const ConfigValue)
 {
+#ifdef _WIN32
 	return get_wheel_scroll(SPI_GETWHEELSCROLLLINES, ConfigValue);
+#else
+	return ConfigValue? ConfigValue : default_wheel_scroll;
+#endif
 }
 
 int get_wheel_scroll_chars(int const ConfigValue)
 {
+#ifdef _WIN32
 	return get_wheel_scroll(SPI_GETWHEELSCROLLCHARS, ConfigValue);
+#else
+	return ConfigValue? ConfigValue : default_wheel_scroll;
+#endif
 }
 
 static auto ButtonStateToKeyMsClick(DWORD ButtonState)
@@ -640,19 +756,54 @@ class wake_event
 public:
 	static auto& ref()
 	{
-		if (!s_WakeEvent)
-			s_WakeEvent.emplace(os::event::type::automatic, os::event::state::nonsignaled);
-
-		return *s_WakeEvent;
+		// The first call can come from any thread
+		static os::event s_WakeEvent(os::event::type::automatic, os::event::state::nonsignaled);
+		return s_WakeEvent;
 	}
-
-private:
-	static inline std::optional<os::concurrency::event> s_WakeEvent;
 };
 
 void main_loop_process_messages()
 {
 	wake_event::ref().set();
+}
+
+// 0: input, 1: wake event, empty: timeout
+static std::optional<size_t> wait_for_input(std::optional<std::chrono::milliseconds> const Timeout)
+{
+#ifdef _WIN32
+	if (Timeout)
+		return os::handle::wait_any(*Timeout, console.GetInputHandle(), wake_event::ref());
+
+	return os::handle::wait_any(console.GetInputHandle(), wake_event::ref());
+#else
+	return console.WaitForInput(wake_event::ref().native_handle(), Timeout);
+#endif
+}
+
+#ifndef _WIN32
+// The terminal is gone, there will be no more events
+static bool s_IsInputLost{};
+#endif
+
+static bool peek_one_input(INPUT_RECORD& Record)
+{
+	const auto Result = console.PeekOneInput(Record);
+
+#ifndef _WIN32
+	s_IsInputLost = !Result && errno;
+
+	if (s_IsInputLost)
+	{
+		// The same as CTRL_CLOSE_EVENT in Windows, see CtrlHandler
+		Global->CloseFAR = true;
+		Global->AllowCancelExit = false;
+
+		// Nobody will release it, and there are loops that wait for that
+		IntKeyState.MouseButtonState = 0;
+	}
+#endif
+
+	return Result;
 }
 
 DWORD GetInputRecordNoMacroArea(INPUT_RECORD *rec)
@@ -750,17 +901,21 @@ static DWORD ProcessFocusEvent(bool Got)
 
 	const auto CalcKey = Got? KEY_GOTFOCUS : KEY_KILLFOCUS;
 
+#ifdef _WIN32
 	if (!IsWindows10OrGreater())
 	{
 		//чтоб решить баг винды приводящий к появлению скролов и т.п. после потери фокуса
 		CalcKey == KEY_GOTFOCUS? RestoreConsoleWindowRect() : SaveConsoleWindowRect();
 	}
+#endif
 	return CalcKey;
 }
 
 static DWORD ProcessBufferSizeEvent(point const Size)
 {
+#ifdef _WIN32
 	if (WindowState.is_restored())
+#endif
 	{
 		SaveNonMaximisedBufferSize(Size);
 	}
@@ -894,6 +1049,12 @@ static unsigned int CalcKeyCode(INPUT_RECORD* rec, bool RealKey);
 
 static bool validate_input_state()
 {
+#ifndef _WIN32
+	// WaitForInput checks the records, not the handle, so there is nothing to work around.
+	// The only way to be here without input is to lose it, see peek_one_input.
+	size_t Count;
+	return console.GetNumberOfInputEvents(Count) && Count;
+#else
 	static bool AttemptToFixBrokenInput = true;
 
 	if (size_t Count; console.GetNumberOfInputEvents(Count) && Count)
@@ -941,6 +1102,7 @@ static bool validate_input_state()
 
 	// Even though we fixed it, it is still a spurious wakeup.
 	return false;
+#endif
 }
 
 static DWORD GetInputRecordImpl(INPUT_RECORD *rec,bool ExcludeMacro,bool ProcessMouse)
@@ -979,17 +1141,22 @@ static DWORD GetInputRecordImpl(INPUT_RECORD *rec,bool ExcludeMacro,bool Process
 
 	Global->ScrBuf->Flush();
 
+#ifdef _WIN32
 	auto FullscreenState = IsConsoleFullscreen();
+#endif
 
 	for (;;)
 	{
+#ifdef _WIN32
 		WindowState.update();
+#endif
 
 		if(Global->CtrlObject)
 		{
 			SetFarConsoleMode();
 		}
 
+#ifdef _WIN32
 		{
 			const auto CurrentFullscreenState = IsConsoleFullscreen();
 			if(CurrentFullscreenState && !FullscreenState)
@@ -998,8 +1165,9 @@ static DWORD GetInputRecordImpl(INPUT_RECORD *rec,bool ExcludeMacro,bool Process
 			}
 			FullscreenState=CurrentFullscreenState;
 		}
+#endif
 
-		if (console.PeekOneInput(*rec))
+		if (peek_one_input(*rec))
 		{
 			//check for flock
 			if (rec->EventType==KEY_EVENT && !rec->Event.KeyEvent.wVirtualScanCode && (rec->Event.KeyEvent.wVirtualKeyCode==VK_NUMLOCK||rec->Event.KeyEvent.wVirtualKeyCode==VK_CAPITAL||rec->Event.KeyEvent.wVirtualKeyCode==VK_SCROLL))
@@ -1028,18 +1196,30 @@ static DWORD GetInputRecordImpl(INPUT_RECORD *rec,bool ExcludeMacro,bool Process
 			return KEY_NONE;
 		}
 
+#ifndef _WIN32
+		if (s_IsInputLost)
+		{
+			// The main loop is already told to exit, but it might be not the innermost one.
+			// Nobody can answer anymore, so cancel whatever is still waiting for the answer.
+			// It might refuse and ask again, so do not do that too often. Background tasks can still wake us.
+			os::handle::wait_any(200ms, wake_event::ref());
+			KeyToInputRecord(KEY_ESC, rec);
+			return KEY_ESC;
+		}
+#endif
+
 		static auto LastActivity = std::chrono::steady_clock::now();
 		const auto CanRunScreensaver = IsWindowFocused && s_WakeupForScreensaver && s_WakeupForScreensaverTime != 0s;
 
 		const auto Status =
 			s_WakeupForClock?
 				// If the clock is enabled, we have to wake up when the minute changes to update the time
-				os::handle::wait_any(till_next_minute(), console.GetInputHandle(), wake_event::ref()) :
+				wait_for_input(till_next_minute()) :
 			CanRunScreensaver?
 				// If the clock is not enabled, but the screensaver is enabled, we have to wake up after the screensaver timeout to run it
-				os::handle::wait_any(s_WakeupForScreensaverTime, console.GetInputHandle(), wake_event::ref()) :
+				wait_for_input(s_WakeupForScreensaverTime) :
 				// Otherwise, we can sleep indefinitely until the next event
-				os::handle::wait_any(console.GetInputHandle(), wake_event::ref());
+				wait_for_input({});
 
 		if (!Status)
 		{
@@ -1266,7 +1446,7 @@ DWORD PeekInputRecord(INPUT_RECORD *rec,bool ExcludeMacro)
 	}
 	else
 	{
-		if (!console.PeekOneInput(*rec))
+		if (!peek_one_input(*rec))
 			return 0;
 	}
 
@@ -1307,6 +1487,11 @@ DWORD WaitKey(DWORD KeyWait, std::optional<std::chrono::milliseconds> const Time
 		{
 			return KEY_NONE;
 		}
+
+#ifndef _WIN32
+		if (s_IsInputLost)
+			return KEY_ESC;
+#endif
 
 		os::chrono::sleep_for(1ms);
 	}
@@ -1463,6 +1648,9 @@ int KeyNameToKey(string_view Name)
 			{
 				int Chr = Name.front();
 
+				if (!is_key_char(Chr))
+					return 0;
+
 				// если были модификаторы Alt/Ctrl, то преобразуем в "физическую клавишу" (независимо от языка)
 				if (Key&(KEY_ALT|KEY_RCTRL|KEY_CTRL|KEY_RALT))
 				{
@@ -1485,7 +1673,15 @@ int KeyNameToKey(string_view Name)
 					const auto Tail = Name.substr(IsOem? OemPrefix.size() : SpecPrefix.size());
 					if (Tail.size() == 5 && std::ranges::all_of(Tail, std::iswdigit)) // Варианты (3) и (4)
 					{
-						Key |= (IsOem? KEY_FKEY_BEGIN : KEY_VK_0xFF_BEGIN) | from_string<unsigned>(Tail);
+#ifdef _WIN32
+						const auto Code = from_string<unsigned>(Tail);
+#else
+						// The exceptions are not ported yet. iswdigit accepts only ASCII digits here, so there is nothing to throw anyway.
+						unsigned Code;
+						if (!from_string(Tail, Code))
+							return 0;
+#endif
+						Key |= (IsOem? KEY_FKEY_BEGIN : KEY_VK_0xFF_BEGIN) | Code;
 						Name = {};
 					}
 				}
@@ -1624,17 +1820,9 @@ int TranslateKeyToVK(int Key, INPUT_RECORD* Rec)
 		}
 		else if (FKey > KEY_FKEY_BEGIN && FKey < KEY_END_FKEY)
 			VirtKey=FKey-KEY_FKEY_BEGIN;
-		else if (FKey && FKey < WCHAR_MAX)
+		else if (FKey && FKey < key_char_max)
 		{
-			short Vk = VkKeyScanEx(static_cast<wchar_t>(FKey), console.GetKeyboardLayout());
-			if (Vk == -1)
-			{
-				for (const auto& i: Layouts())
-				{
-					if ((Vk = VkKeyScanEx(static_cast<wchar_t>(FKey), i)) != -1)
-						break;
-				}
-			}
+			const auto Vk = char_to_vk(static_cast<wchar_t>(FKey));
 
 			if (Vk == -1)
 			{
@@ -1643,7 +1831,7 @@ int TranslateKeyToVK(int Key, INPUT_RECORD* Rec)
 			}
 			else
 			{
-				if (IsCharUpper(FKey) && !(FShift&0xFF000000))
+				if (is_upper(static_cast<wchar_t>(FKey)) && !(FShift&0xFF000000))
 					FShift |= KEY_SHIFT;
 
 				VirtKey = extract_integer<BYTE, 0>(Vk);
@@ -1752,14 +1940,14 @@ int TranslateKeyToVK(int Key, INPUT_RECORD* Rec)
 					{
 						// При нажатии RCtrl и RAlt в консоль приходит VK_CONTROL и VK_MENU а не их правые аналоги
 						Rec->Event.KeyEvent.wVirtualKeyCode = (VirtKey==VK_RCONTROL)?VK_CONTROL:(VirtKey==VK_RMENU)?VK_MENU:VirtKey;
-						Rec->Event.KeyEvent.wVirtualScanCode = MapVirtualKeyEx(Rec->Event.KeyEvent.wVirtualKeyCode, MAPVK_VK_TO_VSC, console.GetKeyboardLayout());
+						Rec->Event.KeyEvent.wVirtualScanCode = vk_to_scan_code(Rec->Event.KeyEvent.wVirtualKeyCode);
 					}
 					else
 					{
 						Rec->Event.KeyEvent.wVirtualKeyCode = 0;
 						Rec->Event.KeyEvent.wVirtualScanCode = 0;
 					}
-					Rec->Event.KeyEvent.uChar.UnicodeChar=FKey > WCHAR_MAX?0:FKey;
+					Rec->Event.KeyEvent.uChar.UnicodeChar=FKey > key_char_max?0:FKey;
 
 					// здесь подход к Shift-клавишам другой, нежели для ControlState
 					Rec->Event.KeyEvent.dwControlKeyState=
@@ -2089,7 +2277,8 @@ static unsigned int CalcKeyCode(INPUT_RECORD* rec, bool RealKey)
 	const auto CtrlState = rec->EventType==MOUSE_EVENT? rec->Event.MouseEvent.dwControlKeyState : rec->Event.KeyEvent.dwControlKeyState;
 	const auto ScanCode = rec->Event.KeyEvent.wVirtualScanCode;
 	const auto KeyCode = rec->Event.KeyEvent.wVirtualKeyCode;
-	const auto Char = rec->Event.KeyEvent.uChar.UnicodeChar;
+	// If there is no key code for the character, it is still in the record
+	const auto Char = is_key_char(rec->Event.KeyEvent.uChar.UnicodeChar)? rec->Event.KeyEvent.uChar.UnicodeChar : L'\0';
 
 	if (!(rec->EventType==KEY_EVENT || rec->EventType == MOUSE_EVENT))
 		return KEY_NONE;
@@ -2204,8 +2393,11 @@ static unsigned int CalcKeyCode(INPUT_RECORD* rec, bool RealKey)
 		return KEY_NONE;
 	}
 
+#ifdef _WIN32
+	// Terminals send only the composed characters
 	if (!Char && os::is_dead_key(rec->Event.KeyEvent, console.GetKeyboardLayout()))
 		return KEY_NONE;
+#endif
 
 	//прежде, чем убирать это шаманство, поставьте себе раскладку, в которой по ralt+символ можно вводить символы.
 	//например немецкую:
@@ -2389,5 +2581,420 @@ TEST_CASE("keyboard.TranslateKeyToVK")
 		REQUIRE(Record.Event.KeyEvent.wVirtualKeyCode == i.ExpectedVK);
 	}
 }
+
+#ifndef _WIN32
+
+#include <source_location>
+
+#include <poll.h>
+#include <pty.h>
+#include <pthread.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+
+TEST_CASE("keyboard.roundtrip")
+{
+	// The US layout is the only one here, so the result is always the same
+	for (const auto Key: std::initializer_list<unsigned>
+	{
+		'a', 'A', '1', '!', '/', '?', KEY_ESC, KEY_BS, KEY_TAB, KEY_ENTER, KEY_NUMENTER, KEY_SPACE,
+		KEY_F1, KEY_F24, KEY_UP, KEY_PGDN, KEY_DEL, KEY_BREAK,
+		KEY_ALTF1, KEY_ALTF2, KEY_RALT | KEY_F2, KEY_CTRL | KEY_SHIFT | KEY_F3,
+		KEY_ALT | 'F', KEY_CTRLC, KEY_RCTRL | 'C', KEY_CTRL | KEY_BACKSLASH,
+		0x105, KEY_ALT | 0x105,
+		KEY_MSLCLICK, KEY_MSRCLICK, KEY_CTRL | KEY_MSWHEEL_UP, KEY_MSWHEEL_DOWN,
+	})
+	{
+		INPUT_RECORD Record{};
+		REQUIRE(KeyToInputRecord(Key, &Record));
+		CAPTURE(Key);
+		REQUIRE(InputRecordToKey(&Record) == Key);
+	}
+}
+
+TEST_CASE("keyboard.layout")
+{
+	init_layout_keys();
+
+	REQUIRE(KeyToKeyLayoutCompare('a', 'A'));
+	REQUIRE(KeyToKeyLayoutCompare(';', ':'));
+	REQUIRE(KeyToKeyLayoutCompare(KEY_ALT | 'f', 'F'));
+	REQUIRE(!KeyToKeyLayoutCompare('a', 'b'));
+	REQUIRE(KeyToKeyLayout('a') == 'a');
+	REQUIRE(KeyToKeyLayout(0x105) == 0x105);
+
+	// The lower halves are 'A' and 'p'
+	REQUIRE(!KeyToKeyLayoutCompare(0x10041, 'A'));
+	REQUIRE(KeyToKeyLayout(0x10070) == 0x10070);
+
+	REQUIRE(KeyNameToKey(L"\x10070"sv) == 0);
+	REQUIRE(KeyNameToKey(L"Alt\x1F600"sv) == 0);
+	REQUIRE(KeyNameToKey(L"\x105"sv) == 0x105);
+
+	FarKey const Key{ 'F', LEFT_ALT_PRESSED };
+	INPUT_RECORD Record{};
+	FarKeyToInputRecord(Key, &Record);
+	REQUIRE(Record.Event.KeyEvent.wVirtualScanCode == 33);
+	REQUIRE(Record.Event.KeyEvent.uChar.UnicodeChar == L'F');
+	REQUIRE(InputRecordToKey(&Record) == (KEY_ALT | 'F'));
+}
+
+namespace
+{
+	constexpr auto test_timeout = 10s;
+
+	int s_ChildReport = -1;
+
+	// For the code in the child process
+	void report(std::string_view const Str)
+	{
+		if (::write(s_ChildReport, Str.data(), Str.size()) != static_cast<ssize_t>(Str.size()))
+			_exit(3);
+	}
+
+	void verify(bool const Condition, std::source_location const Location = std::source_location::current())
+	{
+		if (Condition)
+			return;
+
+		report(std::format("line {}, errno {}", Location.line(), errno));
+		_exit(1);
+	}
+
+	// A process with a real terminal and the same global console that Far uses
+	class terminal_child
+	{
+	public:
+		NONCOPYABLE(terminal_child);
+
+		explicit terminal_child(auto const& Code)
+		{
+			int Pipe[2];
+			REQUIRE(!pipe2(Pipe, O_CLOEXEC));
+			m_Report = Pipe[0];
+
+			m_Pid = forkpty(&m_Master, {}, {}, {});
+
+			if (!m_Pid)
+			{
+				// The test framework has its own handlers
+				for (int i = 1; i != NSIG; ++i)
+					signal(i, SIG_DFL);
+
+				alarm(60);
+				setenv("TERM", "xterm-256color", 1);
+				s_ChildReport = Pipe[1];
+
+				verify(console.SetMode(console.GetInputHandle(), ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS));
+				report("R"sv);
+				Code();
+				_exit(0);
+			}
+
+			close(Pipe[1]);
+			REQUIRE(m_Pid > 0);
+			expect("R"sv);
+		}
+
+		~terminal_child()
+		{
+			if (m_Pid > 0)
+			{
+				kill(m_Pid, SIGKILL);
+				waitpid(m_Pid, {}, 0);
+			}
+
+			hang_up();
+			close(m_Report);
+		}
+
+		void hang_up()
+		{
+			if (m_Master >= 0)
+				close(std::exchange(m_Master, -1));
+		}
+
+		void send(std::string_view const Data) const
+		{
+			REQUIRE(::write(m_Master, Data.data(), Data.size()) == static_cast<ssize_t>(Data.size()));
+		}
+
+		void expect(std::string_view const Expected) const
+		{
+			REQUIRE(read_report(Expected.size()) == Expected);
+		}
+
+		void wait_success()
+		{
+			// Until the pipe is closed
+			const auto Report = read_report(4096);
+			INFO(Report);
+			int Status = -1;
+			REQUIRE(waitpid(std::exchange(m_Pid, -1), &Status, 0) > 0);
+			REQUIRE(Status == 0);
+			REQUIRE(Report.empty());
+		}
+
+	private:
+		std::string read_report(size_t const Size) const
+		{
+			const auto End = std::chrono::steady_clock::now() + test_timeout;
+			std::string Result;
+
+			while (Result.size() != Size)
+			{
+				const auto Left = std::chrono::ceil<std::chrono::milliseconds>(End - std::chrono::steady_clock::now()).count();
+				pollfd Poll{ m_Report, POLLIN, 0 };
+				if (Left <= 0 || poll(&Poll, 1, static_cast<int>(Left)) <= 0)
+					break;
+
+				char Char;
+				if (::read(m_Report, &Char, 1) != 1)
+					break;
+
+				Result += Char;
+			}
+
+			return Result;
+		}
+
+		int m_Master{ -1 };
+		int m_Report{ -1 };
+		pid_t m_Pid{ -1 };
+	};
+
+	std::chrono::microseconds cpu_time()
+	{
+		rusage Usage;
+		verify(!getrusage(RUSAGE_SELF, &Usage));
+		const auto convert = [](timeval const& Time){ return std::chrono::seconds(Time.tv_sec) + std::chrono::microseconds(Time.tv_usec); };
+		return convert(Usage.ru_utime) + convert(Usage.ru_stime);
+	}
+
+	std::string describe(char const Type, unsigned const Key)
+	{
+		return std::format("{}{:08X} ", Type, Key);
+	}
+}
+
+TEST_CASE("keyboard.pty.keys")
+{
+	const auto press = [](unsigned const Key, unsigned const ReleaseKey = KEY_NONE){ return describe('+', Key) + describe('-', ReleaseKey); };
+	const auto down = [](unsigned const Key){ return describe('+', Key); };
+	const auto up = [](unsigned const Key){ return describe('-', Key); };
+	const auto mouse = [](unsigned const Key){ return describe('m', Key); };
+
+	terminal_child Child([]
+	{
+		for (;;)
+		{
+			verify(wait_for_input(test_timeout) == 0);
+
+			INPUT_RECORD Record;
+			verify(console.PeekOneInput(Record));
+			const auto Key = InputRecordToKey(&Record);
+			verify(console.ReadOneInput(Record));
+			verify(InputRecordToKey(&Record) == Key);
+
+			if (Record.EventType == KEY_EVENT)
+				report(describe(Record.Event.KeyEvent.bKeyDown? '+' : '-', Key));
+			else if (Record.EventType == MOUSE_EVENT)
+				report(describe('m', Key));
+		}
+	});
+
+	const std::pair<std::string_view, std::string> Tests[]
+	{
+		{ "\x1B[1;3P"sv,               press(KEY_ALTF1) },
+		{ "\x1B[1;3Q"sv,               press(KEY_ALTF2) },
+		{ "\x1B" "f"sv,                press(KEY_ALT | 'F') },
+		{ "\x1B\xC4\x85"sv,            press(KEY_ALT | 0x105) },
+		{ "\xC4\x85\xC5\xBB"sv,        press(0x105) + press(0x17B) },
+		{ "aA/"sv,                     press('a') + press('A') + press('/') },
+		{ "\x01"sv,                    press(KEY_CTRLA) },
+		{ "\r\t "sv,                   press(KEY_ENTER) + press(KEY_TAB) + press(KEY_SPACE) },
+		{ "\x1B[1;5A"sv,               press(KEY_CTRL | KEY_UP) },
+		{ "\x1B[15;2~"sv,              press(KEY_SHIFT | KEY_F5) },
+
+		// U+1F600 and U+10070. The latter is the code of F1.
+		{ "\xF0\x9F\x98\x80"sv,        press(KEY_NONE) },
+		{ "\xF0\x90\x81\xB0"sv,        press(KEY_NONE) },
+		{ "\x1B\xF0\x90\x81\xB0"sv,    press(KEY_NONE) },
+
+		{ "\x1B[<0;5;7M\x1B[<0;5;7m"sv,   mouse(KEY_MSLCLICK) + mouse(KEY_NONE) },
+		{ "\x1B[<2;9;7M\x1B[<2;9;7m"sv,   mouse(KEY_MSRCLICK) + mouse(KEY_NONE) },
+		{ "\x1B[<64;5;7M\x1B[<65;5;7M"sv, mouse(KEY_MSWHEEL_UP) + mouse(KEY_MSWHEEL_DOWN) },
+		{ "\x1B[<80;5;7M"sv,              mouse(KEY_CTRL | KEY_MSWHEEL_UP) },
+
+		// The kitty protocol: the modifiers have their own events
+		{ "\x1B[?31u\x1B[57443;3u"sv,  down(KEY_NONE) },
+		{ "\x1B[1;3P\x1B[1;3:3P"sv,    press(KEY_ALTF1) },
+		{ "\x1B[57443;1:3u"sv,         up(KEY_ALT) },
+		{ "\x1B[57442;5u"sv,           down(KEY_NONE) },
+		{ "\x1B[99;5u\x1B[99;5:3u"sv,  press(KEY_CTRLC) },
+		{ "\x1B[57442;1:3u"sv,         up(KEY_CTRL) },
+		{ "\x1B[57448;5u\x1B[57448;1:3u"sv, press(KEY_NONE, KEY_RCTRL) },
+		{ "\x1B[57449;3u\x1B[57449;1:3u"sv, press(KEY_NONE, KEY_RALT) },
+		{ "\x1B[57441;2u\x1B[57441;1:3u"sv, press(KEY_NONE, KEY_SHIFT) },
+	};
+
+	for (const auto& [Input, Expected]: Tests)
+	{
+		CAPTURE(std::string(Input));
+		Child.send(Input);
+		Child.expect(Expected);
+	}
+}
+
+TEST_CASE("keyboard.pty.wait")
+{
+	terminal_child Child([]
+	{
+		using clock = std::chrono::steady_clock;
+
+		INPUT_RECORD Record;
+		const auto read_key = [&]
+		{
+			verify(console.ReadOneInput(Record));
+			return InputRecordToKey(&Record);
+		};
+
+		// Before the wait. Several signals are still one.
+		main_loop_process_messages();
+		main_loop_process_messages();
+		verify(wait_for_input({}) == 1);
+
+		// Nothing, and it does not burn the processor
+		{
+			const auto Start = clock::now();
+			const auto Cpu = cpu_time();
+			verify(!wait_for_input(300ms));
+			verify(clock::now() - Start >= 300ms);
+			verify(cpu_time() - Cpu < 100ms);
+		}
+
+		// From another thread. Each time it waits for us, so any lost signal is a timeout.
+		{
+			constexpr auto Count = 10000;
+			std::atomic_int Received{};
+
+			std::jthread const Thread([&]
+			{
+				for (int i = 0; i != Count; ++i)
+				{
+					Received.wait(i - 1);
+					main_loop_process_messages();
+					while (Received == i)
+						Received.wait(i);
+				}
+			});
+
+			for (int i = 0; i != Count; ++i)
+			{
+				verify(wait_for_input(test_timeout) == 1);
+				++Received;
+				Received.notify_one();
+			}
+		}
+
+		// The input is first, but the signal is not lost
+		{
+			INPUT_RECORD Written{};
+			verify(KeyToInputRecord('a', &Written));
+			Written.Event.KeyEvent.wRepeatCount = 3;
+			size_t Count;
+			verify(console.WriteInput({ &Written, 1 }, Count) && Count == 1);
+			main_loop_process_messages();
+
+			for (int i = 0; i != 3; ++i)
+			{
+				verify(wait_for_input({}) == 0);
+				verify(read_key() == 'a');
+			}
+
+			verify(wait_for_input({}) == 1);
+			verify(!wait_for_input(0ms));
+		}
+
+		// Signals do not interrupt it
+		{
+			struct sigaction Action{};
+			static std::atomic_int Signals{};
+			Action.sa_handler = [](int){ ++Signals; };
+			verify(!sigaction(SIGUSR1, &Action, {}));
+
+			const auto MainThread = pthread_self();
+			std::jthread const Thread([&](std::stop_token const& Stop)
+			{
+				while (!Stop.stop_requested())
+				{
+					pthread_kill(MainThread, SIGUSR1);
+					std::this_thread::sleep_for(5ms);
+				}
+			});
+
+			const auto Start = clock::now();
+			verify(!wait_for_input(200ms));
+			verify(clock::now() - Start >= 200ms);
+			verify(Signals > 1);
+		}
+
+		// In the middle of a sequence
+		report("1"sv);
+		{
+			std::jthread const Thread([]
+			{
+				std::this_thread::sleep_for(100ms);
+				main_loop_process_messages();
+			});
+
+			verify(wait_for_input(test_timeout) == 1);
+			verify(!console.PeekOneInput(Record) && !errno);
+		}
+		report("2"sv);
+		verify(wait_for_input(test_timeout) == 0);
+		verify(read_key() == KEY_ALTF1);
+		verify(read_key() == KEY_NONE); // Release
+
+		// Esc is reported without any further input
+		const auto Cpu = cpu_time();
+		report("3"sv);
+		verify(wait_for_input(test_timeout) == 0);
+		verify(read_key() == KEY_ESC);
+		verify(cpu_time() - Cpu < 50ms);
+	});
+
+	Child.expect("1"sv);
+	Child.send("\x1B[1;3"sv);
+	Child.expect("2"sv);
+	Child.send("P"sv);
+	Child.expect("3"sv);
+	Child.send("\x1B"sv);
+	Child.wait_success();
+}
+
+TEST_CASE("keyboard.pty.hangup")
+{
+	terminal_child Child([]
+	{
+		signal(SIGHUP, SIG_IGN);
+		report("1"sv);
+
+		// Whatever it is, it does not hang, and the reason is known
+		INPUT_RECORD Record;
+		for (int i = 0; i != 3; ++i)
+		{
+			verify(wait_for_input({}) == 0);
+			verify(!console.PeekOneInput(Record) && errno == EIO);
+			verify(!validate_input_state());
+		}
+	});
+
+	Child.expect("1"sv);
+	Child.hang_up();
+	Child.wait_success();
+}
+
+#endif
 
 #endif

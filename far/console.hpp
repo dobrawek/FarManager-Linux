@@ -146,6 +146,15 @@ namespace console_detail
 
 		bool GetNumberOfInputEvents(size_t& NumberOfEvents) const;
 
+#ifndef _WIN32
+		// The same contract as os::handle::wait_any({ GetInputHandle(), Event }, Timeout), which cannot be used here:
+		// unlike in Windows, a readable input does not mean that there is a record in it, and a record can be there when the input is not readable.
+		// 0: there is a record. Also if there will not be any, i.e. the terminal is gone: PeekOneInput fails then.
+		// 1: the event is signaled, it is reset if it is an automatic one.
+		// Empty: timeout.
+		std::optional<size_t> WaitForInput(HANDLE Event, std::optional<std::chrono::milliseconds> Timeout) const;
+#endif
+
 		bool GetAlias(string_view Name, string& Value, string_view ExeName) const;
 
 		struct console_aliases

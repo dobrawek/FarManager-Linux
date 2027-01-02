@@ -54,14 +54,18 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "lang.hpp"
 #include "taskbar.hpp"
 #include "global.hpp"
-#include "log.hpp"
 #include "char_width.hpp"
+#ifdef _WIN32
+#include "log.hpp"
 #include "exception_handler.hpp"
+#endif
 
 // Platform:
 #include "platform.concurrency.hpp"
 #include "platform.debug.hpp"
+#ifdef _WIN32
 #include "platform.imports.hpp"
+#endif
 #include "platform.security.hpp"
 
 // Common:
@@ -72,6 +76,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 //----------------------------------------------------------------------------
 
+// In POSIX what is under _WIN32 only is not ported yet. Any attempt to use it is a linker error.
+
+#ifdef _WIN32
 static HICON load_icon(int IconId, bool Big)
 {
 	return static_cast<HICON>(LoadImage(GetModuleHandle(nullptr), MAKEINTRESOURCE(IconId), IMAGE_ICON, GetSystemMetrics(Big? SM_CXICON : SM_CXSMICON), GetSystemMetrics(Big? SM_CYICON : SM_CYSMICON), LR_SHARED));
@@ -136,6 +143,7 @@ void consoleicons::restore_icon()
 	Restore(m_Large);
 	Restore(m_Small);
 }
+#endif
 
 size_t consoleicons::size() const
 {
@@ -147,7 +155,9 @@ static FarColor CurColor;
 
 static CONSOLE_CURSOR_INFO InitialCursorInfo;
 
+#ifdef _WIN32
 static rectangle windowholder_rect;
+#endif
 
 wchar_t BoxSymbols[BS_COUNT];
 
@@ -157,6 +167,7 @@ int ScrX=0, ScrY=0;
 int PrevScrX=-1, PrevScrY=-1;
 std::optional<console_mode> InitialConsoleMode;
 
+#ifdef _WIN32
 static os::event& CancelIoInProgress()
 {
 	static os::event s_CancelIoInProgress(os::event::type::manual, os::event::state::nonsignaled);
@@ -417,6 +428,7 @@ void CloseConsole()
 	consoleicons::instance().restore_icon();
 	CancelIoInProgress().close();
 }
+#endif
 
 
 void SetFarConsoleMode(bool SetsActiveBuffer)
@@ -433,7 +445,10 @@ void SetFarConsoleMode(bool SetsActiveBuffer)
 	InputMode |= ENABLE_WINDOW_INPUT;
 
 	// We don't need these guys unconditionally
-	InputMode &= ~(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT);
+	InputMode &= ~(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
+#ifdef _WIN32
+	InputMode &= ~ENABLE_VIRTUAL_TERMINAL_INPUT;
+#endif
 
 	// And this one depends on interface settings
 	if (Global->Opt->Mouse)
@@ -494,6 +509,7 @@ bool ChangeConsoleMode(HANDLE ConsoleHandle, DWORD Mode)
 	return console.SetMode(ConsoleHandle, Mode);
 }
 
+#ifdef _WIN32
 void SaveConsoleWindowRect()
 {
 	console.GetWindowRect(windowholder_rect);
@@ -508,6 +524,7 @@ void RestoreConsoleWindowRect()
 		console.SetWindowRect(windowholder_rect);
 	}
 }
+#endif
 
 void FlushInputBuffer()
 {
@@ -516,6 +533,7 @@ void FlushInputBuffer()
 	IntKeyState.MouseEventFlags=0;
 }
 
+#ifdef _WIN32
 void SetVideoMode()
 {
 	if (!IsConsoleFullscreen() && Global->Opt->AltF9) // hardware full-screen check
@@ -562,6 +580,7 @@ void ChangeVideoMode(bool Maximize)
 
 	ChangeVideoMode(coordScreen.y,coordScreen.x);
 }
+#endif
 
 void ChangeVideoMode(int NumLines,int NumColumns)
 {
@@ -631,8 +650,10 @@ void UpdateScreenSize()
 	if (!console.GetSize(NewSize))
 		return;
 
+#ifdef _WIN32
 	//чтоб решить баг винды приводящий к появлению скролов и т.п. после потери фокуса
 	SaveConsoleWindowRect();
+#endif
 
 	CurSize = NewSize;
 	ScrX = NewSize.x - 1;
@@ -1787,6 +1808,7 @@ size_t HiFindRealPos(string_view const Str, size_t const Pos)
 	});
 }
 
+#ifdef _WIN32
 bool IsConsoleFullscreen()
 {
 	static const auto Supported = console.IsFullscreenSupported();
@@ -1796,6 +1818,7 @@ bool IsConsoleFullscreen()
 	DWORD ModeFlags=0;
 	return console.GetDisplayMode(ModeFlags) && ModeFlags & CONSOLE_FULLSCREEN_HARDWARE;
 }
+#endif
 
 void fix_coordinates(rectangle& Where)
 {

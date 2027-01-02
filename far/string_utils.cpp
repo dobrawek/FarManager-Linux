@@ -62,24 +62,61 @@ string_view GetEols()
 	return L"\r\n"sv;
 }
 
+#ifndef _WIN32
+// As in Windows, the classification and the case mapping do not depend on the language of the user:
+// in the default "C" locale only ASCII letters are letters, in tr_TR upper(i) is not I.
+static locale_t ctype_locale()
+{
+	static const auto Locale = []
+	{
+		if (const auto Result = newlocale(LC_CTYPE_MASK, "C.UTF-8", {}))
+			return Result;
+
+		// Quite unusual, but still better than nothing: whatever the user has
+		if (const auto Result = newlocale(LC_CTYPE_MASK, "", {}))
+			return Result;
+
+		return newlocale(LC_CTYPE_MASK, "C", {});
+	}();
+
+	return Locale;
+}
+#endif
+
 bool is_alpha(wchar_t Char)
 {
+#ifdef _WIN32
 	return IsCharAlpha(Char) != FALSE;
+#else
+	return iswalpha_l(Char, ctype_locale()) != 0;
+#endif
 }
 
 bool is_alphanumeric(wchar_t Char)
 {
+#ifdef _WIN32
 	return IsCharAlphaNumeric(Char) != FALSE;
+#else
+	return iswalnum_l(Char, ctype_locale()) != 0;
+#endif
 }
 
 bool is_upper(wchar_t Char)
 {
+#ifdef _WIN32
 	return IsCharUpper(Char) != FALSE;
+#else
+	return iswupper_l(Char, ctype_locale()) != 0;
+#endif
 }
 
 bool is_lower(wchar_t Char)
 {
+#ifdef _WIN32
 	return IsCharLower(Char) != FALSE;
+#else
+	return iswlower_l(Char, ctype_locale()) != 0;
+#endif
 }
 
 wchar_t upper(wchar_t Char)
@@ -96,12 +133,20 @@ wchar_t lower(wchar_t Char)
 
 void inplace::upper(std::span<wchar_t> const Str)
 {
+#ifdef _WIN32
 	CharUpperBuff(Str.data(), static_cast<DWORD>(Str.size()));
+#else
+	std::ranges::transform(Str, Str.begin(), [Locale = ctype_locale()](wchar_t const Char){ return static_cast<wchar_t>(towupper_l(Char, Locale)); });
+#endif
 }
 
 void inplace::lower(std::span<wchar_t> const Str)
 {
+#ifdef _WIN32
 	CharLowerBuff(Str.data(), static_cast<DWORD>(Str.size()));
+#else
+	std::ranges::transform(Str, Str.begin(), [Locale = ctype_locale()](wchar_t const Char){ return static_cast<wchar_t>(towlower_l(Char, Locale)); });
+#endif
 }
 
 void inplace::upper(wchar_t& Char)
@@ -124,6 +169,7 @@ void inplace::lower(string& Str, size_t Pos, size_t Count)
 	lower({ Str.data() + Pos, Count == string::npos? Str.size() - Pos : Count });
 }
 
+#ifdef _WIN32
 static void fold(string_view const From, string& To, DWORD const Flags)
 {
 	for (;;)
@@ -144,6 +190,7 @@ static void fold(string_view const From, string& To, DWORD const Flags)
 		return;
 	}
 }
+#endif
 
 string upper(string Str)
 {
@@ -283,6 +330,7 @@ std::optional<std::pair<size_t, size_t>> icase_searcher::find_in(string_view con
 	return m_Searcher.find_in(m_HayStack, Reverse);
 }
 
+#ifdef _WIN32
 string_view detail::fuzzy_searcher_impl::normalize(string_view const Str)
 {
 	if (Str.empty())
@@ -323,6 +371,7 @@ string_view detail::fuzzy_searcher_impl::normalize(string_view const Str)
 	m_Result.resize(m_Result.size() - Removed.size());
 	return m_Result;
 }
+#endif
 
 std::optional<std::pair<size_t, size_t>> detail::fuzzy_searcher_impl::find_in(const i_searcher& searcher, string_view const Haystack, bool const Reverse)
 {
@@ -416,6 +465,12 @@ TEST_CASE("string.case")
 
 	REQUIRE(lower(L"FOO"sv) == L"foo"sv);
 	REQUIRE(lower(L"foo"sv) == L"foo"sv);
+
+	REQUIRE(upper(L"zażółć gęślą jaźń"sv) == L"ZAŻÓŁĆ GĘŚLĄ JAŹŃ"sv);
+	REQUIRE(lower(L"ZAŻÓŁĆ GĘŚLĄ JAŹŃ"sv) == L"zażółć gęślą jaźń"sv);
+	REQUIRE(is_upper(L'Ą'));
+	REQUIRE(is_lower(L'ą'));
+	REQUIRE(!is_upper(L'ą'));
 }
 
 TEST_CASE("string.utils.string_comparer_icase")
@@ -545,6 +600,8 @@ TEST_CASE("string.utils.icase")
 	}
 }
 
+// The searchers need the exceptions and the fuzzy ones also need FoldString, both are not ported yet
+#ifdef _WIN32
 TEMPLATE_TEST_CASE("searcher.ascii", "", exact_searcher, icase_searcher, fuzzy_ic_searcher, fuzzy_cs_searcher)
 {
 	static const struct
@@ -613,4 +670,5 @@ TEST_CASE("fuzzy.normalize")
 		REQUIRE(SearcherImpl.normalize(i.Src) == i.Normalized);
 	}
 }
+#endif
 #endif

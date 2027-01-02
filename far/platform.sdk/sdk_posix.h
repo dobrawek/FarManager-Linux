@@ -353,6 +353,9 @@ struct INPUT_RECORD
 #define MOUSE_WHEELED  0x0004
 #define MOUSE_HWHEELED 0x0008
 
+// One notch, see the high word of dwButtonState
+#define WHEEL_DELTA 120
+
 // KEY_EVENT_RECORD::wVirtualKeyCode. The KEY_* constants in the macro and plugin API are based on these values.
 #define VK_LBUTTON             0x01
 #define VK_RBUTTON             0x02

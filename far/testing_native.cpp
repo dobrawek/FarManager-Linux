@@ -36,6 +36,11 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #define CATCH_CONFIG_RUNNER
 #include "testing.hpp"
 
+#include "global.hpp"
+
+// The same as in main.cpp, which this file is used instead of. In the tests it is always null.
+global* Global = nullptr;
+
 int main(int const Argc, char** const Argv)
 {
 	return Catch::Session().run(Argc, Argv);

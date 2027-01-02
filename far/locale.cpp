@@ -40,10 +40,15 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "console.hpp"
 #include "global.hpp"
 #include "encoding.hpp"
+#ifdef _WIN32
 #include "log.hpp"
+#endif
 
 // Platform:
 #include "platform.hpp"
+#ifndef _WIN32
+#include <langinfo.h>
+#endif
 
 // Common:
 #include "common/algorithm.hpp"
@@ -56,6 +61,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 NIFTY_DEFINE(detail::locale, locale);
 
+// In POSIX only the invariant locale is ported. The locale of the user, i.e. locale::refresh, is a linker error.
+
+#ifdef _WIN32
 static auto is_cjk_codepage(uintptr_t const Codepage)
 {
 	enum: unsigned
@@ -280,6 +288,29 @@ static auto get_month_day_names(int const Language)
 
 	return Names;
 }
+#else
+static auto get_english_month_day_names()
+{
+	static const auto Locale = newlocale(LC_TIME_MASK, "C", {});
+
+	const auto get = [](nl_item const Item)
+	{
+		// It is always ASCII
+		const std::string_view Str = nl_langinfo_l(Item, Locale);
+		return string(ALL_CONST_RANGE(Str));
+	};
+
+	locale_names Names;
+
+	for (const auto i: std::views::iota(0uz, std::size(Names.Months)))
+		Names.Months[i] = { get(static_cast<nl_item>(MON_1 + i)), get(static_cast<nl_item>(ABMON_1 + i)) };
+
+	for (const auto i: std::views::iota(0uz, std::size(Names.Weekdays)))
+		Names.Weekdays[i] = { get(static_cast<nl_item>(DAY_1 + i)), get(static_cast<nl_item>(ABDAY_1 + i)) };
+
+	return Names;
+}
+#endif
 
 namespace detail
 {
@@ -296,7 +327,11 @@ namespace detail
 			m_DecimalSeparator = L'.';
 			m_ThousandSeparator = L',';
 
+#ifdef _WIN32
 			m_LocalNames = m_EnglishNames = get_month_day_names(LANG_ENGLISH);
+#else
+			m_LocalNames = m_EnglishNames = get_english_month_day_names();
+#endif
 
 			m_Valid = true;
 		}
@@ -377,9 +412,12 @@ namespace detail
 		if (Global)
 			Global->CurrentTime.update(true);
 
+#ifdef _WIN32
 		LOGINFO(L"Locale cache invalidated"sv);
+#endif
 	}
 
+#ifdef _WIN32
 	void locale::refresh() const
 	{
 		if (m_Valid || m_IsInvariant)
@@ -398,6 +436,7 @@ namespace detail
 
 		m_Valid = true;
 	}
+#endif
 }
 
 detail::locale const& invariant_locale()
