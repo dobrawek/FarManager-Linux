@@ -61,12 +61,38 @@ Directories (`dirmix`) on Linux:
 - `CutToExistingParent` returns only directories or links to them, never files.
 - `/` in the panel settings is the root directory, not the directory of Far. If the folder is not a directory, the panel starts in the closest existing parent.
 - `CreatePath` follows links to directories, but never replaces anything: a file or a broken link in the way is an error.
-- The tests cover `TestFolder`, `CutToExistingParent` and the code that `FarChDir` and `CreatePath` call (`change_directory`, `create_path`). The console notification and `TreeList::AddTreeName` are compiled, but cannot be linked or tested until `interf`, `console` and `treelist` are ported.
+- The tests cover `TestFolder`, `CutToExistingParent` and the code that `FarChDir` and `CreatePath` call (`change_directory`, `create_path`). The console notification and `TreeList::AddTreeName` are compiled, but cannot be linked or tested until `interf` and `treelist` are ported.
 - Not ported: `drivemix`. `drives_set` can contain only the letters A - Z, and an empty set would silently disable the drive menu and the search on all drives. Linux mount points need a different type there and in the code that uses it.
 
+Terminal (`console`, `platform.terminal`) on Linux:
+- The input, modes, size, title and shell integration of the original `console` class work. The screen output and everything that uses it do not yet, see below.
+- The terminal is standard input and output. Nothing changes until the mode is set, in the same way as in Windows:
+
+  ```cpp
+  const auto Input = console.GetInputHandle();
+  DWORD Mode;
+  console.GetMode(Input, Mode); // Remember the initial mode
+  console.SetMode(Input, ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS); // Enter: no ENABLE_LINE_INPUT
+  INPUT_RECORD Record;
+  console.ReadOneInput(Record); // PeekOneInput, WriteInput, FlushInputBuffer, GetNumberOfInputEvents
+  console.SetMode(Input, Mode); // Leave
+  ```
+
+- To test it, add a `TEST_CASE` to your own file and run `make -f makefile_gcc_linux test EXTRA_TEST_SRCS=my_test.cpp`. Call `forkpty` and use the global `console` in the child. In a Catch2 process reset the signal handlers to `SIG_DFL` first: only the default ones are replaced. The terminal is ready after `ESC [ ? 1006 h` in the output.
+- `SetMode` with the initial mode, a normal exit, `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGTERM` and crashes restore the `termios` settings and turn off everything that was turned on. So does `SIGTSTP`, and `SIGCONT` enters again. `SIGKILL` and `_exit` restore nothing. Unread input is discarded on leave, the records that have already been received are not.
+- `PeekOneInput` and `GetNumberOfInputEvents` never block, `ReadOneInput` does. Errors are in `errno`, a closed terminal is `EIO`. Unsupported modes are `ENOTSUP`.
+- Esc is reported after 100 ms without any other bytes: until then it can be Alt+key or the beginning of a sequence. Incomplete sequences are dropped after 1 second.
+- Enabled on enter: focus reports, SGR mouse, xterm `modifyOtherKeys` and the kitty keyboard protocol. Ctrl+Enter requires one of the last two. Separate press and release events, including Ctrl, Alt and Shift themselves, require the kitty one. Without it a release follows each press immediately.
+- kitty keeps the keyboard mode separately for the alternate screen, so switch to it before entering.
+- `TERM=dumb`: no sequences, only the keys. `TERM=linux`: no keyboard protocols.
+- Terminals do not expose the keyboard layout: virtual key codes are from the US one, and characters that are not there, e.g. Alt+ą, have the code 0 and the right `UnicodeChar`. Combinations with Win are ignored.
+- Control characters in titles are replaced, directories (`OSC 7`) are percent-encoded, so neither can inject a sequence.
+- The tests use real pseudoterminals, but not real terminal emulators.
+- Not ported, linker errors: the screen and its contents, cursor, colours and palette, window size changes, scrolling, aliases, code pages, keyboard layouts, `SetControlHandler`, character width detection. The test `console.vt_sequence` is Windows only for the same reason.
+
 User interface and settings on Linux:
-- Dialogs, menus, edit controls, filters, highlighting, history, macros, the plugin manager and the databases compile, but there is no terminal backend (`console`, `interf`, `keyboard`) yet, so none of them can be run.
-- The tests cover the edit controls, `use_forward_slashes`, `open_stream`, `copy_file` and the hotkey reservation in menus. `configdb`, `fnparse`, `hilight`, `map_file`, `plugins` and `sqlitedb` are only compiled: their tests cannot be linked until `console`, `log` and others are ported.
+- Dialogs, menus, edit controls, filters, highlighting, history, macros, the plugin manager and the databases compile, but the screen output, `interf` and `keyboard` are not ported yet, so none of them can be run.
+- The tests cover the edit controls, `use_forward_slashes`, `open_stream`, `copy_file` and the hotkey reservation in menus. `configdb`, `fnparse`, `hilight`, `map_file`, `plugins` and `sqlitedb` are only compiled: their tests cannot be linked until `log` and others are ported.
 - The double click time is 500 ms, the default one in Windows: terminals do not expose it.
 - Key codes have only 16 bits for a character, so characters above U+FFFF cannot be keys yet. In the highlighting settings they are stored in `Mark`, and the legacy `MarkChar` is 0.
 - The `S` modifier of list files (`!@S!`) does not change `\`: it is a part of the name.
@@ -88,7 +114,7 @@ Plugins on Linux. Run in the `plugins` directory:
 - Link with `-z defs`: an API that is not ported is a build error.
 
 Startup (`main.cpp`) on Linux:
-- It compiles, but cannot be linked or run yet: much of what it calls is in the units that are not ported, e.g. `console`, `interf`, `treelist`, `exception_handler`.
+- It compiles, but cannot be linked or run yet: much of what it calls is in the units that are not ported, e.g. `interf`, `keyboard`, `treelist`, `exception_handler`.
 - The arguments are read from `/proc/self/cmdline`: they can be needed before `main()`.
 - Only `-` starts a switch: `/` starts a path. Use `./-name` for names that start with `-`.
 - Default profile: `$XDG_CONFIG_HOME/Far Manager/Profile` (`~/.config`), local profile: `$XDG_STATE_HOME/Far Manager/Profile` (`~/.local/state`). Missing directories are created with the default permissions (`umask`), not with 0700 recommended by the XDG specification. The tests create them in the same way as `InitProfile`, but `InitProfile` itself cannot be run yet.

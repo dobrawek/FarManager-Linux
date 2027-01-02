@@ -61,12 +61,38 @@ Katalogi (`dirmix`) w Linuksie:
 - `CutToExistingParent` zwraca tylko katalogi lub dowiązania do nich, nigdy pliki.
 - `/` w ustawieniach panelu to katalog główny, a nie katalog Fara. Jeśli folder nie jest katalogiem, panel zaczyna w najbliższym istniejącym katalogu nadrzędnym.
 - `CreatePath` podąża za dowiązaniami do katalogów, ale niczego nie zastępuje: plik lub zerwane dowiązanie na drodze to błąd.
-- Testy obejmują `TestFolder`, `CutToExistingParent` oraz kod wywoływany przez `FarChDir` i `CreatePath` (`change_directory`, `create_path`). Powiadomienie konsoli i `TreeList::AddTreeName` kompilują się, ale nie da się ich zlinkować ani przetestować, dopóki nie zostaną przeniesione `interf`, `console` i `treelist`.
+- Testy obejmują `TestFolder`, `CutToExistingParent` oraz kod wywoływany przez `FarChDir` i `CreatePath` (`change_directory`, `create_path`). Powiadomienie konsoli i `TreeList::AddTreeName` kompilują się, ale nie da się ich zlinkować ani przetestować, dopóki nie zostaną przeniesione `interf` i `treelist`.
 - Nieprzeniesione: `drivemix`. `drives_set` mieści tylko litery A - Z, a pusty zbiór po cichu wyłączyłby menu dysków i wyszukiwanie na wszystkich dyskach. Punkty montowania Linuksa wymagają innego typu tam i w kodzie, który z niego korzysta.
 
+Terminal (`console`, `platform.terminal`) w Linuksie:
+- Działają wejście, tryby, rozmiar, tytuł i integracja z powłoką oryginalnej klasy `console`. Wyświetlanie na ekranie i wszystko, co z niego korzysta, jeszcze nie działa, patrz niżej.
+- Terminal to standardowe wejście i wyjście. Nic się nie zmienia, dopóki nie zostanie ustawiony tryb, tak samo jak w Windows:
+
+  ```cpp
+  const auto Input = console.GetInputHandle();
+  DWORD Mode;
+  console.GetMode(Input, Mode); // Zapamiętanie trybu początkowego
+  console.SetMode(Input, ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS); // Wejście: bez ENABLE_LINE_INPUT
+  INPUT_RECORD Record;
+  console.ReadOneInput(Record); // PeekOneInput, WriteInput, FlushInputBuffer, GetNumberOfInputEvents
+  console.SetMode(Input, Mode); // Wyjście
+  ```
+
+- Żeby to przetestować, wystarczy `TEST_CASE` we własnym pliku i `make -f makefile_gcc_linux test EXTRA_TEST_SRCS=my_test.cpp`. Należy wywołać `forkpty` i w procesie potomnym użyć globalnego `console`. W procesie Catch2 trzeba najpierw przywrócić `SIG_DFL`: zastępowana jest tylko domyślna obsługa sygnałów. Terminal jest gotowy, gdy na wyjściu pojawi się `ESC [ ? 1006 h`.
+- `SetMode` z trybem początkowym, zwykłe zakończenie, `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGTERM` i awarie przywracają ustawienia `termios` i wyłączają wszystko, co zostało włączone. Tak samo `SIGTSTP`, a `SIGCONT` wchodzi ponownie. `SIGKILL` i `_exit` niczego nie przywracają. Nieodczytane wejście jest przy wyjściu odrzucane, a już odebrane rekordy nie.
+- `PeekOneInput` i `GetNumberOfInputEvents` nigdy nie czekają, `ReadOneInput` czeka. Błędy są w `errno`, zamknięty terminal to `EIO`, a nieobsługiwane tryby to `ENOTSUP`.
+- Esc jest zgłaszany po 100 ms bez kolejnych bajtów: do tego czasu może to być Alt+klawisz lub początek sekwencji. Niedokończone sekwencje są odrzucane po 1 sekundzie.
+- Przy wejściu włączane są: zgłaszanie fokusu, mysz SGR, `modifyOtherKeys` z xterma i protokół klawiatury kitty. Ctrl+Enter wymaga jednego z dwóch ostatnich. Osobne zdarzenia naciśnięcia i zwolnienia, także samych Ctrl, Alt i Shift, wymagają protokołu kitty. Bez niego zwolnienie następuje od razu po naciśnięciu.
+- kitty przechowuje tryb klawiatury osobno dla ekranu alternatywnego, więc należy przełączyć się na niego przed wejściem.
+- `TERM=dumb`: żadnych sekwencji, tylko klawisze. `TERM=linux`: bez protokołów klawiatury.
+- Terminale nie udostępniają układu klawiatury: kody klawiszy pochodzą z układu US, a znaki spoza niego, np. Alt+ą, mają kod 0 i właściwy `UnicodeChar`. Kombinacje z Win są ignorowane.
+- Znaki sterujące w tytułach są zastępowane, a katalogi (`OSC 7`) kodowane procentowo, więc nie da się w nich przemycić sekwencji.
+- Testy używają prawdziwych pseudoterminali, ale nie prawdziwych emulatorów terminala.
+- Nieprzeniesione, błędy linkera: ekran i jego zawartość, kursor, kolory i paleta, zmiana rozmiaru okna, przewijanie, aliasy, strony kodowe, układy klawiatury, `SetControlHandler`, wykrywanie szerokości znaków. Z tego samego powodu test `console.vt_sequence` działa tylko w Windows.
+
 Interfejs użytkownika i ustawienia w Linuksie:
-- Dialogi, menu, pola edycji, filtry, kolorowanie plików, historia, makra, menedżer wtyczek i bazy danych kompilują się, ale nie ma jeszcze obsługi terminala (`console`, `interf`, `keyboard`), więc niczego z tego nie da się uruchomić.
-- Testy obejmują pola edycji, `use_forward_slashes`, `open_stream`, `copy_file` i rezerwowanie skrótów w menu. `configdb`, `fnparse`, `hilight`, `map_file`, `plugins` i `sqlitedb` są tylko kompilowane: ich testów nie da się zlinkować, dopóki nie zostaną przeniesione `console`, `log` i inne.
+- Dialogi, menu, pola edycji, filtry, kolorowanie plików, historia, makra, menedżer wtyczek i bazy danych kompilują się, ale wyświetlanie na ekranie, `interf` i `keyboard` nie są jeszcze przeniesione, więc niczego z tego nie da się uruchomić.
+- Testy obejmują pola edycji, `use_forward_slashes`, `open_stream`, `copy_file` i rezerwowanie skrótów w menu. `configdb`, `fnparse`, `hilight`, `map_file`, `plugins` i `sqlitedb` są tylko kompilowane: ich testów nie da się zlinkować, dopóki nie zostaną przeniesione `log` i inne.
 - Czas podwójnego kliknięcia to 500 ms, czyli wartość domyślna w Windows: terminale go nie udostępniają.
 - Kody klawiszy mają tylko 16 bitów na znak, więc znaki powyżej U+FFFF nie mogą być jeszcze klawiszami. W ustawieniach kolorowania plików są zapisywane w `Mark`, a dawne `MarkChar` ma wartość 0.
 - Modyfikator `S` plików listy (`!@S!`) nie zmienia `\`: jest to część nazwy.
@@ -88,7 +114,7 @@ Wtyczki w Linuksie. Polecenia należy uruchamiać w katalogu `plugins`:
 - Linkowanie z `-z defs`: użycie nieprzeniesionego API jest błędem kompilacji lub linkowania.
 
 Uruchamianie (`main.cpp`) w Linuksie:
-- Kompiluje się, ale nie da się go jeszcze zlinkować ani uruchomić: duża część wywoływanego kodu jest w nieprzeniesionych plikach, np. `console`, `interf`, `treelist`, `exception_handler`.
+- Kompiluje się, ale nie da się go jeszcze zlinkować ani uruchomić: duża część wywoływanego kodu jest w nieprzeniesionych plikach, np. `interf`, `keyboard`, `treelist`, `exception_handler`.
 - Argumenty są czytane z `/proc/self/cmdline`: mogą być potrzebne jeszcze przed `main()`.
 - Tylko `-` rozpoczyna przełącznik: `/` rozpoczyna ścieżkę. Nazwy zaczynające się od `-` należy podawać jako `./-nazwa`.
 - Domyślny profil: `$XDG_CONFIG_HOME/Far Manager/Profile` (`~/.config`), profil lokalny: `$XDG_STATE_HOME/Far Manager/Profile` (`~/.local/state`). Brakujące katalogi są tworzone z domyślnymi uprawnieniami (`umask`), a nie z zalecanymi przez specyfikację XDG 0700. Testy tworzą je tak samo jak `InitProfile`, ale samego `InitProfile` nie da się jeszcze uruchomić.

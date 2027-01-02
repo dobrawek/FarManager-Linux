@@ -45,12 +45,18 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "pathmix.hpp"
 #include "encoding.hpp"
 #include "char_width.hpp"
+#ifdef _WIN32
 #include "log.hpp"
+#endif
 #include "main.hpp"
 
 // Platform:
+#ifdef _WIN32
 #include "platform.imports.hpp"
 #include "platform.version.hpp"
+#else
+#include "platform.terminal.hpp"
+#endif
 
 // Common:
 #include "common/2d/algorithm.hpp"
@@ -225,6 +231,11 @@ bool sanitise_pair(FAR_CHAR_INFO& First, FAR_CHAR_INFO& Second)
 	return sanitise_dbsc_pair(First, Second) || sanitise_surrogate_pair(First, Second);
 }
 
+// In POSIX:
+// - Errors are in errno, the logger is not ported yet.
+// - What is under _WIN32 only is not ported either. Any attempt to use it is a linker error.
+
+#ifdef _WIN32
 bool get_console_screen_buffer_info(HANDLE ConsoleOutput, CONSOLE_SCREEN_BUFFER_INFO* ConsoleScreenBufferInfo)
 {
 	if (!GetConsoleScreenBufferInfo(ConsoleOutput, ConsoleScreenBufferInfo))
@@ -295,9 +306,19 @@ static short GetDelta(CONSOLE_SCREEN_BUFFER_INFO const& csbi)
 {
 	return csbi.dwSize.Y - (csbi.srWindow.Bottom - csbi.srWindow.Top + 1);
 }
+#else
+// Titles, paths etc. come from the outside. Nothing there can be allowed to terminate the command and start a new one.
+static string sanitise_vt_string(string_view const Str)
+{
+	string Result(Str);
+	std::ranges::transform(Result, Result.begin(), ReplaceControlCharacter);
+	return Result;
+}
+#endif
 
 namespace console_detail
 {
+#ifdef _WIN32
 	// Old Windows versions apparently have some static buffers inside Read|WriteConsoleOutputW.
 	// Going over this limit can produce funny visual artefacts.
 	const unsigned int MAXSIZE = 32768;
@@ -327,6 +348,9 @@ namespace console_detail
 		}
 		Imports;
 	};
+#else
+	static void make_vt_attributes(const FarColor& Color, string& Str, FarColor const& LastColor);
+#endif
 
 	enum
 	{
@@ -335,8 +359,37 @@ namespace console_detail
 
 	static bool is_redirected(HANDLE const Handle)
 	{
+#ifdef _WIN32
 		DWORD Mode;
 		return !GetConsoleMode(Handle, &Mode);
+#else
+		return !isatty(os::terminal::to_descriptor(Handle));
+#endif
+	}
+
+	enum class std_handle
+	{
+		input,
+		output,
+		error,
+	};
+
+	static HANDLE get_std_handle(std_handle const Type)
+	{
+		switch (Type)
+		{
+#ifdef _WIN32
+		case std_handle::input:  return GetStdHandle(STD_INPUT_HANDLE);
+		case std_handle::output: return GetStdHandle(STD_OUTPUT_HANDLE);
+		case std_handle::error:  return GetStdHandle(STD_ERROR_HANDLE);
+#else
+		case std_handle::input:  return os::terminal::to_handle(STDIN_FILENO);
+		case std_handle::output: return os::terminal::to_handle(STDOUT_FILENO);
+		case std_handle::error:  return os::terminal::to_handle(STDERR_FILENO);
+#endif
+		default:
+			std::unreachable();
+		}
 	}
 
 	class consolebuf final: public std::wstreambuf
@@ -372,9 +425,18 @@ protected:
 
 		int_type overflow(int_type Ch) override
 		{
+#ifdef _WIN32
 			write({ pbase(), static_cast<size_t>(pptr() - pbase()) });
+#else
+			const auto IsWritten = write({ pbase(), static_cast<size_t>(pptr() - pbase()) });
+#endif
 
 			setp(m_OutBuffer.data(), m_OutBuffer.data() + m_OutBuffer.size());
+
+#ifndef _WIN32
+			if (!IsWritten)
+				return traits_type::eof();
+#endif
 
 			if (traits_type::eq_int_type(Ch, traits_type::eof()))
 			{
@@ -390,11 +452,16 @@ protected:
 
 		int sync() override
 		{
+#ifdef _WIN32
 			overflow(traits_type::eof());
 			return 0;
+#else
+			return traits_type::eq_int_type(overflow(traits_type::eof()), traits_type::eof())? -1 : 0;
+#endif
 		}
 
 	private:
+#ifdef _WIN32
 		size_t read(std::span<wchar_t> const Str) const
 		{
 			if (m_Redirected)
@@ -465,6 +532,38 @@ protected:
 
 			::console.Commit();
 		}
+#else
+		// Errors are reported in the standard way, through the state of the stream.
+		// The exceptions, used in Windows, are not ported yet.
+
+		static size_t read(std::span<wchar_t> const Str)
+		{
+			// Redirected or not, it is UTF-8
+			size_t Size;
+			return ::console.Read(Str, Size)? Size : 0;
+		}
+
+		bool write(string_view const Str) const
+		{
+			if (Str.empty())
+				return true;
+
+			const auto Descriptor = os::terminal::to_descriptor(m_Handle);
+
+			if (m_Redirected || !m_Colour || !::console.IsVtSupported())
+				return os::terminal::write(Descriptor, Str);
+
+			string ColoredStr;
+			make_vt_attributes(*m_Colour, ColoredStr, colors::default_color());
+			append(ColoredStr, Str, sDefaultVtColorStr);
+			return os::terminal::write(Descriptor, ColoredStr);
+		}
+
+		static void flush()
+		{
+			::console.Commit();
+		}
+#endif
 
 		HANDLE m_Handle;
 		bool m_Redirected;
@@ -477,8 +576,8 @@ protected:
 	public:
 		NONCOPYABLE(stream_buffer_overrider);
 
-		stream_buffer_overrider(std::wios& Stream, int const HandleType, FarColor const* Color = {}):
-			m_Buf(GetStdHandle(HandleType)),
+		stream_buffer_overrider(std::wios& Stream, std_handle const HandleType, FarColor const* Color = {}):
+			m_Buf(get_std_handle(HandleType)),
 			m_Override(Stream, m_Buf)
 		{
 			if (Color)
@@ -496,10 +595,10 @@ protected:
 		NONCOPYABLE(stream_buffers_overrider);
 
 		explicit stream_buffers_overrider(FarColor const& ErrorColor = fg_color(F_LIGHTRED)):
-			m_In(std::wcin, STD_INPUT_HANDLE),
-			m_Out(std::wcout, STD_OUTPUT_HANDLE),
-			m_Err(std::wcerr, STD_ERROR_HANDLE, &ErrorColor),
-			m_Log(std::wclog, STD_ERROR_HANDLE, &ErrorColor)
+			m_In(std::wcin, std_handle::input),
+			m_Out(std::wcout, std_handle::output),
+			m_Err(std::wcerr, std_handle::error, &ErrorColor),
+			m_Log(std::wclog, std_handle::error, &ErrorColor)
 		{
 		}
 
@@ -582,6 +681,7 @@ protected:
 		return false;
 	}
 
+#ifdef _WIN32
 	static string query_vt(string_view const Command)
 	{
 		// A VT query works as follows:
@@ -718,14 +818,23 @@ protected:
 			return {};
 		}
 	}
+#endif
 
 	console::console():
-		m_OriginalInputHandle(GetStdHandle(STD_INPUT_HANDLE)),
-		m_StreamBuf(std::make_unique<consolebuf>(GetStdHandle(STD_OUTPUT_HANDLE))),
+		m_OriginalInputHandle(get_std_handle(std_handle::input)),
+#ifndef _WIN32
+		m_Terminal(std::make_unique<os::terminal::device>()),
+#endif
+		m_StreamBuf(std::make_unique<consolebuf>(get_std_handle(std_handle::output))),
 		m_StreamBuffersOverrider(std::make_unique<stream_buffers_overrider>())
 	{
 	}
 
+#ifndef _WIN32
+	console::~console() = default;
+#endif
+
+#ifdef _WIN32
 	bool console::Allocate() const
 	{
 		if (!AllocConsole())
@@ -747,20 +856,21 @@ protected:
 
 		return true;
 	}
+#endif
 
 	HANDLE console::GetInputHandle() const
 	{
-		return GetStdHandle(STD_INPUT_HANDLE);
+		return get_std_handle(std_handle::input);
 	}
 
 	HANDLE console::GetOutputHandle() const
 	{
-		return GetStdHandle(STD_OUTPUT_HANDLE);
+		return get_std_handle(std_handle::output);
 	}
 
 	HANDLE console::GetErrorHandle() const
 	{
-		return GetStdHandle(STD_ERROR_HANDLE);
+		return get_std_handle(std_handle::error);
 	}
 
 	HANDLE console::GetOriginalInputHandle() const
@@ -768,6 +878,7 @@ protected:
 		return m_OriginalInputHandle;
 	}
 
+#ifdef _WIN32
 	static bool is_pseudo_console(HWND const Window)
 	{
 		wchar_t ClassName[MAX_PATH];
@@ -787,6 +898,7 @@ protected:
 
 		return Window;
 	}
+#endif
 
 	static void sanitize_console_size(point& Size)
 	{
@@ -800,7 +912,9 @@ protected:
 
 		if (Size.x < MinimalSaneWidth || Size.y < MinimalSaneHeight)
 		{
+#ifdef _WIN32
 			LOGNOTICE(L"Console size [{}x{}] is too small, make it bigger"sv, Size.x, Size.y);
+#endif
 			Size.x = std::max(Size.x, MinimalSaneWidth);
 			Size.y = std::max(Size.y, MinimalSaneHeight);
 		}
@@ -808,6 +922,11 @@ protected:
 
 	bool console::GetSize(point& Size, bool const Sanitize) const
 	{
+#ifndef _WIN32
+		// The scrollback is not accessible, so the window and the buffer are the same thing
+		if (!os::terminal::device::get_size(Size))
+			return false;
+#else
 		CONSOLE_SCREEN_BUFFER_INFO ConsoleScreenBufferInfo;
 		if (!get_console_screen_buffer_info(GetOutputHandle(), &ConsoleScreenBufferInfo))
 			return false;
@@ -826,6 +945,7 @@ protected:
 		{
 			Size = ConsoleScreenBufferInfo.dwSize;
 		}
+#endif
 
 		if (!Sanitize)
 			return true;
@@ -835,6 +955,7 @@ protected:
 		return true;
 	}
 
+#ifdef _WIN32
 	bool console::SetSize(point Size) const
 	{
 		if (!sWindowMode)
@@ -978,6 +1099,7 @@ protected:
 
 		return Title;
 	}
+#endif
 
 	string console::GetTitle() const
 	{
@@ -987,6 +1109,7 @@ protected:
 	bool console::SetTitle(string_view const Title) const
 	{
 		m_Title = Title;
+#ifdef _WIN32
 		if (!SetConsoleTitle(m_Title.c_str()))
 		{
 			LOGERROR(L"SetConsoleTitle(): {}"sv, os::last_error());
@@ -994,8 +1117,12 @@ protected:
 		}
 
 		return true;
+#else
+		return send_vt_command(far::format(OSC("2;{}"), sanitise_vt_string(Title)));
+#endif
 	}
 
+#ifdef _WIN32
 	static HKL get_keyboard_layout_imm()
 	{
 		const auto ImeWnd = ImmGetDefaultIMEWnd(::console.GetWindow());
@@ -1074,9 +1201,25 @@ protected:
 
 		return true;
 	}
+#endif
 
 	bool console::GetMode(HANDLE ConsoleHandle, DWORD& Mode) const
 	{
+#ifndef _WIN32
+		switch (const auto Descriptor = os::terminal::to_descriptor(ConsoleHandle))
+		{
+		case STDIN_FILENO:
+			return m_Terminal->get_input_mode(Mode);
+
+		case STDOUT_FILENO:
+		case STDERR_FILENO:
+			return m_Terminal->get_output_mode(Descriptor, Mode);
+
+		default:
+			errno = EBADF;
+			return false;
+		}
+#else
 		if (!GetConsoleMode(ConsoleHandle, &Mode))
 		{
 			LOGERROR(L"GetConsoleMode(): {}"sv, os::last_error());
@@ -1084,10 +1227,26 @@ protected:
 		}
 
 		return true;
+#endif
 	}
 
 	bool console::SetMode(HANDLE ConsoleHandle, DWORD Mode) const
 	{
+#ifndef _WIN32
+		switch (const auto Descriptor = os::terminal::to_descriptor(ConsoleHandle))
+		{
+		case STDIN_FILENO:
+			return m_Terminal->set_input_mode(Mode);
+
+		case STDOUT_FILENO:
+		case STDERR_FILENO:
+			return m_Terminal->set_output_mode(Descriptor, Mode);
+
+		default:
+			errno = EBADF;
+			return false;
+		}
+#else
 		if (!SetConsoleMode(ConsoleHandle, Mode))
 		{
 			LOGERROR(L"SetConsoleMode(): {}"sv, os::last_error());
@@ -1095,6 +1254,7 @@ protected:
 		}
 
 		return true;
+#endif
 	}
 
 	std::optional<DWORD> console::UpdateMode(HANDLE const ConsoleHandle, DWORD const ToSet, DWORD const ToClear) const
@@ -1112,6 +1272,9 @@ protected:
 
 	bool console::IsVtSupported() const
 	{
+#ifndef _WIN32
+		return os::terminal::device::is_vt_supported();
+#else
 		static const auto Result = [&]
 		{
 			// https://devblogs.microsoft.com/commandline/24-bit-color-in-the-windows-console/
@@ -1135,8 +1298,10 @@ protected:
 		}();
 
 		return Result;
+#endif
 	}
 
+#ifdef _WIN32
 	static bool layout_has_altgr(HKL const Layout)
 	{
 		static std::unordered_map<HKL, bool> LayoutState;
@@ -1286,6 +1451,8 @@ protected:
 		}
 	}
 
+#endif
+
 	std::optional<KEY_EVENT_RECORD> console::queued() const
 	{
 		if (!m_QueuedKeys.wRepeatCount)
@@ -1296,6 +1463,7 @@ protected:
 		return Result;
 	}
 
+#ifdef _WIN32
 	void console::load_external() const
 	{
 		if (m_ExternalConsole)
@@ -1311,6 +1479,7 @@ protected:
 		load_external();
 		return m_ExternalConsole && *m_ExternalConsole? std::invoke(Accessor, (*m_ExternalConsole)->Imports).value() : nullptr;
 	}
+#endif
 
 	bool console::PeekOneInput(INPUT_RECORD& Record) const
 	{
@@ -1322,6 +1491,9 @@ protected:
 			return true;
 		}
 
+#ifndef _WIN32
+		return m_Terminal->peek(Record);
+#else
 		DWORD NumberOfEvents = 0;
 		if (!PeekConsoleInput(GetInputHandle(), &Record, 1, &NumberOfEvents))
 		{
@@ -1335,6 +1507,7 @@ protected:
 		postprocess_event(Record);
 
 		return true;
+#endif
 	}
 
 	bool console::ReadOneInput(INPUT_RECORD& Record) const
@@ -1348,6 +1521,10 @@ protected:
 			return true;
 		}
 
+#ifndef _WIN32
+		if (!m_Terminal->read(Record))
+			return false;
+#else
 		DWORD NumberOfEvents = 0;
 		if (!ReadConsoleInput(GetInputHandle(), &Record, 1, &NumberOfEvents))
 		{
@@ -1359,6 +1536,7 @@ protected:
 			return false;
 
 		postprocess_event(Record);
+#endif
 
 		// https://learn.microsoft.com/en-us/windows/console/key-event-record-str
 		// wRepeatCount
@@ -1382,6 +1560,11 @@ protected:
 
 	bool console::WriteInput(std::span<INPUT_RECORD> const Buffer, size_t& NumberOfEventsWritten) const
 	{
+#ifndef _WIN32
+		const auto Result = m_Terminal->write(Buffer);
+		NumberOfEventsWritten = Result? Buffer.size() : 0;
+		return Result;
+#else
 		if (sWindowMode)
 		{
 			const auto Delta = GetDelta();
@@ -1404,8 +1587,10 @@ protected:
 		}
 
 		return true;
+#endif
 	}
 
+#ifdef _WIN32
 	static bool ReadOutputImpl(CHAR_INFO* const Buffer, point const BufferSize, rectangle& ReadRegion)
 	{
 		auto Rect = make_rect(ReadRegion);
@@ -1488,6 +1673,8 @@ protected:
 
 		return true;
 	}
+
+#endif
 
 	static constexpr uint8_t vt_color_index(uint8_t const Index)
 	{
@@ -1700,6 +1887,7 @@ protected:
 		Str += L'm';
 	}
 
+#ifdef _WIN32
 	static bool is_same_color(FarColor const& a, FarColor const& b)
 	{
 		// FCF_RAWATTR_MASK contains non-VT stuff we don't care about.
@@ -2456,8 +2644,13 @@ protected:
 		return true;
 	}
 
+#endif
+
 	bool console::Read(std::span<wchar_t> const Buffer, size_t& Size) const
 	{
+#ifndef _WIN32
+		return m_Terminal->read_text(Buffer, Size);
+#else
 		DWORD NumberOfCharsRead;
 		if (!ReadConsole(GetInputHandle(), Buffer.data(), static_cast<DWORD>(Buffer.size()), &NumberOfCharsRead, {}))
 		{
@@ -2467,10 +2660,14 @@ protected:
 
 		Size = NumberOfCharsRead;
 		return true;
+#endif
 	}
 
 	bool console::Write(const string_view Str) const
 	{
+#ifndef _WIN32
+		return os::terminal::write(STDOUT_FILENO, Str);
+#else
 		DWORD NumberOfCharsWritten;
 		if (!WriteConsole(GetOutputHandle(), Str.data(), static_cast<DWORD>(Str.size()), &NumberOfCharsWritten, {}))
 		{
@@ -2479,17 +2676,21 @@ protected:
 		}
 
 		return true;
+#endif
 	}
 
 	bool console::Commit() const
 	{
+#ifdef _WIN32
 		if (const auto CommitExternal = get_external(&external_console::ModuleImports::pCommit))
 			return CommitExternal() != FALSE;
+#endif
 
 		// reserved
 		return true;
 	}
 
+#ifdef _WIN32
 	bool console::GetTextAttributes(FarColor& Attributes) const
 	{
 		if (const auto GetTextAttributesExternal = get_external(&external_console::ModuleImports::pGetTextAttributes))
@@ -2557,11 +2758,16 @@ protected:
 		return SetCursorRealPosition(Position);
 	}
 
+#endif
+
 	bool console::FlushInputBuffer() const
 	{
 		if (m_QueuedKeys.wRepeatCount)
 			m_QueuedKeys = {};
 
+#ifndef _WIN32
+		return m_Terminal->flush();
+#else
 		if (!FlushConsoleInputBuffer(GetInputHandle()))
 		{
 			LOGERROR(L"FlushConsoleInputBuffer(): {}"sv, os::last_error());
@@ -2569,10 +2775,18 @@ protected:
 		}
 
 		return true;
+#endif
 	}
 
 	bool console::GetNumberOfInputEvents(size_t& NumberOfEvents) const
 	{
+#ifndef _WIN32
+		if (size_t Count; m_Terminal->count(Count))
+		{
+			NumberOfEvents = m_QueuedKeys.wRepeatCount + Count;
+			return true;
+		}
+#else
 		if (DWORD dwNumberOfEvents = 0; GetNumberOfConsoleInputEvents(GetInputHandle(), &dwNumberOfEvents))
 		{
 			NumberOfEvents = m_QueuedKeys.wRepeatCount + dwNumberOfEvents;
@@ -2580,6 +2794,7 @@ protected:
 		}
 		else
 			LOGERROR(L"GetNumberOfConsoleInputEvents: {}"sv, os::last_error());
+#endif
 
 		if (!m_QueuedKeys.wRepeatCount)
 			return false;
@@ -2588,6 +2803,7 @@ protected:
 		return true;
 	}
 
+#ifdef _WIN32
 	bool console::GetAlias(string_view const Name, string& Value, string_view const ExeName) const
 	{
 		SCOPED_ACTION(os::last_error_guard);
@@ -2956,9 +3172,17 @@ protected:
 
 		return ::GetDelta(csbi);
 	}
+#endif
 
 	bool console::input_queue_inspector::search(function_ref<bool(INPUT_RECORD const&)> Predicate)
 	{
+#ifndef _WIN32
+		if (!::console.m_Terminal->wait(100ms))
+			return false;
+
+		m_Buffer = ::console.m_Terminal->snapshot();
+		return std::ranges::any_of(m_Buffer, Predicate);
+#else
 		const auto NumberOfEvents = []
 		{
 			size_t Result;
@@ -2982,6 +3206,7 @@ protected:
 		}
 
 		return std::ranges::any_of(m_Buffer | std::views::take(EventsRead), Predicate);
+#endif
 	}
 
 	std::wostream& console::OriginalOutputStream()
@@ -2989,6 +3214,7 @@ protected:
 		return m_OutputStream;
 	}
 
+#ifdef _WIN32
 	bool console::ScrollScreenBuffer(rectangle const& ScrollRectangle, point DestinationOrigin, const FAR_CHAR_INFO& Fill) const
 	{
 		const CHAR_INFO SysFill{ { Fill.Char }, colors::FarColorToConsoleColor(Fill.Attributes) };
@@ -3080,12 +3306,14 @@ protected:
 	{
 		return GetDelta() != 0;
 	}
+#endif
 
 	bool console::IsVtActive() const
 	{
 		return sEnableVirtualTerminal && IsVtEnabled();
 	}
 
+#ifdef _WIN32
 	bool console::ExternalRendererLoaded() const
 	{
 		return get_external(&external_console::ModuleImports::pWriteOutput) != nullptr;
@@ -3196,6 +3424,8 @@ protected:
 		return implementation::SetPaletteNT(Palette);
 	}
 
+#endif
+
 	void console::EnableWindowMode(bool const Value)
 	{
 		sWindowMode = Value;
@@ -3231,6 +3461,7 @@ protected:
 		send_vt_command(far::format(OSC(L"9;4;{};{}"), state_to_vt(State), Percent));
 	}
 
+#ifdef _WIN32
 // I'd prefer a more obscure number, but looks like only 1-6 are supported
 #define SERVICE_PAGE_NUMBER "3"
 
@@ -3253,6 +3484,7 @@ protected:
 	}
 
 #undef SERVICE_PAGE_NUMBER
+#endif
 
 	void console::start_prompt() const
 	{
@@ -3280,6 +3512,7 @@ protected:
 		send_vt_command(far::format(OSC("133;D;{}"), ExitCode));
 	}
 
+#ifdef _WIN32
 	void console::command_not_found(string_view const Command) const
 	{
 		send_vt_command(far::format(OSC("9001;CmdNotFound;{}"), Command));
@@ -3313,15 +3546,22 @@ protected:
 
 		return far::format(OSC("7;file:///{}"), CurDir);
 	}
+#endif
 
 	void console::propagate_cd(string_view const CurDir) const
 	{
+#ifndef _WIN32
+		if (const auto Uri = os::terminal::file_uri(CurDir); !Uri.empty())
+			send_vt_command(far::format(OSC("7;{}"), Uri));
+#else
 		send_vt_command(osc7(CurDir));
 
 		// Alternative method, should work better with Windows paths
 		send_vt_command(far::format(OSC(L"9;9;{}"), CurDir));
+#endif
 	}
 
+#ifdef _WIN32
 	std::optional<bool> console::is_grapheme_clusters_on() const
 	{
 		const auto Response = decrqm(L"2027"sv);
@@ -3363,6 +3603,7 @@ protected:
 
 		return true;
 	}
+#endif
 }
 
 NIFTY_DEFINE(console_detail::console, console);
@@ -3466,6 +3707,7 @@ TEST_CASE("console.vt_style")
 	REQUIRE(AllOff == Off);
 }
 
+#ifdef _WIN32 // The screen output is not ported yet: it needs char_width, which needs the logger and the cursor position
 TEST_CASE("console.vt_sequence")
 {
 	FAR_CHAR_INFO const def{ L' ', {}, {}, colors::default_color() };
@@ -3586,5 +3828,6 @@ TEST_CASE("console.vt_sequence")
 #undef VTSTR
 #undef SGR
 }
+#endif
 
 #endif

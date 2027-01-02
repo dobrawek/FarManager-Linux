@@ -4884,9 +4884,13 @@ TEST_CASE("fs.posix.file")
 	// 0 is a valid descriptor and must not be confused with an invalid handle
 	const auto Stdin = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
 	::close(STDIN_FILENO);
-	const auto Zero = open(GENERIC_READ, OPEN_EXISTING);
-	const auto IsZeroUsed = fcntl(STDIN_FILENO, F_GETFD) != -1;
-	const auto IsZeroValid = Zero.operator bool();
+	bool IsZeroUsed, IsZeroValid;
+	{
+		// Closes 0, so must be gone before the original one is back
+		const auto Zero = open(GENERIC_READ, OPEN_EXISTING);
+		IsZeroUsed = fcntl(STDIN_FILENO, F_GETFD) != -1;
+		IsZeroValid = Zero.operator bool();
+	}
 	if (Stdin >= 0)
 	{
 		dup2(Stdin, STDIN_FILENO);

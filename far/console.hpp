@@ -61,6 +61,13 @@ wchar_t ReplaceControlCharacter(wchar_t Char);
 bool sanitise_pair(FAR_CHAR_INFO& First, FAR_CHAR_INFO& Second);
 bool get_console_screen_buffer_info(HANDLE ConsoleOutput, CONSOLE_SCREEN_BUFFER_INFO* ConsoleScreenBufferInfo);
 
+#ifndef _WIN32
+namespace os::terminal
+{
+	class device;
+}
+#endif
+
 namespace console_detail
 {
 	class console
@@ -69,6 +76,9 @@ namespace console_detail
 		NONCOPYABLE(console);
 
 		console();
+#ifndef _WIN32
+		~console();
+#endif
 
 		bool Allocate() const;
 		bool Free() const;
@@ -244,13 +254,20 @@ namespace console_detail
 
 		std::optional<KEY_EVENT_RECORD> queued() const;
 
+#ifdef _WIN32
 		void load_external() const;
 
 		auto get_external(auto Accessor) const;
+#endif
 
 		HANDLE m_OriginalInputHandle;
 		HANDLE m_ActiveConsoleScreenBuffer{};
 		mutable string m_Title;
+
+#ifndef _WIN32
+		// Before the streams: they use it
+		std::unique_ptr<os::terminal::device> m_Terminal;
+#endif
 
 		std::unique_ptr<std::wstreambuf> m_StreamBuf;
 		std::wostream m_OutputStream{ m_StreamBuf.get() };
@@ -258,12 +275,16 @@ namespace console_detail
 		class stream_buffers_overrider;
 		std::unique_ptr<stream_buffers_overrider> m_StreamBuffersOverrider;
 
+#ifdef _WIN32
 		os::handle m_WidthTestScreen;
+#endif
 
 		KEY_EVENT_RECORD mutable m_QueuedKeys{};
 
+#ifdef _WIN32
 		class external_console;
 		mutable std::optional<std::unique_ptr<external_console>> m_ExternalConsole;
+#endif
 	};
 }
 
