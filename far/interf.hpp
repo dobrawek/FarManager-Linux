@@ -300,6 +300,7 @@ void SetPalette();
 // Tells the console about the new current directory
 void PropagateCurrentDirectory(string_view Directory);
 
+#ifdef _WIN32 // In POSIX the icon belongs to the terminal, and there is no control sequence to change it
 class consoleicons: public singleton<consoleicons>
 {
 	IMPLEMENTS_SINGLETON;
@@ -324,6 +325,7 @@ private:
 	icon m_Large{true};
 	icon m_Small{false};
 };
+#endif
 
 void suppress_console_confirmations();
 size_t ConsoleChoice(string_view Message, string_view Choices, size_t Default, function_ref<void()> MessagePrinter);

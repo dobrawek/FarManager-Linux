@@ -45,6 +45,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 namespace os::memory
 {
+#ifdef _WIN32
 	namespace local
 	{
 		namespace detail
@@ -58,7 +59,10 @@ namespace os::memory
 		template<typename T>
 		using ptr = std::unique_ptr<T, detail::deleter>;
 	}
+#endif
 
+	// Distinguish plugin pointers from integer values. This cannot establish
+	// the type, size or lifetime of an object at the given address.
 	[[nodiscard]]
 	bool is_pointer(const void* Address);
 

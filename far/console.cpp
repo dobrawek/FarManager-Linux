@@ -333,6 +333,17 @@ static void append_cells(string& Str, wchar_t const Char, size_t const Cells)
 }
 
 // Without the cursor position, which can be unknown
+static bool check_screen_size(point const Size)
+{
+	if (Size.x > std::numeric_limits<SHORT>::max() || Size.y > std::numeric_limits<SHORT>::max() ||
+		int64_t{ Size.x } * Size.y > 4 * 1024 * 1024)
+	{
+		errno = ERANGE;
+		return false;
+	}
+	return true;
+}
+
 static bool get_window_info(CONSOLE_SCREEN_BUFFER_INFO& Info)
 {
 	point Size;
@@ -364,7 +375,7 @@ bool get_console_screen_buffer_info(HANDLE const ConsoleOutput, CONSOLE_SCREEN_B
 		return false;
 
 	ConsoleScreenBufferInfo->dwCursorPosition = { static_cast<SHORT>(Position.x), static_cast<SHORT>(Position.y) };
-	// wAttributes is not filled: the conversion to 16 colours needs the palette, which is not ported yet. Use GetTextAttributes.
+	// wAttributes is not filled: the conversion to 16 colours needs the palette, i.e. a query to the terminal. Use GetTextAttributes.
 	return true;
 }
 
@@ -498,6 +509,14 @@ namespace console_detail
 		{
 			m_Colour = Color;
 		}
+
+#ifndef _WIN32
+		// The same object, but it has another descriptor now
+		void handle(HANDLE const Handle)
+		{
+			m_Handle = Handle;
+		}
+#endif
 
 protected:
 		int_type underflow() override
@@ -675,6 +694,13 @@ protected:
 				m_Buf.color(*Color);
 		}
 
+#ifndef _WIN32
+		void handle(HANDLE const Handle)
+		{
+			m_Buf.handle(Handle);
+		}
+#endif
+
 	private:
 		consolebuf m_Buf;
 		io::wstreambuf_override m_Override;
@@ -692,6 +718,13 @@ protected:
 			m_Log(std::wclog, std_handle::error, &ErrorColor)
 		{
 		}
+
+#ifndef _WIN32
+		void output_handle(HANDLE const Handle)
+		{
+			m_Out.handle(Handle);
+		}
+#endif
 
 	private:
 		static FarColor fg_color(int const NtColor)
@@ -871,6 +904,28 @@ protected:
 			}
 		}
 	}
+#else
+	static string query_vt(string_view const Command)
+	{
+		// All of the above is in os::terminal::device: the responses and the input are parsed together there,
+		// so the keys pressed at the same time are not lost, and there is a timeout.
+		if (auto Response = ::console.QueryTerminal(Command))
+		{
+			// The exceptions thrown while parsing it capture errno, and a stale one has nothing to do with them
+			errno = 0;
+			return std::move(*Response);
+		}
+
+		throw far_exception(L"QueryTerminal"sv);
+	}
+
+	// The errors are in errno, including those that were not system ones
+	static void set_query_error(std::exception const& e)
+	{
+		const auto Errno = error_state_ex(e).Errno;
+		errno = Errno? Errno : EPROTO;
+	}
+#endif
 
 	static std::optional<wchar_t> decrqm(string_view const Query)
 	{
@@ -883,7 +938,11 @@ protected:
 			const auto ResponseData = query_vt(concat(CSI, L'?', Query, L"$p"sv));
 			if (ResponseData.empty())
 			{
+#ifdef _WIN32
 				LOGWARNING(L"DECRQM {} query is not supported"sv, Query);
+#else
+				errno = ENOTSUP;
+#endif
 				return {};
 			}
 
@@ -901,7 +960,11 @@ protected:
 			switch (const auto Char = ResponseData[Prefix.size()])
 			{
 			case L'0':
+#ifdef _WIN32
 				LOGWARNING(L"DECRQM {} query is not supported"sv, Query);
+#else
+				errno = ENOTSUP;
+#endif
 				return {};
 
 			case L'1':
@@ -916,11 +979,14 @@ protected:
 		}
 		catch (std::exception const& e)
 		{
+#ifdef _WIN32
 			LOGERROR(L"{}"sv, e);
+#else
+			set_query_error(e);
+#endif
 			return {};
 		}
 	}
-#endif
 
 #ifndef _WIN32
 	struct console::screen_state
@@ -967,7 +1033,7 @@ protected:
 
 			// The size comes from the outside and can be up to 65535x65535, i.e. hundreds of gigabytes.
 			// This is several times more than an 8K display with a tiny font.
-			if (int64_t{ Size.x } * Size.y > 4 * 1024 * 1024)
+			if (!check_screen_size(Size))
 			{
 				errno = ERANGE;
 				return false;
@@ -1105,6 +1171,13 @@ protected:
 
 		return Window;
 	}
+#else
+	HWND console::GetWindow() const
+	{
+		// The window belongs to the terminal, which can be on another computer or have no windows at all.
+		// The same as in Windows if the console has no window.
+		return {};
+	}
 #endif
 
 	static void sanitize_console_size(point& Size)
@@ -1154,12 +1227,13 @@ protected:
 		}
 #endif
 
-		if (!Sanitize)
-			return true;
-
-		sanitize_console_size(Size);
-
+		if (Sanitize)
+			sanitize_console_size(Size);
+#ifdef _WIN32
 		return true;
+#else
+		return check_screen_size(Size);
+#endif
 	}
 
 #ifdef _WIN32
@@ -1260,6 +1334,37 @@ protected:
 		return true;
 	}
 
+#else
+	bool console::SetSize(point const Size) const
+	{
+		// The window and the buffer are the same thing
+		return SetScreenBufferSize(Size);
+	}
+
+	bool console::SetScreenBufferSize(point Size) const
+	{
+		sanitize_console_size(Size);
+
+		point CurrentSize;
+		if (!GetSize(CurrentSize, false))
+			return false;
+
+		if (CurrentSize == Size)
+			return true;
+
+		if (Size.x > std::numeric_limits<SHORT>::max() || Size.y > std::numeric_limits<SHORT>::max())
+		{
+			errno = ERANGE;
+			return false;
+		}
+
+		return check_screen_size(Size) && m_Terminal->resize(Size);
+	}
+
+	bool console::RequestMaximized(bool const Maximized) const
+	{
+		return m_Terminal->request_maximized(Maximized);
+	}
 #endif
 
 	bool console::GetWindowRect(rectangle& ConsoleWindow) const
@@ -1421,6 +1526,37 @@ protected:
 		}
 
 		return true;
+	}
+#else
+	// Whatever the locale is, we exchange only UTF-8 with the terminal, see os::terminal
+
+	static bool set_codepage(uintptr_t const Codepage)
+	{
+		if (Codepage == CP_UTF8)
+			return true;
+
+		errno = ENOTSUP;
+		return false;
+	}
+
+	uintptr_t console::GetInputCodepage() const
+	{
+		return CP_UTF8;
+	}
+
+	bool console::SetInputCodepage(uintptr_t const Codepage) const
+	{
+		return set_codepage(Codepage);
+	}
+
+	uintptr_t console::GetOutputCodepage() const
+	{
+		return CP_UTF8;
+	}
+
+	bool console::SetOutputCodepage(uintptr_t const Codepage) const
+	{
+		return set_codepage(Codepage);
 	}
 #endif
 
@@ -2718,8 +2854,9 @@ protected:
 
 			return true;
 		}
+#endif
 
-		static size_t GetPaletteVT_partial(std::array<COLORREF, 256>& Palette, size_t const Offset, size_t const Count)
+		static size_t GetPaletteVT_partial(std::array<COLORREF, 256>& Palette, size_t const Offset, size_t const Count, [[maybe_unused]] string* const Restore)
 		{
 			assert(Offset + Count <= Palette.size());
 
@@ -2748,13 +2885,22 @@ protected:
 				const auto ResponseData = query_vt(Request);
 				if (ResponseData.empty())
 				{
+#ifdef _WIN32
 					LOGWARNING(L"OSC 4 query is not supported"sv);
+#else
+					errno = ENOTSUP;
+#endif
 					return 0;
 				}
 
 				const auto make_exception = [&](source_location const& Location = source_location::current())
 				{
+#ifdef _WIN32
 					return far_exception(far::format(L"Incorrect response: {}"sv, ResponseData), false, Location);
+#else
+					errno = EPROTO;
+					return far_exception(L"Invalid OSC 4 response"sv, false, Location);
+#endif
 				};
 
 				string_view Response = ResponseData;
@@ -2778,6 +2924,7 @@ protected:
 					PaletteToken.remove_prefix(Prefix.size());
 					PaletteToken.remove_suffix(Suffix.size());
 
+#ifdef _WIN32
 					enum_tokens const Subtokens(PaletteToken, L";"sv);
 
 					auto SubIterator = Subtokens.cbegin();
@@ -2798,6 +2945,19 @@ protected:
 					auto& PaletteColor = Palette[NtIndex];
 
 					auto ColorStr = *SubIterator;
+#else
+					if (ColorsSet >= Count)
+						throw make_exception();
+
+					const auto NtIndex = Offset + ColorsSet;
+					const auto VtIndex = vt_color_index(static_cast<uint8_t>(NtIndex));
+					const auto Header = far::format(L"4;{};"sv, VtIndex);
+					if (!PaletteToken.starts_with(Header))
+						throw make_exception();
+
+					auto& PaletteColor = Palette[NtIndex];
+					auto ColorStr = PaletteToken.substr(Header.size());
+#endif
 					if (!ColorStr.starts_with(RGBPrefix))
 						throw make_exception();
 
@@ -2806,16 +2966,33 @@ protected:
 					if (ColorStr.size() != L"0000"sv.size() * 3 + 2)
 						throw make_exception();
 
+#ifndef _WIN32
+					if (ColorStr[4] != L'/' || ColorStr[9] != L'/')
+						throw make_exception();
+#endif
+
 					const auto color = [&](size_t const RGBOffset)
 					{
-						const auto Value = from_string<unsigned>(ColorStr.substr(RGBOffset * L"0000/"sv.size(), 4), {}, 16);
+						const auto Component = ColorStr.substr(RGBOffset * L"0000/"sv.size(), 4);
+#ifndef _WIN32
+						if (Component.find_first_not_of(L"0123456789abcdefABCDEF"sv) != string_view::npos)
+							throw make_exception();
+#endif
+						const auto Value = from_string<unsigned>(Component, {}, 16);
 						if (Value > 0xffff)
 							throw make_exception();
 
-						return Value / 0x0101;
+						return Value;
 					};
 
-					PaletteColor = RGB(color(0), color(1), color(2));
+					const auto R = color(0), G = color(1), B = color(2);
+					PaletteColor = RGB(R / 0x0101, G / 0x0101, B / 0x0101);
+#ifndef _WIN32
+					// COLORREF loses the low bits. Rebuild the restore command from
+					// the numbers, never replay the terminal response.
+					if (Restore)
+						far::format_to(*Restore, OSC(L"4;{};rgb:{:04x}/{:04x}/{:04x}"), VtIndex, R, G, B);
+#endif
 					++ColorsSet;
 				}
 
@@ -2823,21 +3000,27 @@ protected:
 			}
 			catch (std::exception const& e)
 			{
+#ifdef _WIN32
 				LOGERROR(L"{}"sv, e);
+#else
+				set_query_error(e);
+#endif
 				return 0;
 			}
 		}
 
-		static bool GetPaletteVT(std::array<COLORREF, 256>& Palette)
+		static bool GetPaletteVT(std::array<COLORREF, 256>& Palette, string* const Restore = nullptr)
 		{
+#ifdef _WIN32
 			LOGDEBUG(L"Reading VT palette - here be dragons"sv);
+#endif
 
 			static auto BatchSize = Palette.size();
 			static bool BatchSizeAdjusted = false;
 
 			for (size_t Offset = 0; Offset < Palette.size();)
 			{
-				const auto ColorsSet = GetPaletteVT_partial(Palette, Offset, std::min(BatchSize, Palette.size() - Offset));
+				const auto ColorsSet = GetPaletteVT_partial(Palette, Offset, std::min(BatchSize, Palette.size() - Offset), Restore);
 				if (ColorsSet == 0)
 					return false;
 
@@ -2847,7 +3030,9 @@ protected:
 				// Some terminals (e.g. wezterm/wezterm#6124) fail to return the whole response in one go,
 				// so we do multiple queries with increasing offsets.
 				// This is silly, but better than nothing.
+#ifdef _WIN32
 				LOGDEBUG(L"VT palette [{} - {}] read"sv, Offset, Offset + ColorsSet - 1);
+#endif
 
 				// Skip already read
 				Offset += ColorsSet;
@@ -2860,10 +3045,13 @@ protected:
 				}
 			}
 
+#ifdef _WIN32
 			LOGDEBUG(L"VT palette read successfuly"sv);
+#endif
 			return true;
 		}
 
+#ifdef _WIN32
 		static bool GetPaletteNT(std::array<COLORREF, 256>& Palette)
 		{
 			if (!os::imports.GetConsoleScreenBufferInfoEx)
@@ -2880,8 +3068,9 @@ protected:
 
 			return true;
 		}
+#endif
 
-		static bool SetPaletteVT(std::array<COLORREF, 256> const& Palette)
+		static string make_vt_palette(std::array<COLORREF, 256> const& Palette)
 		{
 			string Str;
 			Str.reserve(OSC(L"4;255;rgb:ff/ff/ff").size() * Palette.size() - 100 - 10);
@@ -2893,9 +3082,33 @@ protected:
 				far::format_to(Str, OSC(L"4;{};rgb:{:02x}/{:02x}/{:02x}"), vt_color_index(i), RGBA.r, RGBA.g, RGBA.b);
 			}
 
-			return ::console.Write(Str);
+			return Str;
 		}
 
+		static bool SetPaletteVT(std::array<COLORREF, 256> const& Palette)
+		{
+#ifdef _WIN32
+			return ::console.Write(make_vt_palette(Palette));
+#else
+			string RestoreStr;
+
+			if (!os::terminal::device::is_palette_changed())
+			{
+				// These are the colors of the user, and after us they must be the same.
+				// If we do not know them, we cannot return them back, so better leave them alone.
+				std::array<COLORREF, 256> OriginalPalette;
+				if (!GetPaletteVT(OriginalPalette, &RestoreStr))
+					return false;
+
+				if (OriginalPalette == Palette)
+					return true;
+			}
+
+			return os::terminal::device::set_palette(make_vt_palette(Palette), RestoreStr);
+#endif
+		}
+
+#ifdef _WIN32
 		static bool SetPaletteNT(std::array<COLORREF, 256> const& Palette)
 		{
 			if (!os::imports.GetConsoleScreenBufferInfoEx)
@@ -3287,6 +3500,46 @@ protected:
 			return 0;
 		}
 	}
+
+	bool console::RestoreInputMode(DWORD Mode) const
+	{
+		return m_Terminal->restore_input_mode(Mode);
+	}
+
+	bool console::OpenInput()
+	{
+		int Original;
+		if (!os::terminal::open_terminal(STDIN_FILENO, Original))
+			return false;
+
+		m_OriginalInputHandle = os::terminal::to_handle(Original);
+		return true;
+	}
+
+	bool console::OpenOutput()
+	{
+		// It belongs to the old one
+		std::wcout.flush();
+		m_OutputStream.flush();
+
+		int Original;
+		if (!os::terminal::open_terminal(STDOUT_FILENO, Original))
+			return false;
+
+		const auto OriginalHandle = os::terminal::to_handle(Original);
+		static_cast<consolebuf&>(*m_StreamBuf).handle(OriginalHandle);
+		m_StreamBuffersOverrider->output_handle(OriginalHandle);
+		return true;
+	}
+
+	std::optional<string> console::QueryTerminal(string_view const Command) const
+	{
+		string Response;
+		if (!m_Terminal->query(Command, Response))
+			return {};
+
+		return Response;
+	}
 #endif
 
 #ifdef _WIN32
@@ -3476,12 +3729,30 @@ protected:
 		m_ActiveConsoleScreenBuffer = ConsoleOutput;
 		return true;
 	}
+#else
+	bool console::SetActiveScreenBuffer(HANDLE const ConsoleOutput)
+	{
+		// Terminals have only the current screen, and it is active by definition
+		if (DWORD Mode; !GetMode(ConsoleOutput, Mode))
+			return false;
+
+		if (ConsoleOutput != GetOutputHandle())
+		{
+			errno = ENOTSUP;
+			return false;
+		}
+
+		m_ActiveConsoleScreenBuffer = ConsoleOutput;
+		return true;
+	}
+#endif
 
 	HANDLE console::GetActiveScreenBuffer() const
 	{
 		return m_ActiveConsoleScreenBuffer;
 	}
 
+#ifdef _WIN32
 	bool console::ClearExtraRegions(const FarColor& Color, int Mode) const
 	{
 		if (const auto ClearExtraRegionsExternal = get_external(&external_console::ModuleImports::pClearExtraRegions))
@@ -3868,6 +4139,28 @@ protected:
 	{
 		// There is no screen to forget, see above
 	}
+
+	bool console::GetPalette(std::array<COLORREF, 256>& Palette) const
+	{
+		if (!IsVtActive())
+		{
+			errno = ENOTSUP;
+			return false;
+		}
+
+		return implementation::GetPaletteVT(Palette);
+	}
+
+	bool console::SetPalette(std::array<COLORREF, 256> const& Palette) const
+	{
+		if (!IsVtActive())
+		{
+			errno = ENOTSUP;
+			return false;
+		}
+
+		return implementation::SetPaletteVT(Palette);
+	}
 #else
 	size_t console::GetWidthPreciseExpensive(string_view const Str)
 	{
@@ -4117,7 +4410,6 @@ protected:
 #endif
 	}
 
-#ifdef _WIN32
 	std::optional<bool> console::is_grapheme_clusters_on() const
 	{
 		const auto Response = decrqm(L"2027"sv);
@@ -4138,8 +4430,6 @@ protected:
 			std::unreachable();
 		}
 	}
-
-#endif
 
 	bool console::GetCursorRealPosition(point& Position) const
 	{

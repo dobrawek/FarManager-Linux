@@ -40,10 +40,12 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // Internal:
 #include "config.hpp"
+#include "global.hpp"
+#ifdef _WIN32
 #include "console.hpp"
 #include "configdb.hpp"
-#include "global.hpp"
 #include "log.hpp"
+#endif
 
 // Platform:
 
@@ -54,7 +56,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 //----------------------------------------------------------------------------
 
-// Not ported yet: this is only about the layouts to switch, and a terminal can neither report nor switch them
+// Only Windows provides layout handles and a way to switch them.
 #ifdef _WIN32
 void xlat_initialize()
 {
@@ -88,12 +90,46 @@ void xlat_initialize()
 }
 #endif
 
+static void convert_text(std::span<wchar_t> Data, const std::array<string_view, 2>& Tables, const std::array<string_view, 3>& Rules, string_view NamedRules)
+{
+	// Use the last matched table, or the third set of rules before any match.
+	size_t Language = 2;
+	const auto Length = std::min(Tables[0].size(), Tables[1].size());
+	for (auto& Char: Data)
+	{
+		bool Matched = false;
+		for (size_t i = 0; i != Length; ++i)
+		{
+			if (Char == Tables[1][i])
+				Language = 1;
+			else if (Char == Tables[0][i])
+				Language = 0;
+			else
+				continue;
+
+			Char = Tables[1 - Language][i];
+			Matched = true;
+			break;
+		}
+
+		if (Matched)
+			continue;
+
+		const auto Pairs = NamedRules.empty()? Rules[Language] : NamedRules;
+		for (size_t i = 0; i + 1 < Pairs.size(); i += 2)
+		{
+			if (Char == Pairs[i])
+			{
+				Char = Pairs[i + 1];
+				break;
+			}
+		}
+	}
+}
+
 void Xlat(std::span<wchar_t> const Data, unsigned long long const Flags)
 {
 	const auto& XLat = Global->Opt->XLat;
-
-	int CurLang=2; // unknown
-	size_t LangCount[2]{};
 
 	if (Data.empty())
 		return;
@@ -101,10 +137,8 @@ void Xlat(std::span<wchar_t> const Data, unsigned long long const Flags)
 	if (XLat.Table[0].empty() || XLat.Table[1].empty())
 		return;
 
-	const auto MinLenTable = std::min(XLat.Table[0].size(), XLat.Table[1].size());
-	bool ProcessLayoutName=false;
-	StringOption RulesNamed;
-
+	string RulesNamed;
+#ifdef _WIN32
 	if ((Flags & XLAT_USEKEYBLAYOUTNAME))
 	{
 		/*
@@ -135,84 +169,18 @@ void Xlat(std::span<wchar_t> const Data, unsigned long long const Flags)
 		      снова конвертим и...
 		*/
 
-#ifdef _WIN32
 		if (const auto Hkl = console.GetKeyboardLayout())
 		{
 			RulesNamed = ConfigProvider().GeneralCfg()->GetValue<string>(L"XLat"sv, far::format(L"{:08X}"sv, static_cast<int32_t>(std::bit_cast<intptr_t>(Hkl))));
-			if (!RulesNamed.empty())
-				ProcessLayoutName = true;
 		}
+	}
+#else
+	// A terminal cannot report the layout or switch it.
+	(void)Flags;
 #endif
-	}
 
-	// цикл по всей строке
-	for (auto& Chr: Data)
-	{
-		const auto ChrOld = Chr;
-		int IsChange=0;
-
-		// цикл по просмотру Chr в таблицах
-		// <=MinLenTable так как длина настоящая а начальный индекс 1
-		for (size_t i=0; i <= MinLenTable; i++)
-		{
-			// символ из латиницы?
-			if (Chr == XLat.Table[1][i])
-			{
-				Chr=XLat.Table[0][i];
-				IsChange=1;
-				CurLang=1; // pred - english
-				LangCount[1]++;
-				break;
-			}
-			// символ из русской?
-			else if (Chr == XLat.Table[0][i])
-			{
-				Chr=XLat.Table[1][i];
-				CurLang=0; // pred - russian
-				LangCount[0]++;
-				IsChange=1;
-				break;
-			}
-		}
-
-		if (!IsChange) // особые случаи...
-		{
-			if (ProcessLayoutName)
-			{
-				for (size_t i=0; i < RulesNamed.size(); i+=2)
-				{
-					if (Chr == RulesNamed[i])
-					{
-						Chr=RulesNamed[i+1];
-						break;
-					}
-				}
-			}
-			else
-			{
-				const auto PreLang=CurLang;
-
-				if (LangCount[0] > LangCount[1])
-					CurLang=0;
-				else if (LangCount[0] < LangCount[1])
-					CurLang=1;
-				else
-					CurLang=2;
-
-				if (PreLang != CurLang)
-					CurLang=PreLang;
-
-				for (size_t i=0; i < XLat.Rules[CurLang].size(); i+=2)
-				{
-					if (ChrOld == XLat.Rules[CurLang][i])
-					{
-						Chr=XLat.Rules[CurLang][i+1];
-						break;
-					}
-				}
-			}
-		}
-	}
+	convert_text(Data, { XLat.Table[0].Get(), XLat.Table[1].Get() },
+		{ XLat.Rules[0].Get(), XLat.Rules[1].Get(), XLat.Rules[2].Get() }, RulesNamed);
 
 #ifdef _WIN32
 	// переключаем раскладку клавиатуры?
@@ -249,3 +217,33 @@ void xlat_observe_tables(function_ref<void(wchar_t, wchar_t)> const Observer)
 		Observer(Local, English);
 	}
 }
+
+#ifdef ENABLE_TESTS
+
+#include "testing.hpp"
+
+TEST_CASE("xlat.tables")
+{
+	const std::array Tables{ L"ąćż"sv, L"acz"sv };
+	const std::array Rules{ L".!"sv, L".?"sv, L".:"sv };
+
+	auto Text = L".a.c.ż.ą."s;
+	convert_text(Text, Tables, Rules, {});
+	REQUIRE(Text == L":ą?ć?z!a!");
+
+	Text = L".a.ż."s;
+	convert_text(Text, Tables, Rules, L".;"sv);
+	REQUIRE(Text == L";ą;z;");
+}
+
+TEST_CASE("xlat.incomplete_pairs")
+{
+	auto Text = L"a.b.ć.ż"s;
+	convert_text(Text, { L"ąćż"sv, L"ab"sv }, { L"."sv, L"."sv, {} }, {});
+	REQUIRE(Text == L"ą.ć.b.ż");
+
+	Text = L"ąa"s;
+	convert_text(Text, { L"ą"sv, L"aa"sv }, {}, {});
+	REQUIRE(Text == L"aą");
+}
+#endif

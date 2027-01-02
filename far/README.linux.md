@@ -6,7 +6,7 @@
 from `SRCS` in `makefile_gcc` with the native GCC, file by file, to drive the port.
 It does not link Far. The Windows build is not affected.
 
-Requirements: x86_64 Linux, glibc with `statx`, `renameat2` and `fchmodat` without following links, mounted `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config, libsystemd, libelf (elfutils), GTK 3 with X11 support and libX11 1.7+ with their development files (e.g. `libsystemd-dev`, `libelf-dev`, `libgtk-3-dev`, `libx11-dev`). The tests also need `xvfb-run` (e.g. `xvfb`, `xauth`), but not a graphical session.
+Requirements: x86_64 Linux, glibc with `statx`, `renameat2` and `fchmodat` without following links, mounted `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config, libsystemd, libelf (elfutils), ICU (icu-i18n), GTK 3 with X11 support and libX11 1.7+ with their development files (e.g. `libsystemd-dev`, `libelf-dev`, `libicu-dev`, `libgtk-3-dev`, `libx11-dev`). The tests also need `xvfb-run` (e.g. `xvfb`, `xauth`), but not a graphical session.
 
 Tested only with glibc 2.43 and GCC 15.2.0: compilation of the ported units and their unit tests, not Far itself. The minimum glibc version is not known, other C libraries have not been tested.
 
@@ -132,7 +132,12 @@ Terminal (`console`, `platform.terminal`) on Linux:
 - Terminals do not expose the keyboard layout: virtual key codes are from the US one, and characters that are not there, e.g. Alt+ą, have the code 0 and the right `UnicodeChar`. Combinations with Win are ignored.
 - Control characters in titles are replaced, directories (`OSC 7`) are percent-encoded, so neither can inject a sequence.
 - The tests use real pseudoterminals, but not real terminal emulators: the output is checked by a minimal one in `platform.terminal.cpp`. The original `console.vt_*` tests run too. `ScreenBuf` is tested without `Flush`, which needs the macros and the window manager and cannot be linked yet.
-- Not ported, linker errors: the palette, window size changes, scrolling, `unstash_output`, aliases, code pages, keyboard layouts, `SetControlHandler`, grapheme cluster detection. `wAttributes` in `get_console_screen_buffer_info` is always 0, because it needs the palette: use `GetTextAttributes`.
+- `SetPalette` changes the colours only if the terminal tells the current ones first (`OSC 4`), because they are restored on leave, suspend and fatal signals. Otherwise it fails and changes nothing. `TERM=linux` and `TERM=dumb` are `ENOTSUP`.
+- The palette and grapheme cluster (mode 2027) queries wait for 1 second. After one timeout there are no more of them until the next enter. An unknown state of grapheme clusters is considered off.
+- `SetSize` and `SetScreenBufferSize` are the same: they ask the terminal to change its window, at least 20x10. Many terminals ignore that, and it is `ENOTSUP` if the size is not the requested one in 500 ms. Maximizing is only a request too, its result is unknown.
+- Code pages: only UTF-8, others are `ENOTSUP`. There is one screen buffer, `SetActiveScreenBuffer` accepts only the current output. `GetWindow` is always null: the window and its icon belong to the terminal.
+- `OpenInput` and `OpenOutput` replace redirected standard input and output with `/dev/tty`, the original ones remain available. Redirected stderr is left as is.
+- Not ported, linker errors: scrolling, `unstash_output`, aliases, keyboard layouts, `SetControlHandler`, `SetWindowRect`. `wAttributes` in `get_console_screen_buffer_info` is always 0, because it needs a query to the terminal: use `GetTextAttributes`.
 
 Clipboard (`clipboard`, `platform.clipboard`) on Linux:
 - The system clipboard is the `CLIPBOARD` selection of the X server, accessed through GTK 3 in a separate thread. The thread starts with the first use of the clipboard. The middle button selection (`PRIMARY`) is not used.
@@ -151,13 +156,19 @@ Clipboard (`clipboard`, `platform.clipboard`) on Linux:
 
 Keyboard (`keyboard`) on Linux:
 - Key calculations and conversions are the original ones: `InputRecordToKey`, `KeyToInputRecord`, `TranslateKeyToVK`, `FarKeyToInputRecord`, `KeyNameToKey`, `KeyToText`, `KeyToKeyLayout`.
+- `Xlat` converts characters in both directions using `XLat.Table1` and `XLat.Table2` and applies `XLat.Rules1`–`XLat.Rules3`. The terminal cannot report or switch the current keyboard layout, so Far ignores `XLat.Layouts` and layout-specific rules.
 - `GetInputRecord` waits for the console and the event of `main_loop_process_messages` at the same time, without polling. The event can be set from any thread, before or during the wait, including in the middle of a sequence. Several signals before the wait are one. If there is also input, it is first, and the event remains. Only one thread should read the input.
 - `GetInputRecord`, `PeekInputRecord` and `WaitKey` compile, but cannot be linked yet: they need the macros, plugins and window manager. The tests cover what they use: the wait and the calculations.
 - If the terminal is gone and `SIGHUP` is ignored (otherwise it ends the process), Far is told to exit as if its window was closed in Windows. Whatever is still waiting for a key gets Esc, at most 5 times per second. This part is not tested.
 - A character above U+FFFF, e.g. an emoji, has no key code: the key is `KEY_NONE`, and the character is only in the `INPUT_RECORD`. So it cannot be typed yet.
 - The layout is always US: no national layouts, dead keys or AltGr detection. Alt+ą is `KEY_ALT` + U+0105, not Alt+A. `KeyToKeyLayout` finds the US equivalent only if it is in the XLat tables.
 - Terminals do not expose system settings, so these are the defaults: the wheel scrolls 3 lines or characters, the repeat is 500 ms and about 16 per second.
-- `interf` is ported only as much as it is needed to compile it and link `UpdateScreenSize`, its tests are not linked. `InitConsole`, `CloseConsole`, icons, full screen mode and Ctrl+Break are linker errors. So are `SetFLockState` (the lock keys) and `xlat_initialize`. `Xlat` converts the text, but does not switch the layout.
+- `InitConsole`, `CloseConsole` and `SetVideoMode` of `interf` are ported, but only compiled: they need the window manager and `log` (`logging::show`), so neither they nor the tests of `interf` can be linked yet. The tests cover the `console` functions they call.
+  - `InitConsole` fails with a message if there is no terminal, it does not support control sequences or its size or mode is not available.
+  - Ctrl+C is an ordinary key, there is no Ctrl+Break. Signals restore the terminal and end the process immediately, without the usual exit of Far.
+  - The initial title is unknown, the terminal restores it itself if it can. Icons cannot be changed, so `consoleicons` and the options `Interface.SetIcon`, `IconIndex` and `SetAdminIcon` are Windows only. `IsConsoleFullscreen` is always false: it is about the hardware text mode.
+  - Alt+F9 asks the terminal to maximize or restore the window, or to switch between 80x25 and 80x50 if the `AltF9` option is off.
+- `SetFLockState` (the lock keys) is a linker error. `xlat_initialize` is Windows only: it loads keyboard layouts.
 
 Text, time and waiting on Linux:
 - Case conversion and character classes use the `C.UTF-8` locale, whatever the user has. If there is none, the locale of the user, then only ASCII. The results can differ from Windows for rare characters.
@@ -172,7 +183,7 @@ Text, time and waiting on Linux:
   - Unlike in Windows, a thread that ends without unlocking does not release the mutex until the process ends or all the instances with this name are destroyed. Do not use the instances created before `fork` in the child.
   - It is not a `handle`: `wait`, `is_signaled`, `wait_any` and `wait_all` with a mutex, alone or together with anything else, are compilation errors. Far does not use them.
 - `os::shared_mutex` is `std::shared_mutex`: within one process, not recursive.
-- Not ported, linker errors: timers, linguistic and invariant sorting, fuzzy search, the locale of the user. Named events fail with `ENOTSUP`.
+- Not ported, linker errors: timers, fuzzy search, the locale of the user. Named events fail with `ENOTSUP`.
 
 Regular expressions (`RegExp`) on Linux:
 - This is the original engine, and its original tests run too. In the tests `exception.cpp` is compiled without logging and stack traces (`EXCEPTION_NO_LOG_AND_TRACER`), because `log` and `tracer` are not ported. Far itself never uses this mode.
@@ -183,7 +194,8 @@ Regular expressions (`RegExp`) on Linux:
 - Classes use the same 8 KB bitset as in Windows, characters above U+FFFF are a sorted list of ranges. The first character optimization does not skip them.
 
 User interface and settings on Linux:
-- Dialogs, menus, edit controls, filters, highlighting, history, macros, the plugin manager and the databases compile, but most of `interf` and the units they need are not ported yet, so none of them can be run.
+- Dialogs, menus, edit controls, filters, highlighting, history, macros, the plugin manager and the databases compile, but some of the units they need are not ported yet, so none of them can be run.
+- For dialog lists and macro results, `os::memory::is_pointer` rejects small integers and checks whether the address lies in a readable mapping in `/proc/self/maps`. It returns false if the map is unavailable. The caller still needs a live object of the expected type.
 - The tests cover the edit controls, `use_forward_slashes`, `open_stream`, `copy_file` and the hotkey reservation in menus. `configdb`, `fnparse`, `hilight`, `map_file`, `plugins` and `sqlitedb` are only compiled: their tests cannot be linked until `log` and others are ported.
 - The double click time is 500 ms, the default one in Windows: terminals do not expose it.
 - Key codes have only 16 bits for a character, so characters above U+FFFF cannot be keys yet. In the highlighting settings they are stored in `Mark`, and the legacy `MarkChar` is 0.
@@ -193,7 +205,7 @@ User interface and settings on Linux:
   - `System.Executor`: `~` is `%HOME%`, `Comspec` is `%SHELL%`, `ComspecArguments` is `-c {0}`. `execute` is not ported, so nothing uses the last two yet. It has to pass `{0}` as one separate argument.
   - `System.QuotedSymbols` also has `$*?|<>#~"\`, tab and newline. Names are still only enclosed in `"`, which does not disable `$`, `` ` ``, `"` and `\` in the shell.
   - The `exec` mask group is `*.sh,*.run,*.appimage`. The executable permission is not considered.
-  - `System.Sort.DigitsAsNumbers` is on, as in Windows 7+. The sorting itself (`adjust_comparer`) is still a linker error.
+  - `System.Sort.DigitsAsNumbers` is on, as in Windows 7+.
   - There are no `Panel.Info.InfoComputerNameFormat` and `InfoUserNameFormat`: these are Windows name formats.
 - The global settings (`GetFarIniString`, `GetFarIniInt`) are in `<path of the executable>.ini`, see `Far.exe.example.ini`. Names ignore the case, the first section and the first key win, `;` starts a comment only at the beginning of a line. The file is UTF-8, or UTF-16LE with the BOM. If it cannot be read, the defaults are used silently. The reader (`os::GetPrivateProfileString`, `os::GetPrivateProfileInt`) is tested.
 
@@ -241,3 +253,13 @@ Startup (`main.cpp`) on Linux:
 - The original message queue wakes the input loop. Changes to `/proc/self/mountinfo` request a fresh mount list. The listener also watches `/etc/localtime` and `/etc/locale.conf` with inotify to invalidate Far’s locale cache. The process keeps its current locale and inherited environment.
 - Power notifications depend on kernel `power_supply` events while a subscriber is active. There is no periodic battery check. If a container blocks a source, the other sources still work.
 - `FileSystemWatcher` uses inotify for one directory and its immediate entries. It groups ordinary changes into at most one refresh request per second. Moving or removing the directory, unmounting it or overflowing the queue invalidates the watch and requests a refresh immediately. On refresh, `restart_if_needed()` retries the original path.
+
+
+Sorting (`string_sort`) on Linux:
+- Ordinal order compares character values. Invariant order uses ICU `root` and puts uppercase letters before lowercase letters. Linguistic order uses `LC_ALL`, `LC_COLLATE` or `LANG`, in that order. For Polish collation, set e.g. `LC_COLLATE=pl_PL.UTF-8` with `LC_ALL` unset.
+- By default linguistic order ignores case and compares digit runs as numbers. For equal numbers more leading zeroes sort first. ICU splits runs longer than 254 significant digits into chunks. In linguistic order names with invalid UTF-8 bytes follow valid names and use ordinal comparison with the selected options.
+
+### Terminal progress and notifications
+
+- Far sends `OSC 9;4` for progress, pause, error and indeterminate states. A terminal that supports this sequence decides how to display it. Far skips progress on the Linux virtual console (`TERM=linux`).
+- `taskbar::flash()` sends the terminal bell (`BEL`). The terminal decides whether to flash, ring or stay silent, including when focused. Neither progress nor the bell is sent to redirected output or with `TERM=dumb`.

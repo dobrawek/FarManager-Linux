@@ -58,6 +58,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #ifdef _WIN32
 #include "log.hpp"
 #include "exception_handler.hpp"
+#else
+#include "exception.hpp"
 #endif
 
 // Platform:
@@ -77,6 +79,14 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 //----------------------------------------------------------------------------
 
 // In POSIX what is under _WIN32 only is not ported yet. Any attempt to use it is a linker error.
+
+#ifndef _WIN32
+// Not ported yet, so it is a linker error too. log.hpp would also initialize the logger in everything that is linked with this file.
+namespace logging
+{
+	void show();
+}
+#endif
 
 #ifdef _WIN32
 static HICON load_icon(int IconId, bool Big)
@@ -143,12 +153,12 @@ void consoleicons::restore_icon()
 	Restore(m_Large);
 	Restore(m_Small);
 }
-#endif
 
 size_t consoleicons::size() const
 {
 	return FAR_ICON_COUNT;
 }
+#endif
 
 static int CurX,CurY;
 static FarColor CurColor;
@@ -244,9 +254,12 @@ static BOOL WINAPI CtrlHandler(DWORD CtrlType)
 		return FALSE;
 	});
 }
+#endif
 
 static bool ConsoleGlobalKeysHook(const Manager::Key& key)
 {
+	// The scrollback belongs to the terminal and has its own keys there
+#ifdef _WIN32
 	// Удалить после появления макрофункции Scroll
 	if (Global->Opt->WindowMode && Global->WindowManager->IsPanelsActive())
 	{
@@ -319,6 +332,7 @@ static bool ConsoleGlobalKeysHook(const Manager::Key& key)
 			return true;
 		}
 	}
+#endif
 
 	switch (key())
 	{
@@ -331,6 +345,14 @@ static bool ConsoleGlobalKeysHook(const Manager::Key& key)
 	return false;
 }
 
+#ifndef _WIN32
+[[noreturn]]
+static void throw_terminal_error(string_view const Message, int const Errno)
+{
+	throw far_known_exception(far::format(L"{}: {}"sv, Message, os::format_errno(Errno)));
+}
+#endif
+
 void InitConsole()
 {
 	if (static bool FirstInit = true; FirstInit)
@@ -339,6 +361,21 @@ void InitConsole()
 		FirstInit = false;
 	}
 
+#ifndef _WIN32
+	// Nothing has been changed yet, so it is the right moment to give up if there is nowhere to draw.
+	// The standard error stays as is: if it is redirected, that is for a reason.
+	if (DWORD Mode; !console.GetMode(console.GetInputHandle(), Mode) && !console.OpenInput())
+		throw_terminal_error(L"Cannot open the terminal"sv, errno);
+
+	if (DWORD Mode; !console.GetMode(console.GetOutputHandle(), Mode) && !console.OpenOutput())
+		throw_terminal_error(L"Cannot open the terminal"sv, errno);
+
+	if (!console.IsVtActive())
+		throw_terminal_error(L"The terminal does not support control sequences, see TERM"sv, ENOTSUP);
+
+	// Ctrl+C is an ordinary key, there is no Ctrl+Break, and the signals are handled in os::terminal,
+	// so there is no SetControlHandler here. Unlike CTRL_CLOSE_EVENT, they restore the terminal and end the process immediately.
+#else
 	if (DWORD Mode; !console.GetMode(console.GetInputHandle(), Mode))
 	{
 		static os::handle ConIn;
@@ -359,6 +396,7 @@ void InitConsole()
 	}
 
 	console.SetControlHandler(CtrlHandler, true);
+#endif
 
 	console_mode Mode;
 	console.GetMode(console.GetInputHandle(), Mode.Input);
@@ -366,9 +404,18 @@ void InitConsole()
 	console.GetMode(console.GetErrorHandle(), Mode.Error);
 	InitialConsoleMode = Mode;
 
+#ifdef _WIN32 // POSIX terminals do not tell it for security reasons. They save and restore it themselves, see os::terminal.
 	Global->strInitTitle = console.GetPhysicalTitle();
+#endif
 	console.GetCursorInfo(InitialCursorInfo);
 
+#ifndef _WIN32
+	// The window and the buffer are always the same, and the terminal does not tell if it is maximized
+	if (!console.GetSize(InitSize))
+		throw_terminal_error(L"Cannot get the terminal size"sv, errno);
+
+	SaveNonMaximisedBufferSize(InitSize);
+#else
 	rectangle WindowRect;
 	console.GetWindowRect(WindowRect);
 	console.GetSize(InitSize);
@@ -398,13 +445,23 @@ void InitConsole()
 			SaveNonMaximisedBufferSize(CurrentSize);
 		}
 	}
+#endif
 
 	SetFarConsoleMode();
+
+#ifndef _WIN32
+	// Otherwise we would wait for Enter after each key and draw nothing
+	if (DWORD Mode; !console.GetMode(console.GetInputHandle(), Mode) || Mode & ENABLE_LINE_INPUT || !(Mode & ENABLE_WINDOW_INPUT))
+		throw_terminal_error(L"Cannot set the terminal mode"sv, errno);
+#endif
+
 	SetPalette();
 
 	UpdateScreenSize();
 
+#ifdef _WIN32
 	consoleicons::instance().update_icon();
+#endif
 }
 
 void CloseConsole()
@@ -422,13 +479,17 @@ void CloseConsole()
 		ChangeConsoleMode(console.GetErrorHandle(), InitialConsoleMode->Error);
 	}
 
+#ifdef _WIN32
+	// In POSIX the terminal has already done it
 	console.SetTitle(Global->strInitTitle);
+#endif
 
 	ClearKeyQueue();
+#ifdef _WIN32
 	consoleicons::instance().restore_icon();
 	CancelIoInProgress().close();
-}
 #endif
+}
 
 
 void SetFarConsoleMode(bool SetsActiveBuffer)
@@ -502,6 +563,11 @@ void SetFarConsoleMode(bool SetsActiveBuffer)
 
 bool ChangeConsoleMode(HANDLE ConsoleHandle, DWORD Mode)
 {
+#ifndef _WIN32
+	// Leaving the alternate screen is independent of the original ICANON flag.
+	if (InitialConsoleMode && ConsoleHandle == console.GetInputHandle() && Mode == InitialConsoleMode->Input)
+		return console.RestoreInputMode(Mode);
+#endif
 	DWORD CurrentConsoleMode;
 	if (console.GetMode(ConsoleHandle, CurrentConsoleMode) && CurrentConsoleMode == Mode)
 		return true;
@@ -533,16 +599,30 @@ void FlushInputBuffer()
 	IntKeyState.MouseEventFlags=0;
 }
 
-#ifdef _WIN32
 void SetVideoMode()
 {
 	if (!IsConsoleFullscreen() && Global->Opt->AltF9) // hardware full-screen check
 	{
+#ifndef _WIN32
+		// There is no IsZoomed. If the size has changed since we asked to maximize the window, it is probably maximized.
+		static std::optional<point> SizeBefore;
+
+		point Size;
+		if (!console.GetSize(Size, false))
+			return;
+
+		const auto Maximize = !SizeBefore || *SizeBefore == Size;
+
+		// The rest is the same as if the user did it: if the terminal agrees, there will be an event
+		if (console.RequestMaximized(Maximize))
+			SizeBefore = Maximize? std::optional(Size) : std::nullopt;
+#else
 		DWORD dmode = 0;
 		if (IsWindows10OrGreater() && console.GetDisplayMode(dmode) && (dmode & CONSOLE_FULLSCREEN) != 0)
 			return; // ignore Alt-F9 in Win10 full-screen mode
 
 		ChangeVideoMode(!IsZoomed(console.GetWindow()));
+#endif
 	}
 	else
 	{
@@ -550,6 +630,7 @@ void SetVideoMode()
 	}
 }
 
+#ifdef _WIN32
 void ChangeVideoMode(bool Maximize)
 {
 	point coordScreen;
@@ -584,6 +665,10 @@ void ChangeVideoMode(bool Maximize)
 
 void ChangeVideoMode(int NumLines,int NumColumns)
 {
+#ifndef _WIN32
+	// The window and the buffer are the same thing. If the terminal refuses, the size stays as it was.
+	(void)console.SetSize({ NumColumns, NumLines });
+#else
 	const short xSize = NumColumns, ySize = NumLines;
 
 	point Size;
@@ -624,6 +709,7 @@ void ChangeVideoMode(int NumLines,int NumColumns)
 	{
 		console.SetSize(coordScreen);
 	}
+#endif
 
 	UpdateScreenSize();
 	GenerateWINDOW_BUFFER_SIZE_EVENT();
@@ -1808,17 +1894,20 @@ size_t HiFindRealPos(string_view const Str, size_t const Pos)
 	});
 }
 
-#ifdef _WIN32
 bool IsConsoleFullscreen()
 {
+#ifndef _WIN32
+	// It is about the hardware text mode, not about a large window. It does not exist here, the same as in 64-bit Windows.
+	return false;
+#else
 	static const auto Supported = console.IsFullscreenSupported();
 	if (!Supported)
 		return false;
 
 	DWORD ModeFlags=0;
 	return console.GetDisplayMode(ModeFlags) && ModeFlags & CONSOLE_FULLSCREEN_HARDWARE;
-}
 #endif
+}
 
 void fix_coordinates(rectangle& Where)
 {
@@ -1830,6 +1919,7 @@ void fix_coordinates(rectangle& Where)
 
 void AdjustConsoleScreenBufferSize()
 {
+#ifdef _WIN32 // In POSIX there is no separate buffer to adjust, and the size of the window is up to the user
 	if (!Global->Opt->WindowMode)
 		return;
 
@@ -1856,6 +1946,7 @@ void AdjustConsoleScreenBufferSize()
 	}
 
 	console.SetScreenBufferSize(Size);
+#endif
 }
 
 void SetPalette()

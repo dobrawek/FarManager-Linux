@@ -153,6 +153,19 @@ namespace console_detail
 		// 1: the event is signaled, it is reset if it is an automatic one.
 		// Empty: timeout.
 		std::optional<size_t> WaitForInput(HANDLE Event, std::optional<std::chrono::milliseconds> Timeout) const;
+
+		// The same as os::OpenConsoleInputBuffer and os::OpenConsoleActiveScreenBuffer with SetStdHandle:
+		// if the standard input or output is redirected, replace it with the terminal.
+		// The original ones are still used by GetOriginalInputHandle and the standard streams.
+		bool OpenInput();
+		bool RestoreInputMode(DWORD Mode) const;
+		bool OpenOutput();
+
+		// Empty if it is not supported, see os::terminal::device::query
+		std::optional<string> QueryTerminal(string_view Command) const;
+
+		// Terminals do not tell if the window is maximized and if they are going to do anything at all
+		bool RequestMaximized(bool Maximized) const;
 #endif
 
 		bool GetAlias(string_view Name, string& Value, string_view ExeName) const;

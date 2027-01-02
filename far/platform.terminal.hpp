@@ -41,6 +41,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // Common:
 #include "common/2d/point.hpp"
+#include "common/function_ref.hpp"
 
 // External:
 #include <deque>
@@ -64,6 +65,10 @@ namespace os::terminal
 	// A non-blocking eventfd. Never 0, 1 or 2, even if they are free. Returns -1 on failure.
 	[[nodiscard]]
 	int make_event();
+
+	// Replaces a standard descriptor with the terminal of the process, e.g. if it is redirected.
+	// What was there before is still available as Original, -1 if it was closed. If it fails, nothing changes.
+	bool open_terminal(int Descriptor, int& Original);
 
 	// Terminals do not expose the keyboard layout, so the input is decoded with the US one.
 	// These are for the code that needs the same mapping. 0 means that there is no such key or character.
@@ -118,6 +123,12 @@ namespace os::terminal
 		[[nodiscard]]
 		std::optional<point> take_cursor_report();
 
+		// OSC strings and DECRPM, one after another, up to the response to DA. Recognized only if expected.
+		// BEL at the end of a string is replaced with ST.
+		void expect_reports();
+		[[nodiscard]]
+		std::optional<std::string> take_reports();
+
 		std::deque<INPUT_RECORD> Records;
 
 	private:
@@ -148,6 +159,9 @@ namespace os::terminal
 		bool m_ReleasesReported{};
 		bool m_CursorReportExpected{};
 		std::optional<point> m_CursorReport;
+		bool m_ReportsExpected{};
+		std::string m_PartialReports;
+		std::optional<std::string> m_Reports;
 		char m_EraseCharacter{ '\x7F' };
 
 		bool m_LeftCtrl{}, m_RightCtrl{}, m_LeftAlt{}, m_RightAlt{};
@@ -182,6 +196,7 @@ namespace os::terminal
 		// It also switches to the alternate screen, so whatever was in the terminal before us stays there.
 		// With the mode that was there initially everything is restored exactly as it was.
 		bool set_input_mode(DWORD Mode);
+		bool restore_input_mode(DWORD Mode);
 
 		[[nodiscard]]
 		bool get_output_mode(int Descriptor, DWORD& Mode) const;
@@ -201,6 +216,23 @@ namespace os::terminal
 		// Asks the terminal. The input that comes before the answer is not lost.
 		[[nodiscard]]
 		bool query_cursor(point& Position);
+
+		// The same for anything that is answered with OSC or DECRPM.
+		// An empty response means that the terminal is alive, but does not support the query.
+		[[nodiscard]]
+		bool query(string_view Command, string& Response);
+
+		// The window belongs to the terminal, we can only ask. There is no answer, so the result is what has really happened.
+		bool resize(point Size);
+		// Returns true if the request has been sent. If it works, there will be a size event.
+		bool request_maximized(bool Maximized);
+
+		// The palette belongs to the terminal too and would remain changed after us.
+		// The first call in a session needs the sequence that returns everything back,
+		// it is sent wherever the terminal is restored. The new one is sent again after a suspend.
+		[[nodiscard]]
+		static bool is_palette_changed();
+		static bool set_palette(string_view Sequence, string_view RestoreSequence);
 
 		// Never blocks
 		[[nodiscard]]
@@ -234,6 +266,7 @@ namespace os::terminal
 	private:
 		[[nodiscard]]
 		bool pump();
+		bool request(string_view Command, bool& IsUnanswered, function_ref<void()> Expect, function_ref<bool()> Take);
 		void queue_size_event();
 		void leave();
 
@@ -247,6 +280,7 @@ namespace os::terminal
 		point m_Size;
 		bool m_HungUp{};
 		bool m_NoCursorReports{};
+		bool m_NoReports{};
 
 		std::string m_TextBytes;
 		string m_Text;

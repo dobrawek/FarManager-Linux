@@ -1,7 +1,7 @@
 ﻿/*
 taskbar.cpp
 
-Windows 7 taskbar support
+Taskbar progress and notifications (Windows 7 and VT terminals)
 */
 /*
 Copyright © 2009 Far Group
@@ -38,16 +38,23 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // Internal:
 #include "console.hpp"
-#include "log.hpp"
 #include "mix.hpp"
+#ifdef _WIN32
+#include "log.hpp"
+#endif
 
 // Platform:
+#ifdef _WIN32
 #include "platform.hpp"
 #include "platform.com.hpp"
 #include "platform.concurrency.hpp"
 #include "platform.debug.hpp"
+#else
+#include "platform.terminal.hpp"
+#endif
 
 // Common:
+#include "common/algorithm.hpp"
 #include "common/singleton.hpp"
 
 // External:
@@ -59,6 +66,7 @@ class taskbar_impl : public singleton<taskbar_impl>
 	IMPLEMENTS_SINGLETON;
 
 public:
+#ifdef _WIN32
 	void set_state(TBPFLAG const State)
 	{
 		if (!m_ComThread)
@@ -93,6 +101,39 @@ public:
 		m_ValueEvent.set();
 	}
 
+#else
+	void set_state(TBPFLAG const State)
+	{
+		// The value can come directly from a plugin via ACTL_SETPROGRESSSTATE.
+		if (!any_of(State, TBPF_NOPROGRESS, TBPF_INDETERMINATE, TBPF_NORMAL, TBPF_ERROR, TBPF_PAUSED))
+			return;
+
+		SCOPED_ACTION(std::scoped_lock)(m_Lock);
+		if (m_State == State)
+			return;
+
+		m_State = State;
+		if (any_of(State, TBPF_NOPROGRESS, TBPF_INDETERMINATE))
+			m_Percent.reset();
+
+		update();
+	}
+
+	void set_value(unsigned long long const Completed, unsigned long long const Total)
+	{
+		const auto Percent = ToPercent(std::min(Completed, Total), Total);
+
+		SCOPED_ACTION(std::scoped_lock)(m_Lock);
+		if (m_Percent == Percent)
+			return;
+
+		if (any_of(m_State, TBPF_NOPROGRESS, TBPF_INDETERMINATE))
+			m_State = TBPF_NORMAL;
+
+		m_Percent = Percent;
+		update();
+	}
+#endif
 
 	[[nodiscard]]
 	TBPFLAG last_state() const
@@ -103,6 +144,9 @@ public:
 private:
 	taskbar_impl() = default;
 
+	std::atomic<TBPFLAG> m_State{ TBPF_NOPROGRESS };
+
+#ifdef _WIN32
 	~taskbar_impl()
 	{
 		m_ExitEvent.set();
@@ -141,7 +185,6 @@ private:
 		}
 	}
 
-	std::atomic<TBPFLAG> m_State{ TBPF_NOPROGRESS };
 	std::atomic_uint64_t
 		m_Completed{},
 		m_Total{};
@@ -152,6 +195,23 @@ private:
 		m_ValueEvent{ os::event::type::automatic, os::event::state::nonsignaled };
 
 	os::thread m_ComThread{ IsWindows7OrGreater()? os::thread(&taskbar_impl::handler, this) : os::thread() };
+#else
+	void update() const
+	{
+		// The Linux virtual console can print unsupported OSC payloads as text.
+		if (const auto Term = getenv("TERM"); Term && Term == "linux"sv)
+			return;
+
+		// A terminal can reset its percentage on every change of state.
+		if (m_Percent)
+			console.set_progress_value(m_State, *m_Percent);
+		else
+			console.set_progress_state(m_State);
+	}
+
+	std::mutex m_Lock;
+	std::optional<unsigned> m_Percent;
+#endif
 };
 
 void taskbar::set_state(TBPFLAG const State)
@@ -171,6 +231,7 @@ static auto last_state()
 
 void taskbar::flash()
 {
+#ifdef _WIN32
 	const auto ConsoleWindow = console.GetWindow();
 	WINDOWINFO WindowInfo{ sizeof(WindowInfo)};
 
@@ -188,6 +249,11 @@ void taskbar::flash()
 	// The return value specifies the window's state before the call to the FlashWindowEx function.
 	// We don't care.
 	FlashWindowEx(&FlashInfo);
+#else
+	// The terminal decides whether to flash its window, ring or stay silent.
+	if (console.IsVtActive())
+		os::terminal::write(STDOUT_FILENO, L"\a"sv);
+#endif
 }
 
 
@@ -226,3 +292,91 @@ taskbar::state::~state()
 {
 	set_state(m_PreviousState);
 }
+
+#if defined(ENABLE_TESTS) && !defined(_WIN32)
+#include "testing.hpp"
+#include "common/scope_exit.hpp"
+
+#include <pty.h>
+#include <sys/wait.h>
+
+TEST_CASE("taskbar.pty.progress")
+{
+	const auto output = [](char const* const Term, bool const Redirect)
+	{
+		int Read, Write;
+		if (Redirect)
+		{
+			int Pipe[2];
+			REQUIRE(!pipe(Pipe));
+			Read = Pipe[0];
+			Write = Pipe[1];
+		}
+		else
+			REQUIRE(!openpty(&Read, &Write, {}, {}, {}));
+
+		const auto Pid = fork();
+		if (!Pid)
+		{
+			alarm(10);
+			close(Read);
+			if (dup2(Write, STDOUT_FILENO) < 0 || setenv("TERM", Term, 1))
+				_exit(1);
+			if (Write != STDOUT_FILENO)
+				close(Write);
+
+			{
+				taskbar::indeterminate const Operation(false);
+				taskbar::set_value(0, 0);
+				taskbar::set_value(1, 4);
+				taskbar::set_value(25, 100);
+				{
+					taskbar::state const Paused(TBPF_PAUSED);
+					taskbar::set_value(2, 4);
+					taskbar::state const Error(TBPF_ERROR);
+				}
+				taskbar::set_value(std::numeric_limits<unsigned long long>::max(), 1);
+			}
+			{
+				taskbar::indeterminate const Operation;
+			}
+			_exit(0);
+		}
+
+		close(Write);
+		SCOPE_EXIT{ close(Read); };
+		REQUIRE(Pid > 0);
+		int Status;
+		REQUIRE(waitpid(Pid, &Status, 0) == Pid);
+		REQUIRE(Status == 0);
+
+		std::string Result;
+		char Buffer[256];
+		for (;;)
+		{
+			const auto Size = read(Read, Buffer, sizeof(Buffer));
+			if (!Size || (Size < 0 && !Redirect && errno == EIO))
+				return Result;
+			REQUIRE(Size > 0);
+			Result.append(Buffer, Size);
+		}
+	};
+
+	REQUIRE(output("xterm-256color", false) ==
+		"\x1B]9;4;3\x1B\\"
+		"\x1B]9;4;1;0\x1B\\"
+		"\x1B]9;4;1;25\x1B\\"
+		"\x1B]9;4;4;25\x1B\\\a"
+		"\x1B]9;4;4;50\x1B\\"
+		"\x1B]9;4;2;50\x1B\\\a"
+		"\x1B]9;4;4;50\x1B\\"
+		"\x1B]9;4;1;50\x1B\\"
+		"\x1B]9;4;1;100\x1B\\"
+		"\x1B]9;4;0\x1B\\"
+		"\x1B]9;4;3\x1B\\"
+		"\x1B]9;4;0\x1B\\\a"sv);
+	REQUIRE(output("linux", false) == "\a\a\a"sv);
+	REQUIRE(output("dumb", false).empty());
+	REQUIRE(output("xterm-256color", true).empty());
+}
+#endif

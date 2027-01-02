@@ -45,6 +45,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // Common:
 #include "common/algorithm.hpp"
 #include "common/scope_exit.hpp"
+#include "common/string_utils.hpp"
 
 // External:
 #include "format.hpp"
@@ -70,18 +71,51 @@ namespace os::terminal
 		return static_cast<int>(std::bit_cast<intptr_t>(Handle) - 1);
 	}
 
+	static void close_descriptor(int const Descriptor)
+	{
+		const auto Errno = errno;
+		close(Descriptor);
+		errno = Errno;
+	}
+
 	// If any of the standard descriptors are closed, the system would happily reuse their numbers
+	static int avoid_standard_descriptors(int const Descriptor)
+	{
+		if (Descriptor < 0 || Descriptor > STDERR_FILENO)
+			return Descriptor;
+
+		const auto Result = fcntl(Descriptor, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+		close_descriptor(Descriptor);
+		return Result;
+	}
+
 	int make_event()
 	{
-		const auto Event = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-		if (Event < 0 || Event > STDERR_FILENO)
-			return Event;
+		return avoid_standard_descriptors(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+	}
 
-		const auto Result = fcntl(Event, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
-		const auto Errno = errno;
-		close(Event);
-		errno = Errno;
-		return Result;
+	bool open_terminal(int const Descriptor, int& Original)
+	{
+		const auto Terminal = avoid_standard_descriptors(open("/dev/tty", O_RDWR | O_CLOEXEC));
+		if (Terminal < 0)
+			return false;
+
+		SCOPE_EXIT{ close_descriptor(Terminal); };
+
+		const auto Saved = fcntl(Descriptor, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+		if (Saved < 0 && errno != EBADF)
+			return false;
+
+		if (dup2(Terminal, Descriptor) < 0)
+		{
+			if (Saved >= 0)
+				close_descriptor(Saved);
+
+			return false;
+		}
+
+		Original = Saved;
+		return true;
 	}
 
 	static constexpr auto replacement_character = L'\uFFFD';
@@ -815,6 +849,18 @@ namespace os::terminal
 		return std::exchange(m_CursorReport, {});
 	}
 
+	void input_decoder::expect_reports()
+	{
+		m_ReportsExpected = true;
+		m_PartialReports.clear();
+		m_Reports.reset();
+	}
+
+	std::optional<std::string> input_decoder::take_reports()
+	{
+		return std::exchange(m_Reports, {});
+	}
+
 	static bool is_ambiguous(std::string_view const Data)
 	{
 		return any_of(Data, "\x1B"sv, "\x1B["sv, "\x1BO"sv, "\x1B]"sv, "\x1BP"sv, "\x1B\x1B"sv, "\x1B\x1B["sv, "\x1B\x1BO"sv);
@@ -916,7 +962,7 @@ namespace os::terminal
 			parse_character(Data, 0, 0);
 	}
 
-	// A response to something that we have not asked for: OSC or DCS, up to BEL or ST
+	// A response: OSC or DCS, up to BEL or ST
 	static size_t skip_string(std::string_view const Data)
 	{
 		for (size_t i = 2; i != Data.size(); ++i)
@@ -958,7 +1004,18 @@ namespace os::terminal
 				return 0;
 
 			if (in_closed_range('0', Data[2], '9') || (Data[1] == 'P' && ">+$!"sv.contains(Data[2])))
-				return skip_string(Data);
+			{
+				const auto Size = skip_string(Data);
+
+				// Without the terminator it is either incomplete or interrupted
+				if (auto Str = Data.substr(0, Size); m_ReportsExpected && Data[1] == ']' && (Str.ends_with('\a') || Str.ends_with("\x1B\\"sv)))
+				{
+					Str.remove_suffix(Str.back() == '\a'? 1 : 2);
+					m_PartialReports.append(Str).append("\x1B\\"sv);
+				}
+
+				return Size;
+			}
 
 			break;
 
@@ -1193,6 +1250,22 @@ namespace os::terminal
 				m_ReleasesReported = (Values.get(0) & 0b10) != 0;
 
 			return;
+		}
+
+		if (m_ReportsExpected && Parameters.starts_with('?'))
+		{
+			if (Final == 'c')
+			{
+				m_ReportsExpected = false;
+				m_Reports = std::exchange(m_PartialReports, {});
+				return;
+			}
+
+			if (Final == 'y' && Parameters.ends_with('$'))
+			{
+				m_PartialReports.append("\x1B["sv).append(Parameters).push_back(Final);
+				return;
+			}
 		}
 
 		const csi_parameters Values(Parameters);
@@ -1495,6 +1568,37 @@ namespace os::terminal
 		}
 		s_Session{ .Event = -1 };
 
+		// A sequence that has to be available in signal handlers
+		class stored_sequence
+		{
+		public:
+			bool set(std::string_view const Str)
+			{
+				if (Str.size() > m_Data.size())
+				{
+					errno = ENOBUFS;
+					return false;
+				}
+
+				// An interrupted update must not look like a complete sequence
+				m_Size = 0;
+				std::ranges::copy(Str, m_Data.begin());
+				m_Size = Str.size();
+				return true;
+			}
+
+			void clear() { m_Size = 0; }
+
+			std::string_view get() const { return { m_Data.data(), m_Size }; }
+
+		private:
+			// OSC 4 ; 255 ; rgb:ffff/ffff/ffff ST for every color and some spare room
+			std::array<char, 256 * 32> m_Data;
+			std::atomic<size_t> m_Size;
+			static_assert(std::atomic<size_t>::is_always_lock_free);
+		}
+		s_Palette, s_OriginalPalette;
+
 		bool ensure_event()
 		{
 			if (s_Session.Event < 0)
@@ -1552,6 +1656,9 @@ namespace os::terminal
 			if (s_Session.Keyboard)
 				write_bytes(STDOUT_FILENO, enter_keyboard);
 
+			// Empty in a new session
+			write_bytes(STDOUT_FILENO, s_Palette.get());
+
 			if (s_Session.Mouse)
 				write_mouse_sequence(true);
 		}
@@ -1567,6 +1674,7 @@ namespace os::terminal
 			{
 				write_bytes(STDOUT_FILENO, cancel_output);
 				write_mouse_sequence(false);
+				write_bytes(STDOUT_FILENO, s_OriginalPalette.get());
 
 				if (s_Session.Keyboard)
 				{
@@ -1899,6 +2007,20 @@ namespace os::terminal
 		return true;
 	}
 
+	bool device::restore_input_mode(DWORD Mode)
+	{
+		SCOPED_ACTION(std::scoped_lock)(m_Lock);
+		leave();
+		m_InputMode = Mode;
+		DWORD Current;
+		if (!get_input_mode(Current))
+			return false;
+		if (Current == Mode)
+			return true;
+		errno = EIO;
+		return false;
+	}
+
 	bool device::set_input_mode(DWORD const Mode)
 	{
 		if (Mode & ~input_modes)
@@ -1993,6 +2115,9 @@ namespace os::terminal
 			m_Decoder.set_erase_character(static_cast<char>(Initial.c_cc[VERASE]));
 			m_HungUp = false;
 			m_NoCursorReports = false;
+			m_NoReports = false;
+			s_Palette.clear();
+			s_OriginalPalette.clear();
 			m_Size = {};
 			(void)get_size(m_Size);
 
@@ -2055,7 +2180,7 @@ namespace os::terminal
 		return s_Session.Keyboard;
 	}
 
-	bool device::query_cursor(point& Position)
+	bool device::request(string_view const Command, bool& IsUnanswered, function_ref<void()> const Expect, function_ref<bool()> const Take)
 	{
 		SCOPED_ACTION(std::scoped_lock)(m_QueryLock);
 
@@ -2066,7 +2191,7 @@ namespace os::terminal
 		}
 
 		// Do not wait in vain every time
-		if (m_NoCursorReports)
+		if (IsUnanswered)
 		{
 			errno = ETIMEDOUT;
 			return false;
@@ -2079,10 +2204,10 @@ namespace os::terminal
 			if (!pump())
 				return false;
 
-			m_Decoder.expect_cursor_report();
+			Expect();
 		}
 
-		if (!terminal::write(STDOUT_FILENO, L"\x1B[6n"sv))
+		if (!terminal::write(STDOUT_FILENO, Command))
 			return false;
 
 		const auto End = clock::now() + 1s;
@@ -2095,11 +2220,8 @@ namespace os::terminal
 				if (!pump())
 					return false;
 
-				if (const auto Report = m_Decoder.take_cursor_report())
-				{
-					Position = *Report;
+				if (Take())
 					return true;
-				}
 
 				if (m_HungUp)
 				{
@@ -2119,9 +2241,125 @@ namespace os::terminal
 				return false;
 		}
 
-		m_NoCursorReports = true;
+		IsUnanswered = true;
 		errno = ETIMEDOUT;
 		return false;
+	}
+
+	bool device::query_cursor(point& Position)
+	{
+		return request(L"\x1B[6n"sv, m_NoCursorReports, [&]
+		{
+			m_Decoder.expect_cursor_report();
+		},
+		[&]
+		{
+			const auto Report = m_Decoder.take_cursor_report();
+			if (Report)
+				Position = *Report;
+
+			return Report.has_value();
+		});
+	}
+
+	// Old versions of the Linux console print unknown sequences, and it does not support any of these anyway
+	static bool check_extensions()
+	{
+		if (!device::screen_id())
+		{
+			errno = ENXIO;
+			return false;
+		}
+
+		if (!s_Session.Keyboard)
+		{
+			errno = ENOTSUP;
+			return false;
+		}
+
+		return true;
+	}
+
+	bool device::query(string_view const Command, string& Response)
+	{
+		if (!check_extensions())
+			return false;
+
+		// Unknown queries are silently ignored. DA is known to everyone, and the responses are in the same order,
+		// so once it is answered, there will be nothing else.
+		return request(concat(Command, L"\x1B[c"sv), m_NoReports, [&]
+		{
+			m_Decoder.expect_reports();
+		},
+		[&]
+		{
+			const auto Reports = m_Decoder.take_reports();
+			if (Reports)
+			{
+				// Everything we are interested in is ASCII, and nobody will recognize anything else
+				Response.clear();
+				std::ranges::transform(*Reports, std::back_inserter(Response), [](char const Char){ return static_cast<wchar_t>(static_cast<unsigned char>(Char)); });
+			}
+
+			return Reports.has_value();
+		});
+	}
+
+	bool device::resize(point const Size)
+	{
+		if (!check_extensions())
+			return false;
+
+		if (!terminal::write(STDOUT_FILENO, far::format(L"\x1B[8;{};{}t"sv, Size.y, Size.x)))
+			return false;
+
+		const auto End = clock::now() + 500ms;
+
+		for (;;)
+		{
+			point Current;
+			if (!get_size(Current))
+				return false;
+
+			if (Current == Size)
+				return true;
+
+			if (clock::now() >= End)
+				break;
+
+			poll({}, 0, 10);
+		}
+
+		// Not supported, not allowed or does not fit
+		errno = ENOTSUP;
+		return false;
+	}
+
+	bool device::request_maximized(bool const Maximized)
+	{
+		return check_extensions() && terminal::write(STDOUT_FILENO, Maximized? L"\x1B[9;1t"sv : L"\x1B[9;0t"sv);
+	}
+
+	bool device::is_palette_changed()
+	{
+		return !s_OriginalPalette.get().empty();
+	}
+
+	bool device::set_palette(string_view const Sequence, string_view const RestoreSequence)
+	{
+		const auto Bytes = to_utf8(Sequence);
+
+		// The suspend must see either everything or nothing
+		SCOPED_ACTION(uninterrupted_write);
+
+		if (!check_extensions())
+			return false;
+
+		// Before anything is changed
+		if (!is_palette_changed() && !s_OriginalPalette.set(to_utf8(RestoreSequence)))
+			return false;
+
+		return s_Palette.set(Bytes) && write_bytes(STDOUT_FILENO, Bytes);
 	}
 
 	void device::queue_size_event()
@@ -2823,6 +3061,45 @@ TEST_CASE("terminal.decoder.kitty")
 		Decoder.feed(i.Input, Now);
 		REQUIRE(take(Decoder) == i.Expected);
 	}
+}
+
+TEST_CASE("terminal.decoder.reports")
+{
+	const auto Now = os::terminal::clock::now();
+	static constexpr auto Responses = "a\x1B]4;1;rgb:0000/1111/2222\x07" "b\x1B[?2027;2$y\x1B]4;2;rgb:3333/4444/5555\x1B\\\x1B[A\x1B[?62;4c" "c"sv;
+	const auto Keys = press('A', L'a') + press('B', L'b') + press(VK_UP, {}, Enhanced) + press('C', L'c');
+
+	os::terminal::input_decoder Decoder;
+
+	// Nobody asked
+	Decoder.feed(Responses, Now);
+	REQUIRE(take(Decoder) == Keys);
+	REQUIRE(!Decoder.take_reports());
+
+	for (const auto Step: { 1uz, 3uz, Responses.size() })
+	{
+		CAPTURE(Step);
+		Decoder.expect_reports();
+
+		for (auto Rest = Responses; !Rest.empty(); Rest.remove_prefix(std::min(Step, Rest.size())))
+			Decoder.feed(Rest.substr(0, Step), Now);
+
+		REQUIRE(take(Decoder) == Keys);
+		REQUIRE(Decoder.take_reports() == "\x1B]4;1;rgb:0000/1111/2222\x1B\\\x1B[?2027;2$y\x1B]4;2;rgb:3333/4444/5555\x1B\\");
+		REQUIRE(!Decoder.take_reports());
+	}
+
+	// The query is not supported
+	Decoder.expect_reports();
+	REQUIRE(!Decoder.take_reports());
+	Decoder.feed("\x1B[?1c"sv, Now);
+	REQUIRE(Decoder.take_reports() == "");
+
+	// An interrupted string is not a report
+	Decoder.expect_reports();
+	Decoder.feed("\x1B]4;1;rgb:00\x1B[A\x1B[?1c"sv, Now);
+	REQUIRE(Decoder.take_reports() == "");
+	REQUIRE(take(Decoder) == press(VK_UP, {}, Enhanced));
 }
 
 TEST_CASE("terminal.decoder.garbage")
@@ -4305,6 +4582,8 @@ TEST_CASE("terminal.pty.screen.resize")
 		checkpoint();
 
 		// Too large, nothing must be allocated
+		point Invalid;
+		verify(!console.GetSize(Invalid) && errno == ERANGE);
 		for (size_t i = 0; i != 2; ++i)
 		{
 			errno = 0;
@@ -4559,6 +4838,454 @@ TEST_CASE("terminal.pty.screen.lifecycle")
 			REQUIRE(!Screen.Scrolls);
 			REQUIRE(Screen.is_empty());
 		}
+	}
+}
+
+namespace
+{
+	// The colors that the "user" has in the terminal
+	COLORREF user_color(size_t const Index)
+	{
+		if (Index == 1)
+			return RGB(0x12, 0x56, 0x9a);
+
+		const auto Value = static_cast<unsigned>(Index);
+		return RGB(Value, 255 - Value, Value ^ 0x55);
+	}
+
+	// NT is RGB, VT is BGR
+	size_t vt_index(size_t const Index)
+	{
+		return Index < 16? (Index & 0b1010) | (Index & 1) << 2 | (Index & 4) >> 2 : Index;
+	}
+
+	std::string palette_query()
+	{
+		std::string Result = "\x1B]4";
+		for (size_t i = 0; i != 256; ++i)
+			Result += std::format(";{};?", vt_index(i));
+
+		return Result + "\x1B\\\x1B[c";
+	}
+
+	std::string palette_sequence(function_ref<COLORREF(size_t)> const Color, bool const IsResponse)
+	{
+		std::string Result;
+		for (size_t i = 0; i != 256; ++i)
+		{
+			if (IsResponse && i == 1)
+			{
+				// Not representable by COLORREF. NT index 1 is VT index 4.
+				Result += "\x1B]4;4;rgb:1234/5678/9abc\x1B\\";
+				continue;
+			}
+
+			const auto Value = Color(i);
+			const auto R = Value & 0xFF, G = Value >> 8 & 0xFF, B = Value >> 16 & 0xFF;
+			Result += IsResponse?
+				std::format("\x1B]4;{};rgb:{:04x}/{:04x}/{:04x}\x1B\\", vt_index(i), R * 0x0101, G * 0x0101, B * 0x0101) :
+				std::format("\x1B]4;{};rgb:{:02x}/{:02x}/{:02x}\x1B\\", vt_index(i), R, G, B);
+		}
+
+		return Result;
+	}
+
+	COLORREF far_color(size_t const Index)
+	{
+		return colors::default_palette()[Index];
+	}
+
+	constexpr auto device_attributes = "\x1B[?62;22c"sv;
+}
+
+TEST_CASE("terminal.pty.palette")
+{
+	const auto SetUser = palette_sequence(user_color, true), SetFar = palette_sequence(far_color, false);
+	auto UserResponse = SetUser + std::string(device_attributes);
+	UserResponse.replace(UserResponse.find("9abc"), 4, "9ABC");
+
+	SECTION("lifecycle")
+	{
+		terminal_process Process([]
+		{
+			std::array<COLORREF, 256> Palette;
+			verify(!console.GetPalette(Palette) && errno == ENXIO);
+			verify(!console.SetPalette(colors::default_palette()) && errno == ENXIO);
+
+			for (size_t Session = 0; Session != 2; ++Session)
+			{
+				const auto Mode = enter_terminal();
+
+				verify(console.GetPalette(Palette));
+				for (size_t i = 0; i != Palette.size(); ++i)
+					verify(Palette[i] == user_color(i));
+
+				// The key that came with the response
+				INPUT_RECORD Record;
+				verify(console.ReadOneInput(Record) && describe(Record) == key_down('Q', L'q'));
+				verify(console.FlushInputBuffer());
+
+				// Nothing to do
+				verify(console.SetPalette(Palette));
+
+				verify(console.SetPalette(colors::default_palette()));
+				// The original one is already known
+				Palette[7] = RGB(1, 2, 3);
+				verify(console.SetPalette(Palette));
+				verify(console.SetPalette(colors::default_palette()));
+				checkpoint();
+				// The unread input outlives the session, and the release of that key is still there
+				verify(console.FlushInputBuffer());
+
+				leave_terminal(Mode);
+				terminal_process::child_report("!"sv);
+			}
+		});
+
+		for (size_t Session = 0; Session != 2; ++Session)
+		{
+			CAPTURE(Session);
+
+			Process.expect(palette_query());
+			Process.send("q" + UserResponse);
+
+			for (size_t i = 0; i != 2; ++i)
+			{
+				const auto Before = Process.expect(palette_query());
+				REQUIRE(!Before.contains(";rgb:"));
+				Process.send(UserResponse);
+			}
+
+			Process.expect(SetFar);
+			REQUIRE(!Process.expect(SetFar).contains("?"));
+			REQUIRE(Process.report(1) == ".");
+
+			// The shell must not see our colors, and we must not see the original ones after that
+			Process.signal_process(SIGTSTP);
+			REQUIRE(Process.expect(left).contains(SetUser));
+			const auto Entered = Process.expect(entered);
+			REQUIRE(Entered.contains(SetFar));
+			REQUIRE(!Entered.contains(SetUser));
+
+			Process.send("x"sv);
+			REQUIRE(Process.report(1) == "!");
+			REQUIRE(Process.expect(left).contains(SetUser));
+		}
+
+		Process.wait_success();
+		REQUIRE(!Process.output().contains("\x1B]4"));
+	}
+
+	SECTION("killed")
+	{
+		for (const auto Signal: { SIGTERM, SIGSEGV })
+		{
+			CAPTURE(Signal);
+
+			terminal_process Process([]
+			{
+				enter_terminal();
+				verify(console.SetPalette(colors::default_palette()));
+				checkpoint();
+			});
+
+			Process.expect(palette_query());
+			Process.send(UserResponse);
+			Process.expect(SetFar);
+			REQUIRE(Process.report(1) == ".");
+			Process.signal_process(Signal);
+			REQUIRE(Process.expect(left).contains(SetUser));
+			REQUIRE(WTERMSIG(Process.wait()) == Signal);
+		}
+	}
+
+	SECTION("unknown original")
+	{
+		static constexpr std::string_view Invalid[]
+		{
+			"4;0;rgb:zzzz/0000/0000"sv,
+			"4;0;rgb:123z/0000/0000"sv,
+			"4;0;rgb:1234:5678/9abc"sv,
+			"4;0;rgb:1234/5678/9abc;extra"sv,
+			"4;0x;rgb:1234/5678/9abc"sv,
+			"4;0"sv,
+		};
+
+		// If we cannot restore it, we must not touch it
+		terminal_process Process([]
+		{
+			const auto Mode = enter_terminal();
+
+			verify(!console.SetPalette(colors::default_palette()) && errno == ENOTSUP);
+			for (size_t i = 0; i != std::size(Invalid); ++i)
+				verify(!console.SetPalette(colors::default_palette()) && errno == EPROTO);
+
+			const auto Start = os::terminal::clock::now();
+			verify(!console.SetPalette(colors::default_palette()) && errno == ETIMEDOUT);
+			verify(os::terminal::clock::now() - Start >= 1s);
+			for (size_t i = 0; i != 100; ++i)
+				verify(!console.SetPalette(colors::default_palette()) && errno == ETIMEDOUT);
+			verify(os::terminal::clock::now() - Start < 2s);
+
+			leave_terminal(Mode);
+		});
+
+		Process.expect(palette_query());
+		Process.send(device_attributes);
+		for (const auto Response: Invalid)
+		{
+			Process.expect(palette_query());
+			Process.send(std::format("\x1B]{}\x1B\\{}", Response, device_attributes));
+		}
+		Process.expect(palette_query());
+
+		Process.wait_success();
+		REQUIRE(!Process.output().contains("\x1B]4"));
+	}
+
+	SECTION("unsupported")
+	{
+		for (const auto Term: { "linux", "dumb" })
+		{
+			CAPTURE(Term);
+
+			terminal_process Process([]
+			{
+				const auto Mode = enter_terminal();
+				std::array<COLORREF, 256> Palette;
+				verify(!console.GetPalette(Palette) && errno == ENOTSUP);
+				verify(!console.SetPalette(colors::default_palette()) && errno == ENOTSUP);
+				leave_terminal(Mode);
+			}, Term);
+
+			Process.wait_success();
+			REQUIRE(!Process.output().contains("\x1B]4"));
+		}
+	}
+}
+
+TEST_CASE("terminal.pty.grapheme_clusters")
+{
+	static const struct
+	{
+		std::string_view Response;
+		std::optional<bool> Result;
+		int Errno;
+	}
+	Tests[]
+	{
+		{ "\x1B[?2027;1$y"sv, true },
+		{ "\x1B[?2027;2$y"sv, false },
+		{ "\x1B[?2027;3$y"sv, true },
+		{ "\x1B[?2027;4$y"sv, false },
+		{ "\x1B[?2027;0$y"sv, {}, ENOTSUP },
+		{ {}, {}, ENOTSUP },
+		{ "\x1B[?2026;1$y"sv, {}, EPROTO },
+	};
+
+	terminal_process Process([]
+	{
+		// It must not be remembered
+		verify(!console.is_grapheme_clusters_on() && errno == ENXIO);
+		verify(!char_width::is_grapheme_clusters_on());
+
+		enter_terminal();
+
+		for (const auto& i: Tests)
+		{
+			errno = 0;
+			const auto Result = console.is_grapheme_clusters_on();
+			verify(Result == i.Result && (Result || errno == i.Errno));
+			verify(char_width::is_grapheme_clusters_on() == i.Result.value_or(false));
+		}
+	});
+
+	for (const auto& i: Tests)
+	{
+		for (size_t n = 0; n != 2; ++n)
+		{
+			Process.expect("\x1B[?2027$p\x1B[c"sv);
+			Process.send(std::string(i.Response) + std::string(device_attributes));
+		}
+	}
+
+	Process.wait_success();
+}
+
+TEST_CASE("terminal.pty.initial_raw")
+{
+	terminal_process Process([]
+	{
+		termios Raw;
+		verify(!tcgetattr(STDIN_FILENO, &Raw));
+		cfmakeraw(&Raw);
+		verify(!tcsetattr(STDIN_FILENO, TCSANOW, &Raw));
+		DWORD Mode;
+		verify(console.GetMode(console.GetInputHandle(), Mode));
+		verify(console.SetMode(console.GetInputHandle(), ENABLE_WINDOW_INPUT));
+		verify(console.RestoreInputMode(Mode));
+		verify(!os::terminal::device::screen_id());
+		termios Restored;
+		verify(!tcgetattr(STDIN_FILENO, &Restored));
+		verify(Restored.c_lflag == Raw.c_lflag && Restored.c_iflag == Raw.c_iflag);
+	});
+	Process.expect("\x1B[?1049h"sv);
+	Process.expect("\x1B[?1049l"sv);
+	Process.wait_success();
+}
+
+TEST_CASE("terminal.pty.size")
+{
+	terminal_process Process([]
+	{
+		// Already there
+		verify(console.SetScreenBufferSize({ 80, 25 }) && console.SetSize({ 80, 25 }));
+		verify(!console.SetSize({ 100, 30 }) && errno == ENXIO);
+		verify(!console.RequestMaximized(true) && errno == ENXIO);
+
+		const auto Mode = enter_terminal();
+		verify(console.SetSize({ 80, 25 }));
+
+		// It agrees
+		verify(console.SetScreenBufferSize({ 100, 30 }));
+		point Size;
+		verify(console.GetSize(Size) && Size == point{ 100, 30 });
+		wait_size_event({ 100, 30 });
+
+		// It does not
+		const auto Start = os::terminal::clock::now();
+		verify(!console.SetSize({ 1, -1 }) && errno == ENOTSUP);
+		verify(os::terminal::clock::now() - Start < 2s);
+		verify(console.GetSize(Size) && Size == point{ 100, 30 });
+		verify(!console.SetSize({ 100, 100'000 }) && errno == ERANGE);
+		verify(!console.SetSize({ 2049, 2048 }) && errno == ERANGE);
+
+		verify(console.RequestMaximized(true) && console.RequestMaximized(false));
+		leave_terminal(Mode);
+	});
+
+	// Nothing before that
+	REQUIRE(!Process.expect("\x1B[8;30;100t"sv).contains("\x1B[9;"));
+	Process.resize(100, 30);
+	// Nobody can use less
+	Process.expect("\x1B[8;10;20t"sv);
+	REQUIRE(!Process.expect("\x1B[9;1t\x1B[9;0t"sv).contains("\x1B[8;"));
+	Process.wait_success();
+}
+
+TEST_CASE("terminal.pty.properties")
+{
+	terminal_process Process([]
+	{
+		verify(!console.GetWindow());
+
+		verify(console.GetInputCodepage() == CP_UTF8 && console.GetOutputCodepage() == CP_UTF8);
+		verify(console.SetInputCodepage(CP_UTF8) && console.SetOutputCodepage(CP_UTF8));
+		errno = 0;
+		verify(!console.SetInputCodepage(1250) && std::exchange(errno, 0) == ENOTSUP);
+		verify(!console.SetOutputCodepage(852) && std::exchange(errno, 0) == ENOTSUP);
+		verify(console.GetInputCodepage() == CP_UTF8 && console.GetOutputCodepage() == CP_UTF8);
+
+		verify(!console.GetActiveScreenBuffer());
+		verify(!console.SetActiveScreenBuffer({}) && errno == EBADF);
+		verify(!console.SetActiveScreenBuffer(console.GetInputHandle()) && errno == ENOTSUP);
+		verify(!console.GetActiveScreenBuffer());
+		verify(console.SetActiveScreenBuffer(console.GetOutputHandle()));
+		verify(console.GetActiveScreenBuffer() == console.GetOutputHandle());
+
+		// Not a terminal
+		verify(!close(STDOUT_FILENO));
+		verify(!console.SetActiveScreenBuffer(console.GetOutputHandle()) && errno == EBADF);
+	});
+
+	Process.wait_success();
+	REQUIRE(Process.output().empty());
+}
+
+TEST_CASE("terminal.pty.redirected")
+{
+	SECTION("both")
+	{
+		terminal_process Process([]
+		{
+			int Input[2], Output[2];
+			verify(!pipe2(Input, O_CLOEXEC) && !pipe2(Output, O_CLOEXEC));
+			verify(::write(Input[1], "data", 4) == 4 && !close(Input[1]));
+			verify(dup2(Input[0], STDIN_FILENO) == STDIN_FILENO && dup2(Output[1], STDOUT_FILENO) == STDOUT_FILENO);
+			verify(!close(Input[0]) && !close(Output[1]));
+
+			DWORD Mode;
+			verify(!console.GetMode(console.GetInputHandle(), Mode) && !console.GetMode(console.GetOutputHandle(), Mode));
+
+			verify(console.OpenInput());
+			verify(console.OpenOutput());
+
+			// far -v -
+			const auto Original = os::terminal::to_descriptor(console.GetOriginalInputHandle());
+			verify(Original > STDERR_FILENO && (fcntl(Original, F_GETFD) & FD_CLOEXEC) != 0);
+			char Buffer[16];
+			verify(::read(Original, Buffer, std::size(Buffer)) == 4 && std::string_view(Buffer, 4) == "data"sv);
+			verify(!::read(Original, Buffer, std::size(Buffer)));
+
+			const auto InitialMode = enter_terminal();
+			auto Cells = make_cells(80, 25, L'#');
+			verify(console.WriteOutput(Cells, { 0, 0, 79, 24 }));
+
+			// The one who redirected it expects it there
+			std::wcout << L"one" << std::flush;
+			console.OriginalOutputStream() << L"two" << std::flush;
+			verify(::read(Output[0], Buffer, std::size(Buffer)) == 6 && std::string_view(Buffer, 6) == "onetwo"sv);
+
+			checkpoint();
+			leave_terminal(InitialMode);
+		});
+
+		test_screen Screen;
+		reach_checkpoint(Process, Screen);
+		for (const auto i: std::views::iota(0, 25))
+			REQUIRE(Screen.line(i) == std::wstring(80, L'#'));
+
+		Process.send("x"sv);
+		Process.wait_success();
+		REQUIRE(Process.is_restored());
+	}
+
+	SECTION("closed")
+	{
+		terminal_process Process([]
+		{
+			verify(!close(STDIN_FILENO) && !close(STDOUT_FILENO));
+			verify(console.OpenInput() && console.OpenOutput());
+			verify(!console.GetOriginalInputHandle());
+			// Children need them
+			verify(!fcntl(STDIN_FILENO, F_GETFD) && !fcntl(STDOUT_FILENO, F_GETFD));
+			leave_terminal(enter_terminal());
+		});
+
+		Process.wait_success();
+		REQUIRE(Process.is_restored());
+	}
+
+	SECTION("no terminal")
+	{
+		terminal_process Process([]
+		{
+			verify(signal(SIGHUP, SIG_IGN) != SIG_ERR);
+			verify(!ioctl(STDIN_FILENO, TIOCNOTTY));
+
+			const auto OriginalInput = console.GetOriginalInputHandle();
+			const auto Null = open("/dev/null", O_RDWR | O_CLOEXEC);
+			verify(dup2(Null, STDIN_FILENO) == STDIN_FILENO);
+
+			struct stat Before, After;
+			verify(!fstat(STDIN_FILENO, &Before));
+			verify(!console.OpenInput() && errno == ENXIO);
+			verify(!console.OpenOutput() && errno == ENXIO);
+			verify(!fstat(STDIN_FILENO, &After) && Before.st_rdev == After.st_rdev);
+			verify(console.GetOriginalInputHandle() == OriginalInput);
+		});
+
+		Process.wait_success();
 	}
 }
 

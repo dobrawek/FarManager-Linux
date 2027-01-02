@@ -6,7 +6,7 @@
 z listy `SRCS` w `makefile_gcc` natywnym GCC, plik po pliku, i służy do prowadzenia portu.
 Nie linkuje Fara. Kompilacja dla Windows pozostaje bez zmian.
 
-Wymagania: Linux x86_64, glibc z `statx`, `renameat2` i `fchmodat` bez podążania za dowiązaniami, zamontowany `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config, libsystemd, libelf (elfutils), GTK 3 z obsługą X11 i libX11 1.7+ z plikami deweloperskimi (np. `libsystemd-dev`, `libelf-dev`, `libgtk-3-dev`, `libx11-dev`). Testy wymagają też `xvfb-run` (np. `xvfb`, `xauth`), ale nie sesji graficznej.
+Wymagania: Linux x86_64, glibc z `statx`, `renameat2` i `fchmodat` bez podążania za dowiązaniami, zamontowany `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config, libsystemd, libelf (elfutils), ICU (icu-i18n), GTK 3 z obsługą X11 i libX11 1.7+ z plikami deweloperskimi (np. `libsystemd-dev`, `libelf-dev`, `libicu-dev`, `libgtk-3-dev`, `libx11-dev`). Testy wymagają też `xvfb-run` (np. `xvfb`, `xauth`), ale nie sesji graficznej.
 
 Testowano tylko z glibc 2.43 i GCC 15.2.0: kompilację przeniesionych plików i ich testy jednostkowe, nie samego Fara. Minimalna wersja glibc nie jest znana, inne biblioteki C nie były testowane.
 
@@ -132,7 +132,12 @@ Terminal (`console`, `platform.terminal`) w Linuksie:
 - Terminale nie udostępniają układu klawiatury: kody klawiszy pochodzą z układu US, a znaki spoza niego, np. Alt+ą, mają kod 0 i właściwy `UnicodeChar`. Kombinacje z Win są ignorowane.
 - Znaki sterujące w tytułach są zastępowane, a katalogi (`OSC 7`) kodowane procentowo, więc nie da się w nich przemycić sekwencji.
 - Testy używają prawdziwych pseudoterminali, ale nie prawdziwych emulatorów terminala: wyjście sprawdza minimalny emulator w `platform.terminal.cpp`. Działają też oryginalne testy `console.vt_*`. `ScreenBuf` jest testowany bez `Flush`, który wymaga makr i menedżera okien i nie da się go jeszcze zlinkować.
-- Nieprzeniesione, błędy linkera: paleta, zmiana rozmiaru okna, przewijanie, `unstash_output`, aliasy, strony kodowe, układy klawiatury, `SetControlHandler`, wykrywanie klastrów grafemów. `wAttributes` w `get_console_screen_buffer_info` ma zawsze wartość 0, bo wymaga palety: należy używać `GetTextAttributes`.
+- `SetPalette` zmienia kolory tylko wtedy, gdy terminal najpierw poda obecne (`OSC 4`), bo są one przywracane przy wyjściu, wstrzymaniu i sygnałach kończących proces. W przeciwnym razie kończy się błędem i niczego nie zmienia. `TERM=linux` i `TERM=dumb` to `ENOTSUP`.
+- Zapytania o paletę i klastry grafemów (tryb 2027) czekają 1 sekundę. Po jednym przekroczeniu czasu nie ma kolejnych do następnego wejścia. Nieznany stan klastrów grafemów jest uznawany za wyłączony.
+- `SetSize` i `SetScreenBufferSize` robią to samo: proszą terminal o zmianę rozmiaru okna, co najmniej 20x10. Wiele terminali to ignoruje. Jeśli po 500 ms rozmiar nie jest taki jak żądany, jest to `ENOTSUP`. Maksymalizacja to też tylko prośba, jej wynik nie jest znany.
+- Strony kodowe: tylko UTF-8, pozostałe to `ENOTSUP`. Jest jeden bufor ekranu, `SetActiveScreenBuffer` przyjmuje tylko bieżące wyjście. `GetWindow` zawsze zwraca null: okno i jego ikona należą do terminala.
+- `OpenInput` i `OpenOutput` zastępują przekierowane standardowe wejście i wyjście przez `/dev/tty`, a oryginalne pozostają dostępne. Przekierowane stderr pozostaje bez zmian.
+- Nieprzeniesione, błędy linkera: przewijanie, `unstash_output`, aliasy, układy klawiatury, `SetControlHandler`, `SetWindowRect`. `wAttributes` w `get_console_screen_buffer_info` ma zawsze wartość 0, bo wymaga zapytania do terminala: należy używać `GetTextAttributes`.
 
 Schowek (`clipboard`, `platform.clipboard`) w Linuksie:
 - Schowek systemowy to zaznaczenie `CLIPBOARD` serwera X, obsługiwane przez GTK 3 w osobnym wątku. Wątek rusza przy pierwszym użyciu schowka. Zaznaczenie wklejane środkowym przyciskiem myszy (`PRIMARY`) nie jest używane.
@@ -151,13 +156,19 @@ Schowek (`clipboard`, `platform.clipboard`) w Linuksie:
 
 Klawiatura (`keyboard`) w Linuksie:
 - Obliczanie i konwersja klawiszy są oryginalne: `InputRecordToKey`, `KeyToInputRecord`, `TranslateKeyToVK`, `FarKeyToInputRecord`, `KeyNameToKey`, `KeyToText`, `KeyToKeyLayout`.
+- `Xlat` zamienia znaki w obu kierunkach według `XLat.Table1` i `XLat.Table2` oraz stosuje reguły `XLat.Rules1`–`XLat.Rules3`. Terminal nie podaje bieżącego układu ani nie pozwala go przełączyć, więc Far pomija `XLat.Layouts` i reguły przypisane do konkretnych układów.
 - `GetInputRecord` czeka jednocześnie na konsolę i na zdarzenie z `main_loop_process_messages`, bez aktywnego odpytywania. Zdarzenie można ustawić z dowolnego wątku, przed oczekiwaniem lub w jego trakcie, także w środku sekwencji. Kilka sygnałów przed oczekiwaniem to jeden. Jeśli jest też wejście, ma pierwszeństwo, a zdarzenie pozostaje. Wejście powinien czytać tylko jeden wątek.
 - `GetInputRecord`, `PeekInputRecord` i `WaitKey` kompilują się, ale nie da się ich jeszcze zlinkować: wymagają makr, wtyczek i menedżera okien. Testy obejmują to, z czego korzystają: oczekiwanie i obliczenia.
 - Jeśli terminal zniknął, a `SIGHUP` jest ignorowany (w przeciwnym razie kończy proces), Far dostaje polecenie zakończenia, tak jak po zamknięciu okna w Windows. Wszystko, co nadal czeka na klawisz, dostaje Esc, najwyżej 5 razy na sekundę. Ta część nie jest przetestowana.
 - Znak powyżej U+FFFF, np. emoji, nie ma kodu klawisza: klawisz to `KEY_NONE`, a znak jest tylko w `INPUT_RECORD`. Nie da się go więc jeszcze wpisać.
 - Układ to zawsze US: nie ma układów narodowych, martwych klawiszy ani wykrywania AltGr. Alt+ą to `KEY_ALT` + U+0105, a nie Alt+A. `KeyToKeyLayout` znajduje odpowiednik z układu US tylko wtedy, gdy jest on w tabelach XLat.
 - Terminale nie udostępniają ustawień systemu, więc obowiązują wartości domyślne: kółko przewija 3 wiersze lub znaki, a powtarzanie to 500 ms i około 16 na sekundę.
-- `interf` jest przeniesiony tylko na tyle, żeby się skompilował i żeby dało się zlinkować `UpdateScreenSize`, jego testy nie są linkowane. `InitConsole`, `CloseConsole`, ikony, tryb pełnoekranowy i Ctrl+Break to błędy linkera. Tak samo `SetFLockState` (klawisze Lock) i `xlat_initialize`. `Xlat` konwertuje tekst, ale nie przełącza układu.
+- `InitConsole`, `CloseConsole` i `SetVideoMode` z `interf` są przeniesione, ale tylko kompilowane: wymagają menedżera okien i `log` (`logging::show`), więc nie da się jeszcze zlinkować ani ich, ani testów `interf`. Testy obejmują funkcje `console`, które są przez nie wywoływane.
+  - `InitConsole` kończy się błędem z komunikatem, jeśli nie ma terminala, nie obsługuje on sekwencji sterujących albo nie da się odczytać jego rozmiaru lub ustawić trybu.
+  - Ctrl+C to zwykły klawisz, nie ma Ctrl+Break. Sygnały przywracają terminal i od razu kończą proces, bez zwykłego zamykania Fara.
+  - Początkowy tytuł nie jest znany, terminal przywraca go sam, jeśli potrafi. Ikon nie da się zmienić, więc `consoleicons` i opcje `Interface.SetIcon`, `IconIndex` i `SetAdminIcon` są tylko w Windows. `IsConsoleFullscreen` zawsze zwraca false: dotyczy sprzętowego trybu tekstowego.
+  - Alt+F9 prosi terminal o zmaksymalizowanie lub przywrócenie okna, a przy wyłączonej opcji `AltF9` o przełączenie między 80x25 i 80x50.
+- `SetFLockState` (klawisze Lock) to błąd linkera. `xlat_initialize` jest tylko w Windows: ładuje układy klawiatury.
 
 Tekst, czas i oczekiwanie w Linuksie:
 - Zmiana wielkości liter i klasy znaków używają locale `C.UTF-8`, niezależnie od ustawień użytkownika. Jeśli go nie ma, używane jest locale użytkownika, a w ostateczności tylko ASCII. Dla rzadkich znaków wyniki mogą się różnić od Windows.
@@ -172,7 +183,7 @@ Tekst, czas i oczekiwanie w Linuksie:
   - Inaczej niż w Windows, wątek, który zakończył się bez odblokowania, nie zwalnia muteksu, dopóki nie zakończy się proces lub nie zostaną zniszczone wszystkie obiekty o tej nazwie. Obiektów utworzonych przed `fork` nie należy używać w procesie potomnym.
   - Nie jest to `handle`: `wait`, `is_signaled`, `wait_any` i `wait_all` z muteksem, samym lub razem z czymkolwiek innym, to błędy kompilacji. Far ich nie używa.
 - `os::shared_mutex` to `std::shared_mutex`: w obrębie jednego procesu, nierekurencyjny.
-- Nieprzeniesione, błędy linkera: timery, sortowanie językowe i niezmienne (invariant), wyszukiwanie rozmyte, locale użytkownika. Nazwane zdarzenia kończą się błędem `ENOTSUP`.
+- Nieprzeniesione, błędy linkera: timery, wyszukiwanie rozmyte, locale użytkownika. Nazwane zdarzenia kończą się błędem `ENOTSUP`.
 
 Wyrażenia regularne (`RegExp`) w Linuksie:
 - To oryginalny silnik, działają też jego oryginalne testy. W testach `exception.cpp` jest kompilowany bez logowania i śladów stosu (`EXCEPTION_NO_LOG_AND_TRACER`), bo `log` i `tracer` nie są przeniesione. Sam Far nigdy nie używa tego trybu.
@@ -183,7 +194,8 @@ Wyrażenia regularne (`RegExp`) w Linuksie:
 - Klasy używają tej samej mapy bitowej 8 KB co w Windows, a znaki powyżej U+FFFF są posortowaną listą zakresów. Optymalizacja pierwszego znaku ich nie pomija.
 
 Interfejs użytkownika i ustawienia w Linuksie:
-- Dialogi, menu, pola edycji, filtry, kolorowanie plików, historia, makra, menedżer wtyczek i bazy danych kompilują się, ale większość `interf` i potrzebnych im plików nie jest jeszcze przeniesiona, więc niczego z tego nie da się uruchomić.
+- Dialogi, menu, pola edycji, filtry, kolorowanie plików, historia, makra, menedżer wtyczek i bazy danych kompilują się, ale część potrzebnych im plików nie jest jeszcze przeniesiona, więc niczego z tego nie da się uruchomić.
+- Przy obsłudze list w oknach dialogowych i wyników makr `os::memory::is_pointer` odrzuca małe liczby i sprawdza w `/proc/self/maps`, czy adres należy do obszaru z prawem odczytu. Gdy mapa jest niedostępna, zwraca fałsz. Za istnienie obiektu właściwego typu nadal odpowiada wywołujący.
 - Testy obejmują pola edycji, `use_forward_slashes`, `open_stream`, `copy_file` i rezerwowanie skrótów w menu. `configdb`, `fnparse`, `hilight`, `map_file`, `plugins` i `sqlitedb` są tylko kompilowane: ich testów nie da się zlinkować, dopóki nie zostaną przeniesione `log` i inne.
 - Czas podwójnego kliknięcia to 500 ms, czyli wartość domyślna w Windows: terminale go nie udostępniają.
 - Kody klawiszy mają tylko 16 bitów na znak, więc znaki powyżej U+FFFF nie mogą być jeszcze klawiszami. W ustawieniach kolorowania plików są zapisywane w `Mark`, a dawne `MarkChar` ma wartość 0.
@@ -193,7 +205,7 @@ Interfejs użytkownika i ustawienia w Linuksie:
   - `System.Executor`: `~` to `%HOME%`, `Comspec` to `%SHELL%`, `ComspecArguments` to `-c {0}`. `execute` nie jest przeniesiony, więc dwóch ostatnich nic jeszcze nie używa. Musi on przekazywać `{0}` jako jeden osobny argument.
   - `System.QuotedSymbols` zawiera dodatkowo `$*?|<>#~"\`, tabulator i znak nowego wiersza. Nazwy są nadal tylko ujmowane w `"`, co nie wyłącza w powłoce znaków `$`, `` ` ``, `"` i `\`.
   - Grupa masek `exec` to `*.sh,*.run,*.appimage`. Prawo do wykonywania nie jest brane pod uwagę.
-  - `System.Sort.DigitsAsNumbers` jest włączone, jak w Windows 7+. Samo sortowanie (`adjust_comparer`) jest nadal błędem linkera.
+  - `System.Sort.DigitsAsNumbers` jest włączone, jak w Windows 7+.
   - Nie ma `Panel.Info.InfoComputerNameFormat` ani `InfoUserNameFormat`: to formaty nazw Windows.
 - Ustawienia globalne (`GetFarIniString`, `GetFarIniInt`) są w pliku `<ścieżka pliku wykonywalnego>.ini`, zob. `Far.exe.example.ini`. Wielkość liter w nazwach nie ma znaczenia, liczy się pierwsza sekcja i pierwszy klucz, `;` zaczyna komentarz tylko na początku wiersza. Plik jest w UTF-8 albo w UTF-16LE z BOM. Jeśli nie da się go odczytać, bez komunikatu używane są wartości domyślne. Kod odczytu (`os::GetPrivateProfileString`, `os::GetPrivateProfileInt`) jest przetestowany.
 
@@ -241,3 +253,13 @@ Uruchamianie (`main.cpp`) w Linuksie:
 - Oryginalna kolejka komunikatów wybudza pętlę obsługi wejścia. Zmiany w `/proc/self/mountinfo` sygnalizują potrzebę ponownego odczytu listy montowań. Zmiany w `/etc/localtime` i `/etc/locale.conf` wykrywane przez inotify unieważniają pamięć podręczną ustawień regionalnych Fara. Proces zachowuje bieżące ustawienia regionalne i odziedziczone środowisko.
 - Powiadomienia o zasilaniu trafiają do aktywnych odbiorców po zdarzeniach `power_supply` z jądra. Far nie odpytuje okresowo baterii. Jeśli kontener blokuje jedno ze źródeł, pozostałe nadal działają.
 - `FileSystemWatcher` obserwuje przez inotify jeden katalog i jego bezpośrednią zawartość. Łączy zwykłe zmiany w najwyżej jedno żądanie odświeżenia na sekundę. Przeniesienie, usunięcie lub odmontowanie katalogu albo przepełnienie kolejki przerywa obserwację i od razu wywołuje żądanie odświeżenia. Podczas odświeżania `restart_if_needed()` ponawia próbę obserwacji pod pierwotną ścieżką.
+
+
+Sortowanie (`string_sort`) w Linuksie:
+- Porządek binarny porównuje wartości znaków. Niezmienny korzysta z tablic ICU `root` i stawia wielkie litery przed małymi. Językowy używa ustawień `LC_ALL`, `LC_COLLATE` lub `LANG` w tej kolejności. Dla polskich reguł ustaw np. `LC_COLLATE=pl_PL.UTF-8` przy pustym `LC_ALL`.
+- Domyślnie sortowanie językowe ignoruje wielkość liter i porównuje ciągi cyfr jako liczby. Przy równych liczbach więcej zer wiodących daje wcześniejszą pozycję. ICU dzieli ciągi dłuższe niż 254 cyfry znaczące na części. W trybie językowym nazwy z niepoprawnymi bajtami UTF-8 trafiają za poprawne i są porównywane binarnie z uwzględnieniem wybranych opcji.
+
+### Postęp i powiadomienia w terminalu
+
+- Far wysyła sekwencję `OSC 9;4`, aby wskazać postęp, wstrzymanie, błąd lub operację o nieznanym czasie trwania. Sposób prezentacji zależy od terminala. Na konsoli wirtualnej Linuksa (`TERM=linux`) Far pomija tę sekwencję.
+- `taskbar::flash()` wysyła sygnał terminala (`BEL`). Terminal decyduje, czy mignąć, wydać dźwięk lub pozostać bez reakcji, również przy aktywnym oknie. Far nie wysyła postępu ani sygnału przy przekierowanym wyjściu lub `TERM=dumb`.

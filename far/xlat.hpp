@@ -46,7 +46,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 //----------------------------------------------------------------------------
 
+#ifdef _WIN32
 void xlat_initialize();
+#endif
 void Xlat(std::span<wchar_t> Data, unsigned long long Flags);
 void xlat_observe_tables(function_ref<void(wchar_t, wchar_t)> Observer);
 

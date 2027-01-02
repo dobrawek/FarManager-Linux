@@ -38,18 +38,29 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // Internal:
 
 // Platform:
+#ifdef _WIN32
 #include "platform.imports.hpp"
+#endif
 
 // Common:
 #include "common/algorithm.hpp"
+#ifdef _WIN32
 #include "common/string_utils.hpp"
+#else
+#include "common/scope_exit.hpp"
+#endif
 
 // External:
+#ifndef _WIN32
+#include <cinttypes>
+#include <cstdio>
+#endif
 
 //----------------------------------------------------------------------------
 
 namespace os::memory
 {
+#ifdef _WIN32
 	namespace local
 	{
 		namespace detail
@@ -60,9 +71,11 @@ namespace os::memory
 			}
 		}
 	}
+#endif
 
 	bool is_pointer(const void* Address)
 	{
+#ifdef _WIN32
 		static const auto info = []
 		{
 			SYSTEM_INFO Info;
@@ -75,13 +88,45 @@ namespace os::memory
 			std::bit_cast<uintptr_t>(Address),
 			std::bit_cast<uintptr_t>(info.lpMaximumApplicationAddress)
 		);
+#else
+		return is_pointer(std::bit_cast<uintptr_t>(Address));
+#endif
 	}
 
 	bool is_pointer(uintptr_t const Address)
 	{
+#ifdef _WIN32
 		return is_pointer(std::bit_cast<void const*>(Address));
+#else
+		// The plugin API also passes small integers as pointers.
+		if (Address <= std::numeric_limits<uint16_t>::max())
+			return false;
+
+		// Check the actual mappings, including high addresses on systems with
+		// five-level paging. Do not dereference the pointer or cache the map.
+		const auto SavedError = errno;
+		SCOPE_EXIT{ errno = SavedError; };
+
+		const auto Maps = std::fopen("/proc/self/maps", "re");
+		if (!Maps)
+			return false;
+		SCOPE_EXIT{ std::fclose(Maps); };
+
+		uintptr_t Begin, End;
+		char Access;
+		while (std::fscanf(Maps, "%" SCNxPTR "-%" SCNxPTR " %c%*[^\n]", &Begin, &End, &Access) == 3)
+		{
+			if (Address < Begin)
+				return false;
+			if (Address < End)
+				return Access == 'r';
+		}
+
+		return false;
+#endif
 	}
 
+#ifdef _WIN32
 	void enable_low_fragmentation_heap()
 	{
 		// Starting with Windows Vista, the system uses the low-fragmentation heap (LFH) as needed to service memory allocation requests.
@@ -108,6 +153,7 @@ namespace os::memory
 			imports.HeapSetInformation(i, HeapCompatibilityInformation, &HeapFragValue, sizeof(HeapFragValue));
 		}
 	}
+#endif
 }
 
 #ifdef ENABLE_TESTS
@@ -120,4 +166,36 @@ TEST_CASE("os.memory.is_pointer")
 	REQUIRE(!os::memory::is_pointer(42));
 	REQUIRE(os::memory::is_pointer("42"));
 }
+
+#ifndef _WIN32
+#include <sys/mman.h>
+
+TEST_CASE("os.memory.is_pointer.posix")
+{
+	using os::memory::is_pointer;
+	REQUIRE(!is_pointer(uintptr_t{ 0xFFFF }));
+	REQUIRE(!is_pointer(INVALID_HANDLE_VALUE));
+	REQUIRE(!is_pointer(std::numeric_limits<uintptr_t>::max()));
+
+	int Local{};
+	const auto Heap = std::make_unique<int>();
+	REQUIRE(is_pointer(&Local));
+	REQUIRE(is_pointer(std::bit_cast<uintptr_t>(Heap.get())));
+
+	const auto PageSize = sysconf(_SC_PAGESIZE);
+	REQUIRE(PageSize > 0);
+	const auto Size = static_cast<size_t>(PageSize);
+	const auto Mapping = mmap({}, 2 * Size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	REQUIRE(Mapping != MAP_FAILED);
+	SCOPE_EXIT{ munmap(Mapping, 2 * Size); };
+
+	const auto SecondPage = static_cast<char*>(Mapping) + Size;
+	REQUIRE(is_pointer(SecondPage));
+	REQUIRE(!mprotect(SecondPage, Size, PROT_NONE));
+	REQUIRE(is_pointer(SecondPage - 1));
+	REQUIRE(!is_pointer(SecondPage));
+	REQUIRE(!mprotect(SecondPage, Size, PROT_READ));
+	REQUIRE(is_pointer(SecondPage));
+}
+#endif
 #endif

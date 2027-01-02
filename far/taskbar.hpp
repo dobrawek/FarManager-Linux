@@ -5,7 +5,7 @@
 /*
 taskbar.hpp
 
-Windows 7 taskbar support
+Taskbar progress and notifications (Windows 7 and VT terminals)
 */
 /*
 Copyright © 2009 Far Group

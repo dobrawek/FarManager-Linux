@@ -435,7 +435,9 @@ static void detach(point const& ConsoleSize, rectangle const& ConsoleWindowRect)
 {
 	auto Aliases = console.GetAllAliases();
 
+#ifdef _WIN32
 	consoleicons::instance().restore_icon();
+#endif
 
 	FlushInputBuffer();
 	ClearKeyQueue();

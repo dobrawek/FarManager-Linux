@@ -1175,7 +1175,9 @@ namespace logging
 	{
 		console.UpdateMode(console.GetInputHandle(), ENABLE_EXTENDED_FLAGS | ENABLE_QUICK_EDIT_MODE, ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT);
 
+#ifdef _WIN32
 		consoleicons::instance().set_icon(FAR_ICON_LOG);
+#endif
 
 		console.SetTitle(L"Far Log Viewer: "sv + PipeName);
 		console.SetTextAttributes(colors::NtColorToFarColor(F_LIGHTGRAY | B_BLACK));

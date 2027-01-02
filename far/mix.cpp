@@ -43,7 +43,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "cmdline.hpp"
 #include "dlgedit.hpp"
 #include "strmix.hpp"
+#ifndef MIX_NO_LOG
 #include "log.hpp"
+#endif
 
 // Platform:
 #include "platform.hpp"
@@ -103,10 +105,14 @@ string MakeTemp(string_view Prefix, bool const WithTempPath, string_view const U
 	if (WithTempPath)
 	{
 		// BUGBUG check result
+#ifdef MIX_NO_LOG
+		(void)os::fs::GetTempPath(strPath);
+#else
 		if (!os::fs::GetTempPath(strPath))
 		{
 			LOGWARNING(L"GetTempPath(): {}"sv, os::last_error());
 		}
+#endif
 	}
 	else if(!UserTempPath.empty())
 	{

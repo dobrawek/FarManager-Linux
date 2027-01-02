@@ -241,9 +241,13 @@ namespace char_width
 		return Result > 1;
 	}
 
-#ifdef _WIN32 // The VT queries and the logger are not ported yet
 	bool is_grapheme_clusters_on()
 	{
+#ifndef _WIN32
+		// The heuristics below do not work here: a combining character takes no space in any terminal, with the clusters or without them.
+		// If the terminal does not tell, we do not know that they are on. It is not remembered: there might be no terminal yet.
+		return console.is_grapheme_clusters_on().value_or(false);
+#else
 		static const auto Result = []
 		{
 			if (const auto IsOn = console.is_grapheme_clusters_on(); IsOn)
@@ -258,6 +262,6 @@ namespace char_width
 		}();
 
 		return Result;
-	}
 #endif
+	}
 }

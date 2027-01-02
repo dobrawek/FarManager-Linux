@@ -81,6 +81,14 @@ NATIVE_LIBS += $(GTK_LIBS)
 # As system headers: they are not expected to compile without warnings with our flags
 $(OBJDIR)platform.clipboard.o: CPPFLAGS += $(patsubst -I%,-isystem %,$(shell pkg-config --cflags gtk+-3.0 gdk-x11-3.0 x11))
 
+# Invariant and linguistic sorting, see string_sort.cpp
+ICU_LIBS := $(shell pkg-config --libs icu-i18n)
+ifeq (,$(ICU_LIBS))
+$(error ICU is not found. Install its development files, e.g. libicu-dev, and pkg-config)
+endif
+NATIVE_LIBS += $(ICU_LIBS)
+$(OBJDIR)string_sort.o: CPPFLAGS += $(patsubst -I%,-isystem %,$(shell pkg-config --cflags icu-i18n))
+
 # The tests are linked only with the code they use, see TEST_SRCS
 CPPFLAGS += -ffunction-sections -fdata-sections
 
@@ -236,6 +244,7 @@ READY_SRCS = \
 	platform.cpp \
 	platform.env.cpp \
 	platform.fs.cpp \
+	platform.memory.cpp \
 	platform.security.cpp \
 	platform.terminal.cpp \
 	plclass.cpp \
@@ -261,6 +270,7 @@ READY_SRCS = \
 	string_sort.cpp \
 	string_utils.cpp \
 	strmix.cpp \
+	taskbar.cpp \
 	testing.cpp \
 	tinyxml.cpp \
 	treelist.cpp \
@@ -311,14 +321,17 @@ TEST_SRCS = \
 	platform.cpp \
 	platform.env.cpp \
 	platform.fs.cpp \
+	platform.memory.cpp \
 	platform.terminal.cpp \
 	plugapi.cpp \
 	RegExp.cpp \
 	string_sort.cpp \
 	string_utils.cpp \
+	taskbar.cpp \
 	testing.cpp \
 	vmenu.cpp \
 	wm_listener.cpp \
+	xlat.cpp \
 
 # More tests without editing this file: EXTRA_TEST_SRCS=my_test.cpp
 TEST_SRCS += $(EXTRA_TEST_SRCS)
@@ -328,9 +341,11 @@ TEST_SRCS += $(EXTRA_TEST_SRCS)
 # - format.cpp adds the thousands separator from locale.cpp, so here it is the same fmt without that addition.
 # - exception.cpp needs log.cpp and tracer.cpp, so here it is without logging and everything that prints the stack:
 #   exceptions can be thrown and caught, but their to_string() is a linker error.
-TEST_DEPS = $(patsubst %,$(OBJDIR)%.no_tests.o,char_width colormix datetime exception interf locale scrbuf strmix) $(OBJDIR)fmt.o
+TEST_DEPS = $(patsubst %,$(OBJDIR)%.no_tests.o,char_width colormix datetime exception interf locale mix scrbuf strmix) $(OBJDIR)fmt.o
 
 $(OBJDIR)exception.no_tests.o: CPPFLAGS += -D EXCEPTION_NO_LOG_AND_TRACER
+# taskbar uses ToPercent. The logger in MakeTemp would pull in log.cpp even with --gc-sections.
+$(OBJDIR)mix.no_tests.o: CPPFLAGS += -D MIX_NO_LOG
 
 $(OBJDIR)%.no_tests.o: %.cpp
 	@echo "$< (without tests)"
