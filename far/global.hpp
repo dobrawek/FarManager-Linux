@@ -56,7 +56,9 @@ public:
 	global();
 	~global();
 
+#ifdef _WIN32
 	HANDLE MainThreadHandle() const {return m_MainThreadHandle.native_handle();}
+#endif
 	bool IsMainThread() const {return os::get_current_thread_id() == m_MainThreadId;}
 	std::chrono::steady_clock::duration FarUpTime() const;
 
@@ -109,7 +111,9 @@ public:
 
 private:
 	DWORD m_MainThreadId;
+#ifdef _WIN32
 	os::handle m_MainThreadHandle;
+#endif
 	std::chrono::steady_clock::time_point m_FarStartTime;
 
 public:

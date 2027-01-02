@@ -57,13 +57,16 @@ public:
 	bool retry();
 
 private:
+#ifdef _WIN32
 	void initialize_ui();
 
 	COORD m_BufferSize;
 	os::handle m_Screen;
-	std::new_handler m_OldHandler{};
+
 	crt_new_handler m_OldCrtHandler{};
 	int m_OldCrtMode{};
+#endif
+	std::new_handler m_OldHandler{};
 };
 
 #endif // NEW_HANDLER_HPP_2B8C1974_7EFE_41DA_A92F_545A01D34A08

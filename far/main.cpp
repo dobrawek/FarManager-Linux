@@ -559,8 +559,11 @@ static run_mode get_run_mode_impl(std::span<const wchar_t* const> const Args)
 	if (in_closed_range(1u, Args.size(), 3u) && isArg(L"clearcache"sv))
 		return run_mode::clear_cache;
 
+#ifdef _WIN32
+	// The log viewer is a separate process only in Windows
 	if (Args.size() == 2 && logging::is_log_argument(Args[0]))
 		return run_mode::logger;
+#endif
 
 	if (Args.size() == 1 && (isArg(L"?") || isArg(L"h")))
 		return run_mode::help;
@@ -634,8 +637,10 @@ static std::optional<int> ProcessServiceModes(run_mode const RunMode, std::span<
 			return EXIT_SUCCESS;
 		}
 
+#ifdef _WIN32
 	case run_mode::logger:
 		return logging::main(Args[1]);
+#endif
 
 	case run_mode::help:
 		ShowVersion(true);

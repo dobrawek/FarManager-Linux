@@ -37,6 +37,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // Internal:
 #include "encoding.hpp"
+#ifdef _WIN32
 #include "log.hpp"
 #include "map_file.hpp"
 #include "pathmix.hpp"
@@ -57,6 +58,15 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // External:
 
 #include <crtdbg.h>
+#else
+#include "platform.fs.hpp"
+#include "common/scope_exit.hpp"
+#include <csignal>
+#include <cstdio>
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <pthread.h>
+#endif
 
 #if !LIBRARY(MSVC)
 #include <cxxabi.h>
@@ -67,6 +77,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 namespace os::debug
 {
+#ifdef _WIN32
 	bool is_debugger_present()
 	{
 		return IsDebuggerPresent() != FALSE;
@@ -321,6 +332,118 @@ namespace os::debug
 		return (frameContext.FrameType & STACK_FRAME_TYPE_INLINE) != 0;
 	}
 
+#else
+	bool is_debugger_present()
+	{
+		// Tracing in Linux is per thread.
+		const auto Saved = errno;
+		SCOPE_EXIT{ errno = Saved; };
+		const auto Status = std::fopen("/proc/thread-self/status", "re");
+		if (!Status)
+			return false;
+		SCOPE_EXIT{ std::fclose(Status); };
+
+		char Line[256];
+		while (std::fgets(Line, sizeof(Line), Status))
+		{
+			int Pid;
+			if (std::sscanf(Line, "TracerPid: %d", &Pid) == 1)
+				return Pid > 0;
+		}
+		return false;
+	}
+
+	void breakpoint()
+	{
+		std::raise(SIGTRAP);
+	}
+
+	void breakpoint_if_debugging()
+	{
+		if (is_debugger_present())
+			breakpoint();
+	}
+
+	void print(const wchar_t* const Str)
+	{
+		const auto Text = encoding::utf8::get_bytes(Str);
+		std::fwrite(Text.data(), 1, Text.size(), stderr);
+	}
+
+	void print(string const& Str)
+	{
+		print(Str.c_str());
+	}
+
+	void set_thread_name(const wchar_t* const Name)
+	{
+		// Linux comm has 16 bytes including the terminator.
+		auto Text = encoding::utf8::get_bytes(Name);
+		if (Text.size() > 15)
+		{
+			auto Size = 15uz;
+			while (Size && (static_cast<unsigned char>(Text[Size]) & 0xC0) == 0x80)
+				--Size;
+			Text.resize(Size);
+		}
+
+		if (const auto Error = pthread_setname_np(pthread_self(), Text.c_str()))
+			errno = Error;
+	}
+
+	void set_thread_name(string const& Name)
+	{
+		set_thread_name(Name.c_str());
+	}
+
+	string get_thread_name()
+	{
+		char Name[16];
+		if (const auto Error = pthread_getname_np(pthread_self(), Name, sizeof(Name)))
+		{
+			errno = Error;
+			return {};
+		}
+		return encoding::utf8::get_chars(Name);
+	}
+
+	[[gnu::noinline]]
+	std::vector<stack_frame> current_stacktrace(size_t const FramesToSkip, size_t const FramesToCapture)
+	{
+		if (!FramesToCapture || FramesToSkip >= static_cast<size_t>(INT_MAX - 1))
+			return {};
+
+		const auto Skip = FramesToSkip + 1; // this function
+		const auto Limit = Skip + std::min(FramesToCapture, static_cast<size_t>(INT_MAX) - Skip);
+		std::vector<void*> Addresses(std::min(128uz, Limit));
+		for (;;)
+		{
+			const auto Count = static_cast<size_t>(backtrace(Addresses.data(), static_cast<int>(Addresses.size())));
+			if (Count <= Skip)
+				return {};
+
+			if (Count < Addresses.size() || Count == Limit)
+			{
+				std::vector<stack_frame> Result;
+				Result.reserve(Count - Skip);
+				for (size_t i = Skip; i != Count; ++i)
+					Result.push_back({ std::bit_cast<uintptr_t>(Addresses[i]), 0 });
+				return Result;
+			}
+			Addresses.resize(std::min(Limit, Addresses.size() * 2));
+		}
+	}
+
+	std::vector<stack_frame> exception_stacktrace()
+	{
+		// The Itanium C++ ABI has no saved throw context. A backtrace
+		// taken now would describe the catch site instead.
+		if (std::current_exception())
+			errno = ENOTSUP;
+		return {};
+	}
+#endif
+
 #if !LIBRARY(MSVC)
 	static bool demangle_abi(const char* const SymbolName, string& Dest)
 	{
@@ -344,6 +467,7 @@ namespace os::debug
 	}
 #endif
 
+#ifdef _WIN32
 	constexpr auto UndecorateFlags =
 		UNDNAME_NO_FUNCTION_RETURNS |
 		UNDNAME_NO_ALLOCATION_MODEL |
@@ -945,3 +1069,68 @@ namespace os::debug::symbols
 		}
 	}
 }
+#else
+	string demangle(const char* const SymbolName)
+	{
+		string Result;
+		if (!demangle_abi(SymbolName, Result))
+			Result = encoding::utf8::get_chars(SymbolName);
+		return Result;
+	}
+
+	void demangle(string& SymbolName)
+	{
+		demangle_abi(encoding::utf8::get_bytes(SymbolName).c_str(), SymbolName);
+	}
+}
+
+namespace os::debug::symbols
+{
+	void get(
+		std::span<stack_frame const> const BackTrace,
+		function_ref<void(uintptr_t, uintptr_t, string_view, bool, symbol, location)> const Consumer
+	)
+	{
+		for (const auto& Frame: BackTrace)
+		{
+			Dl_info Info{};
+			if (!dladdr(std::bit_cast<void const*>(Frame.Address), &Info))
+			{
+				Consumer(Frame.Address, 0, {}, false, {}, {});
+				continue;
+			}
+
+			const auto Base = std::bit_cast<uintptr_t>(Info.dli_fbase);
+			const auto Module = Info.dli_fname? os::fs::from_native(Info.dli_fname) : string{};
+			const auto Name = Info.dli_sname? demangle(Info.dli_sname) : string{};
+			const auto Offset = Info.dli_saddr? Frame.Address - std::bit_cast<uintptr_t>(Info.dli_saddr) : 0;
+			Consumer(Frame.Address, Base, Module, false, { Name, Offset }, {});
+		}
+	}
+}
+#endif
+
+#if defined(ENABLE_TESTS) && !defined(_WIN32)
+#include "testing.hpp"
+
+TEST_CASE("platform.debug.posix.thread_name")
+{
+	char Saved[16];
+	REQUIRE(!pthread_getname_np(pthread_self(), Saved, sizeof(Saved)));
+	SCOPE_EXIT{ pthread_setname_np(pthread_self(), Saved); };
+
+	os::debug::set_thread_name(L"1234567890123\x105");
+	REQUIRE(os::debug::get_thread_name() == L"1234567890123\x105"sv);
+	os::debug::set_thread_name(L"12345678901234\x105"s);
+	REQUIRE(os::debug::get_thread_name() == L"12345678901234"sv);
+}
+
+TEST_CASE("platform.debug.posix.demangle")
+{
+	REQUIRE(os::debug::demangle("_Z3fooi") == L"foo(int)"sv);
+	REQUIRE(os::debug::demangle("ordinary_symbol") == L"ordinary_symbol"sv);
+	auto Name = L"_Z3fooi"s;
+	os::debug::demangle(Name);
+	REQUIRE(Name == L"foo(int)"sv);
+}
+#endif

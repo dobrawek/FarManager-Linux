@@ -52,6 +52,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // Common:
 #include "common/algorithm.hpp"
+#include "common/scope_exit.hpp"
 #include "common/string_utils.hpp"
 #include "common/view/enumerate.hpp"
 
@@ -61,7 +62,6 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 NIFTY_DEFINE(detail::locale, locale);
 
-// In POSIX only the invariant locale is ported. The locale of the user, i.e. locale::refresh, is a linker error.
 
 #ifdef _WIN32
 static auto is_cjk_codepage(uintptr_t const Codepage)
@@ -289,27 +289,108 @@ static auto get_month_day_names(int const Language)
 	return Names;
 }
 #else
-static auto get_english_month_day_names()
+// glibc provides wide variants, including for locales whose codeset is not UTF-8.
+static string_view wide_info(locale_t Locale, nl_item Item)
 {
-	static const auto Locale = newlocale(LC_TIME_MASK, "C", {});
+	return std::bit_cast<const wchar_t*>(nl_langinfo_l(Item, Locale));
+}
 
-	const auto get = [](nl_item const Item)
+static auto get_month_day_names(locale_t Locale)
+{
+	const auto get = [Locale](nl_item Item)
 	{
-		// It is always ASCII
-		const std::string_view Str = nl_langinfo_l(Item, Locale);
-		return string(ALL_CONST_RANGE(Str));
+		return string(wide_info(Locale, Item));
 	};
 
 	locale_names Names;
 
 	for (const auto i: std::views::iota(0uz, std::size(Names.Months)))
-		Names.Months[i] = { get(static_cast<nl_item>(MON_1 + i)), get(static_cast<nl_item>(ABMON_1 + i)) };
+		Names.Months[i] = { get(static_cast<nl_item>(_NL_WMON_1 + i)), get(static_cast<nl_item>(_NL_WABMON_1 + i)) };
 
 	for (const auto i: std::views::iota(0uz, std::size(Names.Weekdays)))
-		Names.Weekdays[i] = { get(static_cast<nl_item>(DAY_1 + i)), get(static_cast<nl_item>(ABDAY_1 + i)) };
+		Names.Weekdays[i] = { get(static_cast<nl_item>(_NL_WDAY_1 + i)), get(static_cast<nl_item>(_NL_WABDAY_1 + i)) };
 
 	return Names;
 }
+static auto get_english_month_day_names()
+{
+	static const auto Locale = newlocale(LC_TIME_MASK, "C", {});
+	return get_month_day_names(Locale);
+}
+
+static unsigned get_digits_grouping(std::string_view Grouping)
+{
+	unsigned Result = 0;
+	for (const unsigned char Width: Grouping)
+	{
+		// glibc on x86-64 uses 127 even when Far is built with -funsigned-char.
+		if (Width == std::numeric_limits<signed char>::max())
+			return Result <= std::numeric_limits<unsigned>::max() / 10? Result * 10 : 0;
+
+		if (Width > 9 || Result > (std::numeric_limits<unsigned>::max() - Width) / 10)
+			return 0;
+
+		Result = Result * 10 + Width;
+	}
+	return Result;
+}
+
+struct format_info
+{
+	date_type Order;
+	wchar_t Separator;
+};
+
+static format_info parse_format(string_view Pattern, bool Date)
+{
+	format_info Result{ date_type::mdy, Date? L'/' : L':' };
+	bool FirstField = false;
+	wchar_t Separator{};
+	for (size_t i = 0; i < Pattern.size(); ++i)
+	{
+		if (Pattern[i] != L'%')
+		{
+			if (FirstField && !Separator && !std::iswspace(Pattern[i]))
+				Separator = Pattern[i];
+			continue;
+		}
+
+		i = Pattern.find_first_not_of(L"-_0^#EO123456789", i + 1);
+		if (i == Pattern.npos)
+			break;
+
+		const auto Field = Pattern[i];
+		if (Date && Field == L'F')
+			return { date_type::ymd, L'-' };
+		if (Date && Field == L'D')
+			return { date_type::mdy, L'/' };
+		if (!Date && L"TRr"sv.contains(Field))
+			return Result;
+
+		if (!(Date? L"deBbhmyY"sv : L"HIklMS"sv).contains(Field))
+			continue;
+
+		if (FirstField)
+		{
+			if (Separator)
+				Result.Separator = Separator;
+			break;
+		}
+
+		FirstField = true;
+		if (Date)
+			Result.Order = L"de"sv.contains(Field)? date_type::dmy : L"yY"sv.contains(Field)? date_type::ymd : date_type::mdy;
+	}
+	return Result;
+}
+
+static wchar_t numeric_separator(locale_t Locale, nl_item Item, wchar_t Default)
+{
+	// These two glibc items return a wide character encoded in the pointer value.
+	const auto Value = reinterpret_cast<uintptr_t>(nl_langinfo_l(Item, Locale));
+	return Value? static_cast<wchar_t>(Value) : Default;
+}
+
 #endif
 
 namespace detail
@@ -417,12 +498,12 @@ namespace detail
 #endif
 	}
 
-#ifdef _WIN32
 	void locale::refresh() const
 	{
 		if (m_Valid || m_IsInvariant)
 			return;
 
+#ifdef _WIN32
 		m_IsCJK = get_is_cjk();
 		m_DateFormat = get_date_format();
 		m_DigitsGrouping = get_digits_grouping();
@@ -433,10 +514,40 @@ namespace detail
 
 		m_LocalNames = get_month_day_names(LANG_NEUTRAL);
 		m_EnglishNames = get_month_day_names(LANG_ENGLISH);
+#else
+		constexpr auto Categories = LC_TIME_MASK | LC_NUMERIC_MASK;
+		auto User = newlocale(Categories, "", {});
+		if (!User)
+			User = newlocale(Categories, "C", {});
+
+		if (!User)
+			throw std::system_error(errno, std::generic_category(), "newlocale");
+
+		SCOPE_EXIT{ freelocale(User); };
+		const auto Date = parse_format(wide_info(User, _NL_WD_FMT), true);
+		m_DateFormat = Date.Order;
+		m_DateSeparator = Date.Separator;
+		m_TimeSeparator = parse_format(wide_info(User, _NL_WT_FMT), false).Separator;
+		m_DigitsGrouping = get_digits_grouping(nl_langinfo_l(GROUPING, User));
+		m_DecimalSeparator = numeric_separator(User, _NL_NUMERIC_DECIMAL_POINT_WC, L'.');
+		m_ThousandSeparator = numeric_separator(User, _NL_NUMERIC_THOUSANDS_SEP_WC, L',');
+		if (Global && Global->Opt)
+		{
+			const auto& Override = Global->Opt->FormatNumberSeparators;
+			if (!Override.empty())
+				m_ThousandSeparator = Override[0];
+			if (Override.size() > 1)
+				m_DecimalSeparator = Override[1];
+		}
+
+		m_LocalNames = get_month_day_names(User);
+		m_EnglishNames = get_english_month_day_names();
+		const auto Codepage = encoding::codepage::real_ansi();
+		m_IsCJK = any_of(Codepage, 932u, 936u, 949u, 950u);
+#endif
 
 		m_Valid = true;
 	}
-#endif
 }
 
 detail::locale const& invariant_locale()
@@ -444,3 +555,38 @@ detail::locale const& invariant_locale()
 	static const detail::locale s_InvariantLocale(true);
 	return s_InvariantLocale;
 }
+
+#if defined(ENABLE_TESTS) && !defined(_WIN32)
+#include "testing.hpp"
+
+TEST_CASE("locale.posix.formats")
+{
+	REQUIRE(parse_format(L"%d.%m.%Y"sv, true).Order == date_type::dmy);
+	REQUIRE(parse_format(L"%d.%m.%Y"sv, true).Separator == L'.');
+	REQUIRE(parse_format(L"%m/%d/%y"sv, true).Order == date_type::mdy);
+	REQUIRE(parse_format(L"%F"sv, true).Order == date_type::ymd);
+	REQUIRE(parse_format(L"%H.%M.%S"sv, false).Separator == L'.');
+	REQUIRE(get_digits_grouping("\3\2"sv) == 32);
+	REQUIRE(get_digits_grouping("\3\177"sv) == 30);
+	REQUIRE(get_digits_grouping("\4\3\1\1\1\1\1\1\1\1"sv) == 0);
+	REQUIRE(get_digits_grouping("\4\3\1\1\1\1\1\1\1\177"sv) == 0);
+	REQUIRE(get_digits_grouping({}) == 0);
+}
+
+TEST_CASE("locale.posix.polish")
+{
+	const auto User = newlocale(LC_TIME_MASK | LC_NUMERIC_MASK, "pl_PL.UTF-8", {});
+	if (!User)
+		SKIP("pl_PL.UTF-8 is not installed");
+
+	SCOPE_EXIT{ freelocale(User); };
+	const auto Names = get_month_day_names(User);
+	REQUIRE(Names.Weekdays[0].Full == L"niedziela");
+	REQUIRE(Names.Weekdays[3].Full == L"środa");
+	REQUIRE(Names.Months[0].Short == L"sty");
+	REQUIRE(numeric_separator(User, _NL_NUMERIC_DECIMAL_POINT_WC, L'.') == L',');
+	REQUIRE(get_digits_grouping(nl_langinfo_l(GROUPING, User)) == 3);
+	REQUIRE(parse_format(wide_info(User, _NL_WD_FMT), true).Order == date_type::dmy);
+	REQUIRE(parse_format(wide_info(User, _NL_WD_FMT), true).Separator == L'.');
+}
+#endif

@@ -516,6 +516,12 @@ namespace console_detail
 		{
 			m_Handle = Handle;
 		}
+
+		[[nodiscard]]
+		bool redirected() const
+		{
+			return m_Redirected;
+		}
 #endif
 
 protected:
@@ -3530,6 +3536,11 @@ protected:
 		static_cast<consolebuf&>(*m_StreamBuf).handle(OriginalHandle);
 		m_StreamBuffersOverrider->output_handle(OriginalHandle);
 		return true;
+	}
+
+	bool console::IsOriginalOutputRedirected() const
+	{
+		return static_cast<consolebuf const&>(*m_StreamBuf).redirected();
 	}
 
 	std::optional<string> console::QueryTerminal(string_view const Command) const

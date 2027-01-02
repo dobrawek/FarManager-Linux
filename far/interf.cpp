@@ -55,8 +55,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "taskbar.hpp"
 #include "global.hpp"
 #include "char_width.hpp"
-#ifdef _WIN32
 #include "log.hpp"
+#ifdef _WIN32
 #include "exception_handler.hpp"
 #else
 #include "exception.hpp"
@@ -79,14 +79,6 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 //----------------------------------------------------------------------------
 
 // In POSIX what is under _WIN32 only is not ported yet. Any attempt to use it is a linker error.
-
-#ifndef _WIN32
-// Not ported yet, so it is a linker error too. log.hpp would also initialize the logger in everything that is linked with this file.
-namespace logging
-{
-	void show();
-}
-#endif
 
 #ifdef _WIN32
 static HICON load_icon(int IconId, bool Big)

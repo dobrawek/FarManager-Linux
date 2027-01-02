@@ -1602,8 +1602,10 @@ void error_lookup(error_state_ex const& ErrorState)
 	const std::pair<wchar_t const*, string> Strings[]
 	{
 		{ L"err&no:",     ErrorState.ErrnoStr() },
+#ifdef _WIN32
 		{ L"Last&Error:", ErrorState.Win32ErrorStr() },
 		{ L"NT&STATUS:",  ErrorState.NtErrorStr() },
+#endif
 		{ L"&Location:",  ErrorState.Location.function_name()? source_location_to_string(ErrorState.Location) : L""s },
 	};
 

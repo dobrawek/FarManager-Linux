@@ -125,8 +125,8 @@ public:
 	}
 
 private:
-	os::concurrency::timer m_Timer;
 	std::atomic_bool m_Expired{};
+	os::concurrency::timer m_Timer;
 };
 
 static intptr_t hndOpenEditor(Dialog* Dlg, intptr_t msg, intptr_t param1, void* param2)

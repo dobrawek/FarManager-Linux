@@ -92,8 +92,8 @@ public:
 	}
 
 private:
-	os::concurrency::timer m_Timer;
 	std::atomic_bool m_Expired{};
+	os::concurrency::timer m_Timer;
 };
 
 class FileViewer::reload_timer

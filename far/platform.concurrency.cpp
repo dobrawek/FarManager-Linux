@@ -63,6 +63,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #else
 #include <future>
 #include <shared_mutex>
+#include <condition_variable>
 
 #include <sys/file.h>
 #endif
@@ -699,6 +700,51 @@ namespace os::concurrency
 	{
 		while (!(DeleteTimerQueueTimer({}, Handle, INVALID_HANDLE_VALUE) || GetLastError() == ERROR_IO_PENDING))
 			LOGWARNING(L"DeleteTimerQueueTimer(): {}"sv, last_error());
+	}
+#else
+	void timer::initialise_impl(std::chrono::milliseconds const DueTime, std::chrono::milliseconds const Period)
+	{
+		using clock = std::chrono::steady_clock;
+		const auto deadline = [](clock::time_point Start, std::chrono::milliseconds Delay)
+		{
+			if (Delay <= 0ms)
+				return Start;
+
+			return Delay > std::chrono::duration_cast<std::chrono::milliseconds>(clock::time_point::max() - Start)?
+				clock::time_point::max() : Start + Delay;
+		};
+
+		// Allocate the wait state on the caller's thread, so failure propagates
+		// from construction rather than terminating a new worker.
+		auto Wake = std::make_unique<std::condition_variable_any>();
+		m_Timer = std::jthread([this, Period, deadline, Wake = std::move(Wake), Next = deadline(clock::now(), DueTime)](std::stop_token Stop) mutable
+		{
+			std::mutex Lock;
+			std::unique_lock Guard(Lock);
+
+			while (!Stop.stop_requested())
+			{
+				Wake->wait_until(Guard, Stop, Next, []{ return false; });
+				if (Stop.stop_requested())
+					return;
+
+				m_Callable();
+				if (Period <= 0ms)
+					return;
+
+				// Keep the original cadence, skipping ticks missed by a slow callback.
+				const auto Now = clock::now();
+				if (Period > std::chrono::duration_cast<std::chrono::milliseconds>(clock::time_point::max() - Next))
+				{
+					Next = clock::time_point::max();
+					continue;
+				}
+
+				const auto Tick = std::chrono::duration_cast<clock::duration>(Period);
+				const auto Remaining = Tick - (Now - Next) % Tick;
+				Next = Remaining > clock::time_point::max() - Now? clock::time_point::max() : Now + Remaining;
+			}
+		});
 	}
 #endif
 }
@@ -1444,10 +1490,13 @@ TEST_CASE("platform.concurrency.event")
 	}
 }
 
-#ifdef _WIN32
 TEST_CASE("platform.concurrency.timer")
 {
+#ifdef _WIN32
 	size_t Count{};
+#else
+	std::atomic_size_t Count{};
+#endif
 	size_t const Max = 3;
 	os::event const Event(os::event::type::manual, os::event::state::nonsignaled);
 
@@ -1459,10 +1508,71 @@ TEST_CASE("platform.concurrency.timer")
 			Event.set();
 	});
 
+#ifdef _WIN32
 	Event.wait();
+#else
+	REQUIRE(Event.is_signaled(5s));
+#endif
 	REQUIRE(Max == Count);
 }
-#else
+
+#ifndef _WIN32
+TEST_CASE("platform.concurrency.timer.posix")
+{
+	std::atomic_size_t Count{};
+	os::event const Fired(os::event::type::manual, os::event::state::nonsignaled);
+
+	SECTION("once")
+	{
+		const auto Start = std::chrono::steady_clock::now();
+		os::concurrency::timer Timer(20ms, {}, [&]
+		{
+			++Count;
+			Fired.set();
+		});
+		REQUIRE(Fired.is_signaled(5s));
+		REQUIRE(std::chrono::steady_clock::now() - Start >= 20ms);
+		REQUIRE(Count == 1);
+	}
+
+	SECTION("cancel before expiry")
+	{
+		{
+			os::concurrency::timer Timer(1h, 1s, [&]{ ++Count; });
+		}
+		REQUIRE(Count == 0);
+	}
+
+	SECTION("wait for a running callback")
+	{
+		std::promise<void> Release;
+		const auto Gate = Release.get_future().share();
+		auto Timer = std::make_unique<os::concurrency::timer>(0ms, 1h, [&]
+		{
+			Fired.set();
+			Gate.wait();
+			++Count;
+		});
+		const auto Started = Fired.is_signaled(5s);
+		std::promise<void> Destroying;
+		auto Entered = Destroying.get_future();
+		std::future<void> Destroy;
+		{
+			SCOPE_EXIT{ Release.set_value(); };
+			Destroy = std::async(std::launch::async, [&]
+			{
+				Destroying.set_value();
+				Timer.reset();
+			});
+			Entered.wait();
+			REQUIRE(Destroy.wait_for(0ms) == std::future_status::timeout);
+		}
+		Destroy.get();
+		REQUIRE(Started);
+		REQUIRE(Count == 1);
+	}
+}
+
 TEST_CASE("platform.concurrency.event.posix")
 {
 	using os::event;

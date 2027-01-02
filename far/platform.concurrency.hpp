@@ -244,12 +244,17 @@ namespace os::concurrency
 
 		std::function<void()> m_Callable;
 
+#ifdef _WIN32
 		struct timer_closer
 		{
 			void operator()(HANDLE Handle) const;
 		};
 
 		os::detail::handle_t<timer_closer> m_Timer;
+#else
+		// Its destructor requests cancellation and joins before m_Callable is destroyed.
+		std::jthread m_Timer;
+#endif
 	};
 
 	template<class T>

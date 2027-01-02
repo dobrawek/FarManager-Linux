@@ -83,8 +83,11 @@ namespace logging
 	[[nodiscard]]
 	bool is_log_argument(const wchar_t* Argument);
 
+#ifdef _WIN32
+	// The log viewer is a separate process only in Windows
 	[[nodiscard]]
 	int main(string_view PipeName);
+#endif
 
 	class suppressor
 	{

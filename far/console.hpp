@@ -161,6 +161,10 @@ namespace console_detail
 		bool RestoreInputMode(DWORD Mode) const;
 		bool OpenOutput();
 
+		// What the process was started with: OpenOutput does not change it
+		[[nodiscard]]
+		bool IsOriginalOutputRedirected() const;
+
 		// Empty if it is not supported, see os::terminal::device::query
 		std::optional<string> QueryTerminal(string_view Command) const;
 

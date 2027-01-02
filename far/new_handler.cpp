@@ -36,9 +36,15 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "new_handler.hpp"
 
 // Internal:
+#ifdef _WIN32
 #include "encoding.hpp"
 #include "farversion.hpp"
 #include "log.hpp"
+#else
+#include <unistd.h>
+#include <termios.h>
+#include <poll.h>
+#endif
 
 // Platform:
 #include "platform.hpp"
@@ -54,11 +60,16 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // We don't use malloc directly, so setting the standard new handler only would do.
 // However, thirdparty libs (e.g. SQLite) and the CRT itself do use malloc,
 // so it's better to handle it.
+#ifdef _WIN32
 #define SET_CRT_NEW_HANDLER 1
 
 // operator new is implemented in terms of malloc, so handling both doesn't make much sense.
 // Enable only if we switch to an external allocator.
 #define SET_STD_NEW_HANDLER 0
+#else
+#define SET_CRT_NEW_HANDLER 0
+#define SET_STD_NEW_HANDLER 1
+#endif
 
 static new_handler* NewHandler;
 
@@ -145,6 +156,7 @@ static void invoke_new_handler()
 }
 #endif
 
+#ifdef _WIN32
 namespace
 {
 	enum size
@@ -277,6 +289,10 @@ new_handler::new_handler():
 	if (!m_Screen)
 		return;
 
+#else
+new_handler::new_handler()
+{
+#endif
 	NewHandler = this;
 
 #if SET_STD_NEW_HANDLER
@@ -288,9 +304,6 @@ new_handler::new_handler():
 #if SET_CRT_NEW_HANDLER
 	m_OldCrtHandler = _set_new_handler(invoke_crt_new_handler);
 	m_OldCrtMode = _set_new_mode(1);
-#else
-	(void)m_OldCrtHandler;
-	(void)m_OldCrtMode;
 #endif
 }
 
@@ -313,6 +326,7 @@ new_handler::~new_handler()
 
 bool new_handler::retry()
 {
+#ifdef _WIN32
 	const auto CurrentBuffer = GetStdHandle(STD_OUTPUT_HANDLE);
 
 	while (!SetConsoleActiveScreenBuffer(m_Screen.native_handle()))
@@ -343,4 +357,65 @@ bool new_handler::retry()
 	while (!(ir.EventType == KEY_EVENT && !KeyEvent.bKeyDown && (KeyEvent.wVirtualKeyCode == VK_RETURN || KeyEvent.wVirtualKeyCode == VK_ESCAPE)));
 
 	return KeyEvent.wVirtualKeyCode != VK_ESCAPE;
+#else
+	// An allocation can fail while holding a console or logging lock.
+	// Use only fixed storage and the terminal descriptors here.
+	static std::atomic_flag Busy;
+	if (Busy.test_and_set())
+		return false;
+
+	SCOPE_EXIT{ Busy.clear(); };
+	termios Attributes;
+	if (tcgetattr(STDIN_FILENO, &Attributes) || !isatty(STDOUT_FILENO))
+		return false;
+
+	const auto Prompt = Attributes.c_lflag & ICANON?
+		"\r\nNot enough memory. Press Enter to retry or Esc then Enter to continue.\r\n"sv :
+		"\r\nNot enough memory. Press Enter to retry or Esc to continue.\r\n"sv;
+	if (write(STDOUT_FILENO, Prompt.data(), Prompt.size()) != static_cast<ssize_t>(Prompt.size()))
+		return false;
+
+	for (;;)
+	{
+		pollfd Input{ STDIN_FILENO, POLLIN, 0 };
+		int Ready;
+		do
+			Ready = poll(&Input, 1, -1);
+		while (Ready < 0 && errno == EINTR);
+
+		if (Ready != 1 || !(Input.revents & POLLIN))
+			return false;
+
+		char Key;
+		if (read(STDIN_FILENO, &Key, 1) != 1)
+			return false;
+
+		if (Key == '\r' || Key == '\n')
+			return true;
+		if (Key == '\x1b')
+		{
+			// In canonical mode consume the newline along with Esc.
+			if (Attributes.c_lflag & ICANON)
+			{
+				while (read(STDIN_FILENO, &Key, 1) == 1 && Key != '\n' && Key != '\r')
+					;
+			}
+			return false;
+		}
+	}
+#endif
 }
+
+#if defined(ENABLE_TESTS) && !defined(_WIN32)
+#include "testing.hpp"
+
+TEST_CASE("new_handler.posix.restore")
+{
+	const auto Previous = std::get_new_handler();
+	{
+		new_handler Handler;
+		REQUIRE(std::get_new_handler());
+	}
+	REQUIRE(std::get_new_handler() == Previous);
+}
+#endif

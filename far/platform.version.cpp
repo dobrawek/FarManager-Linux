@@ -36,11 +36,18 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "platform.version.hpp"
 
 // Internal:
+#ifdef _WIN32
 #include "log.hpp"
+#endif
 
 // Platform:
+#ifdef _WIN32
 #include "platform.imports.hpp"
 #include "platform.reg.hpp"
+#else
+#include "platform.hpp"
+#include "platform.fs.hpp"
+#endif
 
 // Common:
 #include "common.hpp"
@@ -49,10 +56,17 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // External:
 #include "format.hpp"
 
+#ifndef _WIN32
+#include <fstream>
+
+#include <sys/utsname.h>
+#endif
+
 //----------------------------------------------------------------------------
 
 namespace os::version
 {
+#ifdef _WIN32
 	template<class T>
 	static auto get_value(std::vector<std::byte> const& Data, const string_view SubBlock)
 	{
@@ -344,4 +358,109 @@ WARNING_POP()
 
 		return Version;
 	}
+#else
+	// https://www.freedesktop.org/software/systemd/man/latest/os-release.html
+	static std::string parse_pretty_name(std::istream& Stream)
+	{
+		constexpr auto Key = "PRETTY_NAME="sv;
+
+		std::string Result;
+
+		for (std::string Line; std::getline(Stream, Line); )
+		{
+			if (!Line.starts_with(Key))
+				continue;
+
+			// The last one wins, as in the shell
+			Result.clear();
+
+			std::string_view Value = Line;
+			Value.remove_prefix(Key.size());
+
+			const auto Quote = Value.starts_with('"') || Value.starts_with('\'')? Value.front() : '\0';
+			if (Quote)
+				Value.remove_prefix(1);
+
+			for (size_t i = 0; i != Value.size() && Value[i] != Quote; ++i)
+			{
+				if (Value[i] == '\\' && Quote != '\'' && i + 1 != Value.size())
+					++i;
+
+				Result += Value[i];
+			}
+		}
+
+		return Result;
+	}
+
+	static std::string distribution_name()
+	{
+		for (const auto i: { "/etc/os-release", "/usr/lib/os-release" })
+		{
+			if (std::ifstream Stream(i); Stream)
+				return parse_pretty_name(Stream);
+		}
+
+		return {};
+	}
+
+	string os_version()
+	{
+		static const auto Version = []
+		{
+			utsname Info;
+			if (uname(&Info) < 0)
+				return last_error().to_string();
+
+			// Without the host name
+			auto Result = far::format(L"{} {} {} {}"sv,
+				fs::from_native(Info.sysname),
+				fs::from_native(Info.release),
+				fs::from_native(Info.version),
+				fs::from_native(Info.machine)
+			);
+
+			if (const auto Name = distribution_name(); !Name.empty())
+				append(Result, L" ("sv, fs::from_native(Name), L')');
+
+			return Result;
+		}();
+
+		return Version;
+	}
+#endif
 }
+
+#if defined ENABLE_TESTS && !defined _WIN32
+
+#include "testing.hpp"
+
+TEST_CASE("platform.version.posix")
+{
+	static const struct
+	{
+		std::string_view Src, Result;
+	}
+	Tests[]
+	{
+		{ ""sv, ""sv },
+		{ "NAME=a\nVERSION=b"sv, ""sv },
+		{ "PRETTY_NAME="sv, ""sv },
+		{ "PRETTY_NAME=Arch\n"sv, "Arch"sv },
+		{ "NAME=a\nPRETTY_NAME=\"Debian GNU/Linux\"\nID=b\n"sv, "Debian GNU/Linux"sv },
+		{ "PRETTY_NAME='a\\b'"sv, "a\\b"sv },
+		{ "PRETTY_NAME=\"a \\\"b\\\" \\$c\""sv, "a \"b\" $c"sv },
+		{ "PRETTY_NAME=a\nPRETTY_NAME=b"sv, "b"sv },
+		{ "PRETTY_NAME=\"unfinished\\"sv, "unfinished\\"sv },
+	};
+
+	for (const auto& i: Tests)
+	{
+		std::istringstream Stream{ std::string(i.Src) };
+		REQUIRE(os::version::parse_pretty_name(Stream) == i.Result);
+	}
+
+	REQUIRE(os::version::os_version().starts_with(L"Linux "sv));
+}
+
+#endif

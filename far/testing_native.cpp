@@ -37,9 +37,16 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "testing.hpp"
 
 #include "global.hpp"
+#include "main.hpp"
 
 // The same as in main.cpp, which this file is used instead of. In the tests it is always null.
 global* Global = nullptr;
+
+// The same as in Far after set_test_mode()
+run_mode get_run_mode()
+{
+	return run_mode::tests;
+}
 
 int main(int const Argc, char** const Argv)
 {

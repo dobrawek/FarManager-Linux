@@ -87,7 +87,7 @@ ifeq (,$(ICU_LIBS))
 $(error ICU is not found. Install its development files, e.g. libicu-dev, and pkg-config)
 endif
 NATIVE_LIBS += $(ICU_LIBS)
-$(OBJDIR)string_sort.o: CPPFLAGS += $(patsubst -I%,-isystem %,$(shell pkg-config --cflags icu-i18n))
+$(OBJDIR)string_sort.o $(OBJDIR)string_utils.o: CPPFLAGS += $(patsubst -I%,-isystem %,$(shell pkg-config --cflags icu-i18n))
 
 # The tests are linked only with the code they use, see TEST_SRCS
 CPPFLAGS += -ffunction-sections -fdata-sections
@@ -190,6 +190,7 @@ READY_SRCS = \
 	editcontrol.cpp \
 	editor.cpp \
 	encoding.cpp \
+	exception.cpp \
 	eol.cpp \
 	FarDlgBuilder.cpp \
 	farversion.cpp \
@@ -221,6 +222,7 @@ READY_SRCS = \
 	keyboard.cpp \
 	language.cpp \
 	locale.cpp \
+	log.cpp \
 	lockscrn.cpp \
 	macro.cpp \
 	main.cpp \
@@ -228,11 +230,13 @@ READY_SRCS = \
 	map_file.cpp \
 	menubar.cpp \
 	message.cpp \
+	memcheck.cpp \
 	mix.cpp \
 	mkdir.cpp \
 	modal.cpp \
 	namelist.cpp \
 	network.cpp \
+	new_handler.cpp \
 	notification.cpp \
 	palette.cpp \
 	panel.cpp \
@@ -242,11 +246,13 @@ READY_SRCS = \
 	platform.clipboard.cpp \
 	platform.concurrency.cpp \
 	platform.cpp \
+	platform.debug.cpp \
 	platform.env.cpp \
 	platform.fs.cpp \
 	platform.memory.cpp \
 	platform.security.cpp \
 	platform.terminal.cpp \
+	platform.version.cpp \
 	plclass.cpp \
 	plugapi.cpp \
 	plugins.cpp \
@@ -272,6 +278,7 @@ READY_SRCS = \
 	strmix.cpp \
 	taskbar.cpp \
 	testing.cpp \
+	tracer.cpp \
 	tinyxml.cpp \
 	treelist.cpp \
 	tvar.cpp \
@@ -306,29 +313,38 @@ TEST_SRCS = \
 	drivemix.cpp \
 	edit.cpp \
 	encoding.cpp \
+	exception.cpp \
+	farversion.cpp \
 	eol.cpp \
 	filepanels.cpp \
 	filestr.cpp \
 	filesystemwatcher.cpp \
 	flink.cpp \
+	format.cpp \
 	keyboard.cpp \
+	locale.cpp \
+	log.cpp \
 	network.cpp \
+	new_handler.cpp \
 	notification.cpp \
 	pathmix.cpp \
 	platform.chrono.cpp \
 	platform.clipboard.cpp \
 	platform.concurrency.cpp \
 	platform.cpp \
+	platform.debug.cpp \
 	platform.env.cpp \
 	platform.fs.cpp \
 	platform.memory.cpp \
 	platform.terminal.cpp \
+	platform.version.cpp \
 	plugapi.cpp \
 	RegExp.cpp \
 	string_sort.cpp \
 	string_utils.cpp \
 	taskbar.cpp \
 	testing.cpp \
+	tracer.cpp \
 	vmenu.cpp \
 	wm_listener.cpp \
 	xlat.cpp \
@@ -338,22 +354,11 @@ TEST_SRCS += $(EXTRA_TEST_SRCS)
 
 # The tested units also need these, but their usual objects cannot be linked yet:
 # - The tests in *.no_tests.o need the units that are not ported, so here they are compiled without them.
-# - format.cpp adds the thousands separator from locale.cpp, so here it is the same fmt without that addition.
-# - exception.cpp needs log.cpp and tracer.cpp, so here it is without logging and everything that prints the stack:
-#   exceptions can be thrown and caught, but their to_string() is a linker error.
-TEST_DEPS = $(patsubst %,$(OBJDIR)%.no_tests.o,char_width colormix datetime exception interf locale mix scrbuf strmix) $(OBJDIR)fmt.o
-
-$(OBJDIR)exception.no_tests.o: CPPFLAGS += -D EXCEPTION_NO_LOG_AND_TRACER
-# taskbar uses ToPercent. The logger in MakeTemp would pull in log.cpp even with --gc-sections.
-$(OBJDIR)mix.no_tests.o: CPPFLAGS += -D MIX_NO_LOG
+TEST_DEPS = $(patsubst %,$(OBJDIR)%.no_tests.o,char_width colormix datetime interf mix scrbuf strmix)
 
 $(OBJDIR)%.no_tests.o: %.cpp
 	@echo "$< (without tests)"
 	$(CXX) -c $(subst -D ENABLE_TESTS,,$(CPPFLAGS)) $(FORCEINCLUDE) -o $@ $<
-
-$(OBJDIR)fmt.o: thirdparty/fmt/format.cc
-	@echo $<
-	$(CXX) -c $(CPPFLAGS) $(FORCEINCLUDE) -include format.hpp -w -o $@ $<
 
 $(TEST_DEPS): makefile_gcc_linux makefile_gcc makefile_gcc_common | $(OBJDIR) $(GENERATED)
 

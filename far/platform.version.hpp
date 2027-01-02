@@ -45,6 +45,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 namespace os::version
 {
+#ifdef _WIN32
 	class file_version
 	{
 	public:
@@ -67,6 +68,7 @@ namespace os::version
 	bool is_win10_1703_or_later();
 
 	string get_file_version(string_view Name);
+#endif
 
 	string os_version();
 }

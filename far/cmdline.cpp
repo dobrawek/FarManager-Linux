@@ -1009,7 +1009,12 @@ static void about()
 		if (const auto Revision = build::scm_revision(); !Revision.empty())
 			print_block(L"SCM revision:"sv, Revision);
 
+#ifdef _WIN32
 		print_block(L"Build date:"sv, pe_timestamp());
+#else
+		// GCC honours SOURCE_DATE_EPOCH for both macros.
+		print_block(L"Build date:"sv, WIDE(__DATE__) L" " WIDE(__TIME__));
+#endif
 		print_block(L"Compiler:"sv, build::compiler());
 		print_block(L"Standard library:"sv, build::library());
 

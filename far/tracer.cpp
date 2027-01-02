@@ -36,7 +36,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // Internal:
 #include "pathmix.hpp"
+#ifdef _WIN32
 #include "map_file.hpp"
+#endif
 
 // Platform:
 #include "platform.fs.hpp"
@@ -90,7 +92,11 @@ static auto format_symbol(uintptr_t const Address, string_view const ImageName, 
 			L"<unknown>"sv,
 		!Symbol.Name.empty()?
 			Symbol.Name :
+#ifdef _WIN32
 			L"<unknown> (get the pdb)"sv,
+#else
+			L"<unknown>"sv,
+#endif
 		!Symbol.Name.empty() && Symbol.Displacement?
 			far::format(L"+0x{:X}"sv, Symbol.Displacement) :
 			L""s
@@ -104,18 +110,28 @@ static auto format_location(os::debug::symbols::location const Location)
 		L""s;
 }
 
+#ifdef _WIN32
 tracer_detail::tracer::tracer():
 	m_MapFiles(std::make_unique<std::unordered_map<uintptr_t, map_file>>())
 {
 }
 
+#else
+tracer_detail::tracer::tracer() = default;
+#endif
 tracer_detail::tracer::~tracer() = default;
 
 void tracer_detail::tracer::get_symbols(string_view const Module, std::span<os::debug::stack_frame const> const Trace, function_ref<void(string&& Line)> const Consumer) const
 {
+#ifdef _WIN32
 	SCOPED_ACTION(with_symbols)(Module);
+#endif
 
-	os::debug::symbols::get(Trace, *m_MapFiles, [&](uintptr_t const Address, uintptr_t const BaseAddress, string_view const ImageName, bool const InlineFrame, os::debug::symbols::symbol const Symbol, os::debug::symbols::location const Location)
+	os::debug::symbols::get(Trace,
+#ifdef _WIN32
+		*m_MapFiles,
+#endif
+		[&](uintptr_t const Address, uintptr_t const BaseAddress, string_view const ImageName, bool const InlineFrame, os::debug::symbols::symbol const Symbol, os::debug::symbols::location const Location)
 	{
 		auto Result = format_address(Address, BaseAddress, InlineFrame);
 
@@ -131,11 +147,18 @@ void tracer_detail::tracer::get_symbols(string_view const Module, std::span<os::
 
 void tracer_detail::tracer::get_symbol(string_view const Module, const void* Ptr, string& AddressStr, string& Name, string& Source) const
 {
+#ifdef _WIN32
 	SCOPED_ACTION(with_symbols)(Module);
-
 	os::debug::stack_frame const Stack[]{ { std::bit_cast<uintptr_t>(Ptr), INLINE_FRAME_CONTEXT_IGNORE } };
+#else
+	os::debug::stack_frame const Stack[]{ { std::bit_cast<uintptr_t>(Ptr), 0 } };
+#endif
 
-	os::debug::symbols::get(Stack, *m_MapFiles, [&](uintptr_t const Address, uintptr_t const BaseAddress, string_view const ImageName, bool const InlineFrame, os::debug::symbols::symbol const Symbol, os::debug::symbols::location const Location)
+	os::debug::symbols::get(Stack,
+#ifdef _WIN32
+		*m_MapFiles,
+#endif
+		[&](uintptr_t const Address, uintptr_t const BaseAddress, string_view const ImageName, bool const InlineFrame, os::debug::symbols::symbol const Symbol, os::debug::symbols::location const Location)
 	{
 		AddressStr = format_address(Address, BaseAddress, InlineFrame);
 
@@ -154,11 +177,18 @@ void tracer_detail::tracer::get_symbol(string_view const Module, const void* Ptr
 
 std::vector<os::debug::stack_frame> tracer_detail::tracer::current_stacktrace(string_view const Module, size_t const FramesToSkip, size_t const FramesToCapture) const
 {
+#ifdef _WIN32
 	SCOPED_ACTION(with_symbols)(Module);
-
 	return os::debug::current_stacktrace(FramesToSkip, FramesToCapture);
+#else
+	if (FramesToSkip == std::numeric_limits<size_t>::max())
+		return {};
+
+	return os::debug::current_stacktrace(FramesToSkip + 1, FramesToCapture);
+#endif
 }
 
+#ifdef _WIN32
 std::vector<os::debug::stack_frame> tracer_detail::tracer::stacktrace(string_view const Module, CONTEXT const& ContextRecord, HANDLE const ThreadHandle) const
 {
 	SCOPED_ACTION(with_symbols)(Module);
@@ -166,20 +196,27 @@ std::vector<os::debug::stack_frame> tracer_detail::tracer::stacktrace(string_vie
 	return os::debug::stacktrace(ContextRecord, ThreadHandle);
 }
 
+#endif
 std::vector<os::debug::stack_frame> tracer_detail::tracer::exception_stacktrace(string_view const Module) const
 {
+#ifdef _WIN32
 	SCOPED_ACTION(with_symbols)(Module);
+#endif
 
 	return os::debug::exception_stacktrace();
 }
 
 void tracer_detail::tracer::current_stacktrace(string_view Module, function_ref<void(string&& Line)> const Consumer, size_t const FramesToSkip, size_t const FramesToCapture) const
 {
+#ifdef _WIN32
 	SCOPED_ACTION(with_symbols)(Module);
+#endif
 
-	return get_symbols(Module, os::debug::current_stacktrace(FramesToSkip + 1, FramesToCapture), Consumer);
+	if (FramesToSkip != std::numeric_limits<size_t>::max())
+		get_symbols(Module, os::debug::current_stacktrace(FramesToSkip + 1, FramesToCapture), Consumer);
 }
 
+#ifdef _WIN32
 void tracer_detail::tracer::stacktrace(string_view Module, function_ref<void(string&& Line)> const Consumer, CONTEXT const& ContextRecord, HANDLE const ThreadHandle) const
 {
 	SCOPED_ACTION(with_symbols)(Module);
@@ -187,13 +224,17 @@ void tracer_detail::tracer::stacktrace(string_view Module, function_ref<void(str
 	return get_symbols(Module, os::debug::stacktrace(ContextRecord, ThreadHandle), Consumer);
 }
 
+#endif
 void tracer_detail::tracer::exception_stacktrace(string_view Module, function_ref<void(string&& Line)> const Consumer) const
 {
+#ifdef _WIN32
 	SCOPED_ACTION(with_symbols)(Module);
+#endif
 
 	return get_symbols(Module, os::debug::exception_stacktrace(), Consumer);
 }
 
+#ifdef _WIN32
 void tracer_detail::tracer::sym_initialise(string_view Module)
 {
 	SCOPED_ACTION(std::scoped_lock)(m_CS);
@@ -234,4 +275,56 @@ tracer_detail::tracer::with_symbols::~with_symbols()
 	::tracer.sym_cleanup();
 }
 
+#endif
+
 NIFTY_DEFINE(tracer_detail::tracer, tracer);
+
+#if defined(ENABLE_TESTS) && !defined(_WIN32)
+#include "testing.hpp"
+#include <dlfcn.h>
+
+TEST_CASE("tracer.posix.stack")
+{
+	REQUIRE(os::debug::current_stacktrace(0, 0).empty());
+	REQUIRE(tracer.current_stacktrace({}, std::numeric_limits<size_t>::max()).empty());
+	const auto Stack = tracer.current_stacktrace({}, 1, 2);
+	REQUIRE(Stack.size() == 2);
+	REQUIRE(Stack[0].Address);
+	REQUIRE(Stack[1].Address);
+
+	std::vector<string> Lines;
+	tracer.current_stacktrace({}, [&](string&& Line){ Lines.emplace_back(std::move(Line)); }, 0, 1);
+	REQUIRE(Lines.size() == 1);
+	REQUIRE(Lines.front().starts_with(L'+'));
+	REQUIRE(Lines.front().contains(L'!'));
+
+	REQUIRE(tracer.exception_stacktrace({}).empty());
+	try
+	{
+		throw 1;
+	}
+	catch (int)
+	{
+		errno = 0;
+		const auto Trace = tracer.exception_stacktrace({});
+		const auto Error = errno;
+		REQUIRE(Trace.empty());
+		REQUIRE(Error == ENOTSUP);
+	}
+}
+
+TEST_CASE("tracer.posix.symbols")
+{
+	const auto Function = dlsym(RTLD_DEFAULT, "dladdr");
+	REQUIRE(Function);
+	string Address, Name, Source;
+	tracer.get_symbol({}, Function, Address, Name, Source);
+	REQUIRE(Address.starts_with(L'+'));
+	REQUIRE(Name.contains(L"!dladdr"sv));
+	REQUIRE(Source.empty());
+
+	tracer.get_symbol({}, nullptr, Address, Name, Source);
+	REQUIRE(Name.empty());
+	REQUIRE(Source.empty());
+}
+#endif

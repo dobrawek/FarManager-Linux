@@ -57,7 +57,11 @@ namespace os::debug
 	void print(string const& Str);
 	void set_thread_name(const wchar_t* Name);
 	void set_thread_name(string const& Name);
+#ifdef _WIN32
 	string get_thread_name(HANDLE ThreadHandle);
+#else
+	string get_thread_name();
+#endif
 
 	struct stack_frame
 	{
@@ -80,7 +84,9 @@ namespace os::debug
 #endif
 	std::vector<stack_frame> exception_stacktrace();
 
+#ifdef _WIN32
 	bool is_inline_frame(DWORD InlineContext);
+#endif
 
 	namespace symbols
 	{
@@ -98,13 +104,17 @@ namespace os::debug
 			size_t Displacement{};
 		};
 
+#ifdef _WIN32
 		bool initialize(string_view Module);
 
 		void clean();
+#endif
 
 		void get(
 			std::span<stack_frame const> BackTrace,
+#ifdef _WIN32
 			std::unordered_map<uintptr_t, map_file>& MapFiles,
+#endif
 			function_ref<void(uintptr_t, uintptr_t, string_view, bool, symbol, location)> Consumer
 		);
 	}

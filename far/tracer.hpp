@@ -63,13 +63,18 @@ namespace tracer_detail
 
 		// Same as os::debug::*, but with symbols initialized
 		std::vector<os::debug::stack_frame> current_stacktrace(string_view Module, size_t FramesToSkip = 0, size_t FramesToCapture = std::numeric_limits<size_t>::max()) const;
+#ifdef _WIN32
 		std::vector<os::debug::stack_frame> stacktrace(string_view Module, CONTEXT const& ContextRecord, HANDLE ThreadHandle) const;
+#endif
 		std::vector<os::debug::stack_frame> exception_stacktrace(string_view Module) const;
 
 		void current_stacktrace(string_view Module, function_ref<void(string&& Line)> Consumer, size_t FramesToSkip = 0, size_t FramesToCapture = std::numeric_limits<size_t>::max()) const;
+#ifdef _WIN32
 		void stacktrace(string_view Module, function_ref<void(string&& Line)> Consumer, CONTEXT const& ContextRecord, HANDLE ThreadHandle) const;
+#endif
 		void exception_stacktrace(string_view Module, function_ref<void(string&& Line)> Consumer) const;
 
+#ifdef _WIN32
 		class with_symbols
 		{
 		public:
@@ -87,6 +92,7 @@ namespace tracer_detail
 		std::unique_ptr<std::unordered_map<uintptr_t, map_file>> m_MapFiles;
 		size_t m_SymInitializeLevel{};
 		bool m_SymInitialized{};
+#endif
 	};
 }
 

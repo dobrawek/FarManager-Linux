@@ -62,7 +62,7 @@ Katalogi (`dirmix`) w Linuksie:
 - `CutToExistingParent` zwraca tylko katalogi lub dowiązania do nich, nigdy pliki.
 - `/` w ustawieniach panelu to katalog główny, a nie katalog Fara. Jeśli folder nie jest katalogiem, panel zaczyna w najbliższym istniejącym katalogu nadrzędnym.
 - `CreatePath` podąża za dowiązaniami do katalogów, ale niczego nie zastępuje: plik lub zerwane dowiązanie na drodze to błąd.
-- Testy obejmują `TestFolder`, `CutToExistingParent` oraz kod wywoływany przez `FarChDir` i `CreatePath` (`change_directory`, `create_path`). Powiadomienie konsoli i `TreeList::AddTreeName` kompilują się, ale nie da się ich zlinkować ani przetestować, dopóki nie zostaną przeniesione `log`, `exception` i reszta `interf`.
+- Testy obejmują `TestFolder`, `CutToExistingParent` oraz kod wywoływany przez `FarChDir` i `CreatePath` (`change_directory`, `create_path`). Powiadomienie konsoli i wywołanie `TreeList::AddTreeName` wymagają jeszcze testów integracyjnych.
 
 Menu dysków (`diskmenu`, `drivemix`) i panel plików (`filelist`) w Linuksie:
 - To oryginalne menu Alt+F1 / Alt+F2 i oryginalny panel plików. Kompilują się, ale nie da się ich zlinkować ani uruchomić, dopóki nie zostaną przeniesione potrzebne im pliki. Testy obejmują listę lokalizacji, pozycję początkową, tekst i skróty pozycji oraz kody klawiszy, ale nie menu na ekranie, przełączanie panelu ani wyszukiwanie w nim przez Alt+litera.
@@ -78,11 +78,11 @@ Menu dysków (`diskmenu`, `drivemix`) i panel plików (`filelist`) w Linuksie:
 - `GetPathRoot` rozwija dowiązania i zwraca punkt montowania z ukośnikiem na końcu: `/`, `/home/`, `/mnt/server/` (zamontowany plik jest zwracany bez ukośnika). Odpowiada to dyskowi w Windows, więc dostają go także wtyczki i `!:`. Bez `/proc` wynikiem jest zawsze `/`.
 - `ExtractComputerName` zawsze zwraca pusty napis: nie ma ścieżek sieciowych, a źródło montowania (`server:/export`) nie jest używane zamiast nich.
 - `flink`: przeniesione są też odczyt celów dowiązań, liczba twardych dowiązań i ich tworzenie. Tworzenie i zmiana dowiązań symbolicznych, strumienie i `subst` to błędy linkera. Tak samo cała reszta `network`.
-- Nadal błędy linkera: obserwowanie systemu plików (automatyczne odświeżanie paneli), rozmiary w formacie użytkownika. `GroupDigits` jest przeniesione, ale jego testów nie da się jeszcze zlinkować.
+- `GroupDigits` grupuje cyfry rozmiarów plików zgodnie z ustawieniami regionalnymi użytkownika.
 - Nieprzeniesione: `drives_set` i wszystko, co go wymaga, np. wyszukiwanie na wszystkich dyskach.
 
 Edytor, podgląd, szybki podgląd, drzewo i usuwanie w Linuksie:
-- `editor`, `fileedit`, `viewer`, `qview`, `treelist`, `dirinfo`, `delete`, `file_io`, `editcontrol`, `stddlg`, `mix`, `copy_progress` i `codepage_selection` to oryginalne pliki. **Są tylko kompilowane**: nic z tego nie było jeszcze uruchamiane, a ich własnych testów nie da się zlinkować, dopóki nie zostaną przeniesione `log`, `exception` i inne. Używane przez nie funkcje `os::fs`, `codepage`, `encoding`, `filestr` i `flink` są przetestowane.
+- `editor`, `fileedit`, `viewer`, `qview`, `treelist`, `dirinfo`, `delete`, `file_io`, `editcontrol`, `stddlg`, `mix`, `copy_progress` i `codepage_selection` to oryginalne pliki. Kompilują się, ale pełna obsługa w interfejsie wymaga jeszcze testów. Używane przez nie funkcje `os::fs`, `codepage`, `encoding`, `filestr` i `flink` są przetestowane.
 - Strony kodowe konwertuje `iconv`. Dostępne są tylko te, które znają i Windows, i `iconv`. ANSI i OEM są dobierane według języka użytkownika, np. 1250 i 852 dla polskiego, a 1252 i 850, gdy jest nieznany.
 - Znak powyżej U+FFFF to jeden `wchar_t`. Pliki UTF-16 są czytane i zapisywane bez strat, także z niesparowanymi surogatami, a pozycje w nich nadal są liczone w jednostkach UTF-16.
 - Automatyczne wykrywanie: BOM, UTF-8, UTF-16 na podstawie treści (własna heurystyka, wyniki mogą się różnić od `IsTextUnicode`), `uchardet`. Nie ma drugiej opinii z MLang.
@@ -163,7 +163,7 @@ Klawiatura (`keyboard`) w Linuksie:
 - Znak powyżej U+FFFF, np. emoji, nie ma kodu klawisza: klawisz to `KEY_NONE`, a znak jest tylko w `INPUT_RECORD`. Nie da się go więc jeszcze wpisać.
 - Układ to zawsze US: nie ma układów narodowych, martwych klawiszy ani wykrywania AltGr. Alt+ą to `KEY_ALT` + U+0105, a nie Alt+A. `KeyToKeyLayout` znajduje odpowiednik z układu US tylko wtedy, gdy jest on w tabelach XLat.
 - Terminale nie udostępniają ustawień systemu, więc obowiązują wartości domyślne: kółko przewija 3 wiersze lub znaki, a powtarzanie to 500 ms i około 16 na sekundę.
-- `InitConsole`, `CloseConsole` i `SetVideoMode` z `interf` są przeniesione, ale tylko kompilowane: wymagają menedżera okien i `log` (`logging::show`), więc nie da się jeszcze zlinkować ani ich, ani testów `interf`. Testy obejmują funkcje `console`, które są przez nie wywoływane.
+- `InitConsole`, `CloseConsole` i `SetVideoMode` z `interf` kompilują się i wymagają testów integracyjnych z menedżerem okien. Testy obejmują wywoływane przez nie funkcje `console`.
   - `InitConsole` kończy się błędem z komunikatem, jeśli nie ma terminala, nie obsługuje on sekwencji sterujących albo nie da się odczytać jego rozmiaru lub ustawić trybu.
   - Ctrl+C to zwykły klawisz, nie ma Ctrl+Break. Sygnały przywracają terminal i od razu kończą proces, bez zwykłego zamykania Fara.
   - Początkowy tytuł nie jest znany, terminal przywraca go sam, jeśli potrafi. Ikon nie da się zmienić, więc `consoleicons` i opcje `Interface.SetIcon`, `IconIndex` i `SetAdminIcon` są tylko w Windows. `IsConsoleFullscreen` zawsze zwraca false: dotyczy sprzętowego trybu tekstowego.
@@ -172,7 +172,10 @@ Klawiatura (`keyboard`) w Linuksie:
 
 Tekst, czas i oczekiwanie w Linuksie:
 - Zmiana wielkości liter i klasy znaków używają locale `C.UTF-8`, niezależnie od ustawień użytkownika. Jeśli go nie ma, używane jest locale użytkownika, a w ostateczności tylko ASCII. Dla rzadkich znaków wyniki mogą się różnić od Windows.
-- Przeniesione: wątki, muteksy, nienazwane zdarzenia, `wait_any`, `wait_all`, porównywanie binarne i funkcje czasu niezależne od locale użytkownika. Błędy wątków, muteksów, zdarzeń i oczekiwania to `std::system_error`.
+- Wyszukiwanie rozmyte w `string_utils.cpp` stosuje dekompozycję NFKD z ICU, usuwa znaki łączące i zamienia cyfry dziesiętne na ASCII. Obsługuje też m.in. `ł` → `l` i `ß` → `ss`. Zachowuje zakodowane bajty nazw spoza UTF-8 i zwraca pozycję oraz długość dopasowania w oryginalnym tekście.
+- Far odczytuje nazwy miesięcy i dni tygodnia oraz format daty i czasu z `LC_TIME`, a separatory liczb i grupowanie cyfr z `LC_NUMERIC`. Korzysta ze zmiennych środowiskowych, a gdy wczytanie ustawień się nie powiedzie, używa locale C. `FormatNumberSeparators` pozwala zmienić separator tysięcy i separator dziesiętny. W `pl_PL.UTF-8` data ma kolejność dzień, miesiąc, rok z kropkami, a liczby mają przecinek dziesiętny i grupy po trzy cyfry. Far używa jednoznakowych separatorów.
+- Timer używa zegara monotonicznego i osobnego wątku. Zerowy okres oznacza jedno wywołanie. Wywołania okresowe nie nakładają się, a pominięte terminy nie są nadrabiane. Destruktor anuluje oczekujące wywołania i czeka na zakończenie trwającego.
+- Far obsługuje wątki, muteksy, nienazwane zdarzenia, `wait_any`, `wait_all` i porównywanie binarne. Błędy wątków, muteksów, zdarzeń i oczekiwania to `std::system_error`.
 - Na `os::thread` można czekać razem ze zdarzeniami. Jest sygnalizowany, gdy jego funkcja się zakończyła, a jego obiekty `thread_local` zostały zniszczone, `join` czeka na sam wątek. `get_id` to identyfikator systemowy, ten sam co w `/proc/self/task`. Działający wątek potrzebuje dwóch deskryptorów.
 - `wait_all` resetuje zdarzenia automatyczne dopiero wtedy, gdy wszystko jest sygnalizowane jednocześnie. Jeśli dokładnie w tym momencie inny wątek przejmie jedno z nich, pozostałe są ustawiane ponownie, więc przez chwilę mogą wyglądać na zresetowane. Dwa razy ten sam uchwyt to `EINVAL`.
 - `os::mutex` jest rekurencyjny, także przez różne obiekty o tej samej nazwie. Nazwane działają między procesami tego samego użytkownika: `configdb` otwiera pod nimi bazy danych.
@@ -183,20 +186,27 @@ Tekst, czas i oczekiwanie w Linuksie:
   - Inaczej niż w Windows, wątek, który zakończył się bez odblokowania, nie zwalnia muteksu, dopóki nie zakończy się proces lub nie zostaną zniszczone wszystkie obiekty o tej nazwie. Obiektów utworzonych przed `fork` nie należy używać w procesie potomnym.
   - Nie jest to `handle`: `wait`, `is_signaled`, `wait_any` i `wait_all` z muteksem, samym lub razem z czymkolwiek innym, to błędy kompilacji. Far ich nie używa.
 - `os::shared_mutex` to `std::shared_mutex`: w obrębie jednego procesu, nierekurencyjny.
-- Nieprzeniesione, błędy linkera: timery, wyszukiwanie rozmyte, locale użytkownika. Nazwane zdarzenia kończą się błędem `ENOTSUP`.
+- Nazwane zdarzenia kończą się błędem `ENOTSUP`.
 
 Wyrażenia regularne (`RegExp`) w Linuksie:
-- To oryginalny silnik, działają też jego oryginalne testy. W testach `exception.cpp` jest kompilowany bez logowania i śladów stosu (`EXCEPTION_NO_LOG_AND_TRACER`), bo `log` i `tracer` nie są przeniesione. Sam Far nigdy nie używa tego trybu.
+- To oryginalny silnik, działają też jego oryginalne testy.
 - Znak powyżej U+FFFF to jeden znak dla `.`, klas, kwantyfikatorów, odwołań wstecznych i pozycji dopasowania. W Windows to dwa znaki.
 - Można go zapisać wprost, jako `\x{1F600}` (do 6 cyfr, najwyżej `10FFFF`, tylko w Linuksie) albo jako `\xD83D\xDE00`, także na granicach zakresów: `[\x{1F600}-\x{1F64F}]`. Bez nawiasów nadal obowiązują najwyżej 4 cyfry: `\x1F600` to U+1F60 i `0`.
 - Wyrażenia dopasowujące połówki osobno, np. `\xD83D[\xDE00-\xDE4F]` lub `[\xD800-\xDBFF][\xDC00-\xDFFF]`, nie znajdują takich znaków: należy użyć zakresów całych znaków. Niesparowane surogaty, np. niepoprawne bajty nazw plików, znajduje `\xDC80` lub `[\xDC80-\xDCFF]`.
 - `\d` to tylko `0` - `9`, pozostałe cyfry dziesiętne pasują do `\i` i `\w`. `\s` to White_Space z Unicode, także spacje niełamliwe, niezależnie od locale.
 - Klasy używają tej samej mapy bitowej 8 KB co w Windows, a znaki powyżej U+FFFF są posortowaną listą zakresów. Optymalizacja pierwszego znaku ich nie pomija.
 
+### Diagnostyka w Linuksie
+
+- W Linuksie pole `Build date` pokazuje datę i godzinę kompilacji `cmdline.cpp`. Przy ustawionym `SOURCE_DATE_EPOCH` GCC używa podanego czasu w UTC. Po zmianie tej zmiennej trzeba ponownie skompilować ten plik.
+- `tracer.current_stacktrace` pobiera stos bieżącego wątku przez `backtrace`. `dladdr` rozpoznaje załadowane moduły i symbole dynamiczne. Dla funkcji bez wyeksportowanej nazwy pozostaje przesunięcie w module. Brak numerów wierszy i osobnych ramek funkcji rozwiniętych przez kompilator.
+- Przy aktywnym wyjątku C++ `exception_stacktrace` zwraca pusty stos i ustawia `errno` na `ENOTSUP`. ABI nie udostępnia stosu z miejsca rzucenia wyjątku.
+- Nazwa wątku mieści do 15 bajtów UTF-8. Komunikaty diagnostyczne trafiają na standardowe wyjście błędów. Wykrywanie debuggera korzysta z `TracerPid` w `/proc/thread-self/status`.
+
 Interfejs użytkownika i ustawienia w Linuksie:
 - Dialogi, menu, pola edycji, filtry, kolorowanie plików, historia, makra, menedżer wtyczek i bazy danych kompilują się, ale część potrzebnych im plików nie jest jeszcze przeniesiona, więc niczego z tego nie da się uruchomić.
 - Przy obsłudze list w oknach dialogowych i wyników makr `os::memory::is_pointer` odrzuca małe liczby i sprawdza w `/proc/self/maps`, czy adres należy do obszaru z prawem odczytu. Gdy mapa jest niedostępna, zwraca fałsz. Za istnienie obiektu właściwego typu nadal odpowiada wywołujący.
-- Testy obejmują pola edycji, `use_forward_slashes`, `open_stream`, `copy_file` i rezerwowanie skrótów w menu. `configdb`, `fnparse`, `hilight`, `map_file`, `plugins` i `sqlitedb` są tylko kompilowane: ich testów nie da się zlinkować, dopóki nie zostaną przeniesione `log` i inne.
+- Testy obejmują pola edycji, `use_forward_slashes`, `open_stream`, `copy_file` i rezerwowanie skrótów w menu. `configdb`, `fnparse`, `hilight`, `map_file`, `plugins` i `sqlitedb` są objęte kontrolą kompilacji.
 - Czas podwójnego kliknięcia to 500 ms, czyli wartość domyślna w Windows: terminale go nie udostępniają.
 - Kody klawiszy mają tylko 16 bitów na znak, więc znaki powyżej U+FFFF nie mogą być jeszcze klawiszami. W ustawieniach kolorowania plików są zapisywane w `Mark`, a dawne `MarkChar` ma wartość 0.
 - Modyfikator `S` plików listy (`!@S!`) nie zmienia `\`: jest to część nazwy.
@@ -232,7 +242,7 @@ Wtyczki w Linuksie. Polecenia należy uruchamiać w katalogu `plugins`:
 - Linkowanie z `-z defs`: użycie nieprzeniesionego API jest błędem kompilacji lub linkowania.
 
 Ładowanie wtyczek (`plclass`, `os::rtdl`) w Linuksie:
-- To oryginalna `native_plugin_factory`. Kompiluje się, ale nie da się jej zlinkować ani uruchomić, dopóki nie zostaną przeniesione `log`, `exception_handler` i interfejs użytkownika. Testy obejmują to, co wywołuje: na 10 powyższych wtyczkach znajdują eksporty, ładują oryginalny `native_plugin_module`, pobierają funkcje, wywołują `GetGlobalInfoW` i wyładowują moduł. `SetStartupInfoW` i wszystko, co następuje po nim, nie było testowane w Farze.
+- To oryginalna `native_plugin_factory`. Kompiluje się, ale nie da się jej zlinkować ani uruchomić, dopóki nie zostaną przeniesione `exception_handler` i interfejs użytkownika. Testy obejmują to, co wywołuje: na 10 powyższych wtyczkach znajdują eksporty, ładują oryginalny `native_plugin_module`, pobierają funkcje, wywołują `GetGlobalInfoW` i wyładowują moduł. `SetStartupInfoW` i wszystko, co następuje po nim, nie było testowane w Farze.
 - Wtyczka to plik `*.so` (wielkość liter ma znaczenie), który eksportuje `GetGlobalInfoW`. Tak jak w Windows, wyszukiwanie tylko czyta plik (`os::rtdl::find_export`, libelf): niczego nie ładuje ani nie wykonuje. Programy, biblioteki dla innych architektur, biblioteki bez nagłówków sekcji, potoki i urządzenia nie są wtyczkami. Przyczyna trafia do logu.
 - Moduły są ładowane z `RTLD_NOW | RTLD_LOCAL`: brak zależności lub symbolu to błąd z tekstem z `dlerror`. Zależności nie są szukane w katalogu wtyczki, należy użyć `RUNPATH` z `$ORIGIN`.
 - Eksporty modułu to tylko jego własne funkcje, a nie funkcje jego zależności.
@@ -240,13 +250,33 @@ Wtyczki w Linuksie. Polecenia należy uruchamiać w katalogu `plugins`:
 - Wyjątki C++ z wtyczek są obsługiwane tak jak w Windows. Nie ma SEH: awaria wtyczki to awaria Fara.
 
 Uruchamianie (`main.cpp`) w Linuksie:
-- Kompiluje się, ale nie da się go jeszcze zlinkować ani uruchomić: duża część wywoływanego kodu jest w nieprzeniesionych plikach, np. `interf`, `log`, `exception_handler`.
+- Kompiluje się, ale nie da się go jeszcze zlinkować ani uruchomić: duża część wywoływanego kodu jest w nieprzeniesionych plikach, np. `interf` i `exception_handler`.
 - Argumenty są czytane z `/proc/self/cmdline`: mogą być potrzebne jeszcze przed `main()`.
 - Tylko `-` rozpoczyna przełącznik: `/` rozpoczyna ścieżkę. Nazwy zaczynające się od `-` należy podawać jako `./-nazwa`.
 - Domyślny profil: `$XDG_CONFIG_HOME/Far Manager/Profile` (`~/.config`), profil lokalny: `$XDG_STATE_HOME/Far Manager/Profile` (`~/.local/state`). Brakujące katalogi są tworzone z domyślnymi uprawnieniami (`umask`), a nie z zalecanymi przez specyfikację XDG 0700. Testy tworzą je tak samo jak `InitProfile`, ale samego `InitProfile` nie da się jeszcze uruchomić.
 - `%NAZWA%` jest rozwijana tak samo jak w Windows, ale wielkość liter w nazwach ma znaczenie.
 - Nie dotyczy, tylko Windows: SEH i vectored handlers, raporty CRT i obsługa jego nieprawidłowych parametrów, `SetErrorMode`, low-fragmentation heap, `RegisterApplicationRestart`, `SetConsoleKeyShortcuts`.
-- Jeszcze nieprzeniesione: obsługa awarii, czyli krytyczne sygnały (`unhandled_exception_filter`), `abort()` (`signal_handler`), `new_handler`, `restore_system_exception_handler`. `main.cpp` nadal używa ich wszystkich, więc do czasu implementacji będą to błędy linkera.
+- `exception.cpp` używa dziennika i śladów stosu. W Linuksie błędy systemowe pochodzą z `errno`. `new_handler` obsługuje nieudane alokacje C++ przez `std::set_new_handler`. Na terminalu Enter ponawia próbę, Esc odmawia (w trybie kanonicznym wymaga Enter). Bez terminala zgłaszane jest `std::bad_alloc`. Nie obejmuje `malloc`.
+- Jeszcze nieprzeniesione: obsługa awarii, czyli krytyczne sygnały (`unhandled_exception_filter`), `abort()` (`signal_handler`), `restore_system_exception_handler`. `main.cpp` nadal używa ich wszystkich, więc do czasu implementacji będą to błędy linkera.
+
+### Dziennik (`log`) w Linuksie
+
+- Far zachowuje poziomy dziennika, filtrowanie, tryby `sync` i `async` oraz możliwość łączenia kilku wyjść. Nazwy zmiennych środowiskowych zawierają kropki, dlatego w Bashu użyj `env` zamiast `export`. Poniższe polecenie będzie można uruchomić po zakończeniu portu i zbudowaniu programu `./Far`.
+
+  ```sh
+  env far.log.sink=file far.log.level=debug far.log.sink.file.path=/tmp ./Far
+  ```
+
+- `far.log.sink`: jedna z poniższych nazw lub kilka, np. `file,console`. `far.log.sink.<nazwa>.mode`: `async` (domyślnie) lub `sync`. `far.log.trace.level` i `far.log.trace.depth` sterują śladami stosu.
+- `file`: nowy plik `.txt` w katalogu `far.log.sink.file.path`, domyślnie w bieżącym. UTF-8 z BOM, LF. Niepoprawne bajty nazw plików są zapisywane bez zmian. Uprawnienia zależą od `umask`, a dziennik może zawierać ścieżki i wiersze poleceń.
+- `stdout`: UTF-8. Jeśli Far działa z interfejsem, wyjście musi być przekierowane do pliku lub potoku, inaczej zostanie odrzucone: to ten sam ekran. Gdy zapis się nie uda, np. na pełnym dysku, reszta dziennika przepada bez komunikatu.
+- `console`: tylko z interfejsem. Far przechowuje w pamięci ostatnie 9999 wierszy, a polecenie `far:log` lub Ctrl+Shift+L pokazuje je w miejscu paneli. Nowe komunikaty pojawiają się od razu. Strzałki, PgUp, PgDn, Home, End i kółko przewijają, Esc wraca. Długie wiersze nie są zawijane. Po zamknięciu Fara wszystko znika.
+- Wyjście `debug` korzysta z `os::debug::print`, które zapisuje komunikaty na standardowe wyjście błędów (`stderr`).
+- `pipe` jest tylko w Windows, podobnie jak osobna przeglądarka dziennika (`/service:log_viewer`): nie ma standardowego sposobu na otwarcie nowego okna terminala. Zamiast tego można użyć `file` i `tail -f`. Nie da się też przechwycić komunikatów diagnostycznych innych bibliotek.
+- Nieznane lub odrzucone wyjście wyłącza dziennik bez komunikatu, tak samo jak w Windows. Gdy wyjść jest kilka, jest pomijane, a pozostałe dostają ostrzeżenie.
+- W trybie `async` ostatnie komunikaty przepadają, jeśli proces zakończy sygnał. Do badania awarii należy użyć `sync`.
+- Dziennik zaczyna się od wersji jądra i `PRETTY_NAME` z `os-release` (`platform.version`), bez nazwy komputera.
+- `mix.cpp` korzysta już z dziennika. Nie wszystkie moduły zapisują komunikaty w Linuksie. Dotyczy to m.in. `console.cpp`.
 
 ### Powiadomienia systemowe i zmiany w katalogach w Linuksie
 

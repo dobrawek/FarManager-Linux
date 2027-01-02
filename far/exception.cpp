@@ -36,11 +36,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // Internal:
 #include "encoding.hpp"
-// Defined only for the native tests, where the log and the tracer cannot be linked yet, see makefile_gcc_linux. Never defined for Far itself.
-#ifndef EXCEPTION_NO_LOG_AND_TRACER
 #include "log.hpp"
 #include "tracer.hpp"
-#endif
 
 // Platform:
 #include "platform.debug.hpp"
@@ -64,7 +61,6 @@ string source_location_to_string(source_location const& Location)
 		Location.line());
 }
 
-#ifndef EXCEPTION_NO_LOG_AND_TRACER
 static auto with_exception_stacktrace(string_view const Str)
 {
 	string Result;
@@ -76,23 +72,18 @@ static auto with_exception_stacktrace(string_view const Str)
 
 	return Result.empty()? string(Str) : concat(Str, L"\n\n"sv, Result);
 }
-#endif
 
 namespace detail
 {
-#ifndef EXCEPTION_NO_LOG_AND_TRACER
 	string far_base_exception::to_string() const
 	{
 		return with_exception_stacktrace(far::format(L"Exception: {{{}}}"sv, error_state_ex::to_string()));
 	}
-#endif
 
 	far_base_exception::far_base_exception(error_state_ex ErrorState):
 		error_state_ex(std::move(ErrorState))
 	{
-#ifndef EXCEPTION_NO_LOG_AND_TRACER
 		LOGTRACE(L"{}"sv, *this);
-#endif
 	}
 
 	far_std_exception::far_std_exception(error_state_ex ErrorState):
@@ -136,8 +127,12 @@ string error_state_ex::ErrnoStr() const
 
 string error_state_ex::system_error() const
 {
+#ifdef _WIN32
 	constexpr auto UseNtMessages = false;
 	return UseNtMessages? NtErrorStr() : Win32ErrorStr();
+#else
+	return Errno? ErrnoStr() : Win32ErrorStr();
+#endif
 }
 
 string error_state_ex::to_string() const
@@ -145,8 +140,13 @@ string error_state_ex::to_string() const
 	if (any())
 	{
 		auto Str = to_string_base();
+#ifdef _WIN32
 		if (Errno)
 			Str = concat(L"errno: "sv, ErrnoStr(), L", "sv, Str);
+#else
+		if (Errno && static_cast<DWORD>(Errno) != Win32Error)
+			Str = concat(L"errno: "sv, ErrnoStr(), Str.empty()? L""sv : L", "sv, Str);
+#endif
 
 		return far::format(L"Message: {}, Error: {{{}}} ({})"sv, What, Str, source_location_to_string(Location));
 	}
@@ -154,7 +154,6 @@ string error_state_ex::to_string() const
 	return far::format(L"Message: {} ({})"sv, What, source_location_to_string(Location));
 }
 
-#ifndef EXCEPTION_NO_LOG_AND_TRACER
 string formattable<std::exception>::to_string(std::exception const& e)
 {
 	if (const auto FarException = dynamic_cast<far_exception const*>(&e))
@@ -167,7 +166,6 @@ string unknown_exception_t::to_string()
 {
 	return with_exception_stacktrace(L"Unknown exception"sv);
 }
-#endif
 
 void throw_far_exception(std::string_view const Message, source_location const& Location)
 {
@@ -178,6 +176,7 @@ void throw_far_exception(std::string_view const Message, source_location const& 
 
 #include "testing.hpp"
 
+#ifdef _WIN32
 TEST_CASE("error_state_ex")
 {
 	os::error_state const ErrorState{ ERROR_ARENA_TRASHED, STATUS_GUARD_PAGE_VIOLATION, source_location::current() };
@@ -259,4 +258,18 @@ TEST_CASE("far_exception")
 		source_location_to_string(Location))
 	);
 }
+#else
+TEST_CASE("exception.posix.errno")
+{
+	errno = ENOENT;
+	far_exception const Error(L"Zażółć"sv);
+	error_state_ex const State(static_cast<std::exception const&>(Error));
+	REQUIRE(State.Errno == ENOENT);
+	REQUIRE(State.system_error() == os::format_errno(ENOENT));
+	REQUIRE(State.to_string().contains(L"Zażółć"));
+	REQUIRE(State.to_string().contains(L"errno:"));
+	REQUIRE(State.to_string().find(L"errno:") == State.to_string().rfind(L"errno:"));
+	REQUIRE(Error.to_string().contains(L"Zażółć"));
+}
+#endif
 #endif

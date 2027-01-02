@@ -182,8 +182,13 @@ namespace detail
 		std::optional<std::pair<size_t, size_t>> find_in(const i_searcher& searcher, string_view Haystack, bool Reverse);
 
 	private:
-		string m_Result, m_Intermediate;
+		string m_Result;
+#ifdef _WIN32
+		string m_Intermediate;
 		std::vector<WORD> m_Types;
+#else
+		std::vector<size_t> m_Offsets;
+#endif
 	};
 }
 

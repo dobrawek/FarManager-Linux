@@ -49,6 +49,10 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "common/utility.hpp"
 
 // External:
+#ifndef _WIN32
+#include <unicode/normalizer2.h>
+#include <unicode/uchar.h>
+#endif
 
 //----------------------------------------------------------------------------
 
@@ -371,6 +375,75 @@ string_view detail::fuzzy_searcher_impl::normalize(string_view const Str)
 	m_Result.resize(m_Result.size() - Removed.size());
 	return m_Result;
 }
+#else
+string_view detail::fuzzy_searcher_impl::normalize(string_view const Str)
+{
+	UErrorCode Error = U_ZERO_ERROR;
+	const auto Normalizer = icu::Normalizer2::getNFKDInstance(Error);
+	if (U_FAILURE(Error))
+		throw far_exception(L"Cannot initialise ICU NFKD"sv);
+
+	m_Result.clear();
+	m_Offsets.clear();
+	m_Result.reserve(Str.size());
+	m_Offsets.reserve(Str.size());
+
+	// Decompose one code point at a time so that each character, even in
+	// an expansion such as the fraction 1/3, retains its original position.
+	icu::UnicodeString Decomposed;
+	for (size_t i = 0; i != Str.size(); ++i)
+	{
+		const auto emit = [&](string_view const Text)
+		{
+			m_Result.append(Text);
+			m_Offsets.insert(m_Offsets.end(), Text.size(), i);
+		};
+
+		const auto fold = [&](wchar_t const Char)
+		{
+			if (U_GET_GC_MASK(Char) & U_GC_M_MASK)
+				return;
+
+			// These have no compatibility decomposition in Unicode.
+			switch (Char)
+			{
+			case L'Æ': return emit(L"AE"sv);
+			case L'æ': return emit(L"ae"sv);
+			case L'Œ': return emit(L"OE"sv);
+			case L'œ': return emit(L"oe"sv);
+			case L'ß': return emit(L"ss"sv);
+			case L'ẞ': return emit(L"SS"sv);
+			case L'Ł': return emit(L"L"sv);
+			case L'ł': return emit(L"l"sv);
+			}
+
+			const auto Digit = u_charDigitValue(Char);
+			m_Result.push_back(Digit < 0? Char : L'0' + Digit);
+			m_Offsets.push_back(i);
+		};
+
+		const auto Char = Str[i];
+		// In particular preserve the surrogate escapes for non-UTF-8 file names.
+		if (Char < 0x80 || Char > 0x10FFFF || (Char >= 0xD800 && Char <= 0xDFFF))
+		{
+			m_Result.push_back(Char);
+			m_Offsets.push_back(i);
+		}
+		else if (Normalizer->getDecomposition(Char, Decomposed))
+		{
+			for (int32_t j = 0; j < Decomposed.length();)
+			{
+				const auto Code = Decomposed.char32At(j);
+				fold(Code);
+				j += U16_LENGTH(Code);
+			}
+		}
+		else
+			fold(Char);
+	}
+
+	return m_Result;
+}
 #endif
 
 std::optional<std::pair<size_t, size_t>> detail::fuzzy_searcher_impl::find_in(const i_searcher& searcher, string_view const Haystack, bool const Reverse)
@@ -380,6 +453,18 @@ std::optional<std::pair<size_t, size_t>> detail::fuzzy_searcher_impl::find_in(co
 		return {};
 
 	// We have the position in the transformed haystack, but this is not what we want.
+#ifndef _WIN32
+	if (!Result->second)
+		return {};
+
+	const auto Begin = m_Offsets[Result->first];
+	auto After = Result->first + Result->second;
+	// Include trailing combining marks and never split an expanded character.
+	while (After < m_Offsets.size() && m_Offsets[After] == m_Offsets[After - 1])
+		++After;
+	const auto End = After == m_Offsets.size()? Haystack.size() : m_Offsets[After];
+	return { { Begin, End - Begin } };
+#else
 	size_t TransformedSize{};
 	std::optional<size_t> CorrectedOffset;
 
@@ -402,6 +487,7 @@ std::optional<std::pair<size_t, size_t>> detail::fuzzy_searcher_impl::find_in(co
 	}
 
 	return Result;
+#endif
 }
 
 #ifdef ENABLE_TESTS
@@ -600,8 +686,6 @@ TEST_CASE("string.utils.icase")
 	}
 }
 
-// The searchers need the exceptions and the fuzzy ones also need FoldString, both are not ported yet
-#ifdef _WIN32
 TEMPLATE_TEST_CASE("searcher.ascii", "", exact_searcher, icase_searcher, fuzzy_ic_searcher, fuzzy_cs_searcher)
 {
 	static const struct
@@ -669,6 +753,32 @@ TEST_CASE("fuzzy.normalize")
 	{
 		REQUIRE(SearcherImpl.normalize(i.Src) == i.Normalized);
 	}
+}
+
+#ifndef _WIN32
+TEST_CASE("searcher.posix.fuzzy")
+{
+	detail::fuzzy_searcher_impl Impl;
+	REQUIRE(Impl.normalize(L"Zażółć gęślą jaźń"sv) == L"Zazolc gesla jazn"sv);
+	REQUIRE(Impl.normalize(L"Łódź ٢٠٢٦ １２ Œœ"sv) == L"Lodz 2026 12 OEoe"sv);
+	REQUIRE(Impl.normalize(L"\xDCFF\xDC80\0\U0001F600"sv) == L"\xDCFF\xDC80\0\U0001F600"sv);
+
+	const auto check = [](string_view const Needle, string_view const Text, size_t const Start, size_t const Size, bool const Reverse = false)
+	{
+		const auto Found = fuzzy_ic_searcher(Needle).find_in(Text, Reverse);
+		REQUIRE(Found);
+		REQUIRE(Found->first == Start);
+		REQUIRE(Found->second == Size);
+	};
+	check(L"lodz"sv, L"\U0001F600ßŁódź Ło\u0301dz\u0301"sv, 2, 4);
+	check(L"lodz"sv, L"\U0001F600ßŁódź Ło\u0301dz\u0301"sv, 7, 6, true);
+	check(L"fi"sv, L"¼-ﬁ"sv, 2, 1);
+	check(L"s"sv, L"ß"sv, 0, 1, true);
+	check(L"s"sv, L"ß\u0301x"sv, 0, 2);
+	check(L"\xDCFF"sv, L"æ\xDC80\xDCFF"sv, 2, 1);
+	REQUIRE(!fuzzy_cs_searcher(L"lodz"sv).find_in(L"Łódź"sv));
+	REQUIRE(!fuzzy_cs_searcher(L"\xDCFF"sv).find_in(L"\xDC80"sv));
+	REQUIRE(!fuzzy_cs_searcher(L"\u0301"sv).find_in(L"abc"sv));
 }
 #endif
 #endif
