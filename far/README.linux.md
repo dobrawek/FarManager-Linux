@@ -44,9 +44,21 @@ Paths (`pathmix`, `cvtname`) on Linux:
 - `/` is never cut to an empty string and is preserved by `path::join`.
 - A plugin prefix is everything before the first `:`, unless there is a `/` in it: `far:config` is a prefix, `/tmp/a:b`, `dir/a:b` and `./a:b` are paths. `a:b` is a prefix, use `./a:b` for a file.
 - `ConvertNameToFull` removes `dir/..` only if `dir` is a real directory and the system can look up `dir/..` at that moment. `link/..`, `missing/..` and `..` after a directory without the search permission are left as is, so a path that cannot be looked up does not become valid. The same applies to `.` at the end. The trailing slash is preserved. Concurrent or later changes in the file system can make the result differ from the source.
+- `equal_paths` compares the actual case, `/tmp/A` and `/tmp/a` are different directories. So far only the panel and command line directories and the profile paths use it.
 - `ConvertNameToReal` resolves links. The part that does not exist is appended as is.
 - There are no short names: `ConvertNameToShort` and `ConvertNameToLong` return the source name.
 - Not ported: `ConvertNameToUNC` (a linker error), `kernel_path` and `get_volume_drive` (compilation errors). `unique_name` is ported, but needs `datetime`, which is not, so it cannot be linked or tested yet.
+
+Directories (`dirmix`) on Linux:
+- `FarChDir` requires the permissions to both list and search the directory. The path through a link is preserved, but `..` after a link is the parent of its target. After a failure the current directory stays the same and the reason is in `errno`. Same as in Windows, this is the directory of Far itself, not of the process.
+- There are no per-drive current directories and no connection to network resources: the system mounts them.
+- `TestFolder`: a missing object or a broken link is `TSTFLD_NOTFOUND`, a file is `TSTFLD_ERROR`, insufficient permissions are `TSTFLD_NOTACCESS`, even if that is a parent directory.
+- The current directory is validated every time, even if the path is the same: it can be deleted or replaced by something else.
+- `CutToExistingParent` returns only directories or links to them, never files.
+- `/` in the panel settings is the root directory, not the directory of Far. If the folder is not a directory, the panel starts in the closest existing parent.
+- `CreatePath` follows links to directories, but never replaces anything: a file or a broken link in the way is an error.
+- The tests cover `TestFolder`, `CutToExistingParent` and the code that `FarChDir` and `CreatePath` call (`change_directory`, `create_path`). The console notification and `TreeList::AddTreeName` are compiled, but cannot be linked or tested until `interf`, `console` and `treelist` are ported.
+- Not ported: `drivemix`. `drives_set` can contain only the letters A - Z, and an empty set would silently disable the drive menu and the search on all drives. Linux mount points need a different type there and in the code that uses it.
 
 Plugins on Linux. Run in the `plugins` directory:
 
@@ -64,10 +76,10 @@ Plugins on Linux. Run in the `plugins` directory:
 - Link with `-z defs`: an API that is not ported is a build error.
 
 Startup (`main.cpp`) on Linux:
-- It compiles, but cannot be linked or run yet: most of what it calls is in the units that are not ported, e.g. `console`, `configdb`, `plugins`, `dirmix`, `exception_handler`.
+- It compiles, but cannot be linked or run yet: most of what it calls is in the units that are not ported, e.g. `console`, `configdb`, `plugins`, `treelist`, `exception_handler`.
 - The arguments are read from `/proc/self/cmdline`: they can be needed before `main()`.
 - Only `-` starts a switch: `/` starts a path. Use `./-name` for names that start with `-`.
-- Default profile: `$XDG_CONFIG_HOME/Far Manager/Profile` (`~/.config`), local profile: `$XDG_STATE_HOME/Far Manager/Profile` (`~/.local/state`). The paths are correct, but `CreatePath` (`dirmix`), which creates the directories, is not ported yet.
+- Default profile: `$XDG_CONFIG_HOME/Far Manager/Profile` (`~/.config`), local profile: `$XDG_STATE_HOME/Far Manager/Profile` (`~/.local/state`). Missing directories are created with the default permissions (`umask`), not with 0700 recommended by the XDG specification. The tests create them in the same way as `InitProfile`, but `InitProfile` itself cannot be run yet.
 - `%NAME%` is expanded in the same way as in Windows, but the names are case-sensitive.
 - Not applicable, Windows only: SEH and vectored handlers, CRT reports and the invalid parameter handler, `SetErrorMode`, the low-fragmentation heap, `RegisterApplicationRestart`, `SetConsoleKeyShortcuts`.
 - Not ported yet: crash handling, i.e. fatal signals (`unhandled_exception_filter`), `abort()` (`signal_handler`), `new_handler`, `restore_system_exception_handler`. `main.cpp` still uses all of them, so they will be linker errors until they are implemented.

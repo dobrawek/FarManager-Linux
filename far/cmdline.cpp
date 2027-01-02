@@ -604,7 +604,7 @@ bool CommandLine::ProcessKey(const Manager::Key& Key)
 
 void CommandLine::SetCurDir(string_view const CurDir)
 {
-	if (!equal_icase(m_CurDir, CurDir) || !equal_icase(os::fs::get_current_directory(), CurDir))
+	if (!equal_paths(m_CurDir, CurDir) || !equal_paths(os::fs::get_current_directory(), CurDir))
 	{
 		m_CurDir = CurDir;
 

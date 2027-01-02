@@ -54,7 +54,9 @@ enum TESTFOLDERCONST  // for TestFolder()
 	TSTFLD_NOTEMPTY  =  2,
 };
 
+#ifdef _WIN32
 void set_drive_env_curdir(string_view Directory);
+#endif
 
 /* $ 15.02.2002 IS
    Установка нужного диска и каталога и установление соответствующей переменной

@@ -2837,8 +2837,12 @@ WARNING_POP()
 		}
 #endif
 
+#ifdef _WIN32
 		if (strDir == CurrentDirectory())
 			return true;
+#endif
+		// In POSIX the current directory or a link to it can be deleted or replaced at any time,
+		// so the same path is not necessarily valid or the same directory
 
 		if (Validate)
 		{
@@ -2851,12 +2855,14 @@ WARNING_POP()
 					return false;
 			}
 #else
-			if (!std::unique_ptr<DIR, detail::directory_closer>(opendir(to_native(strDir).c_str())))
+			// "/." requires the permission to search the directory, not only to list it: chdir would fail without it too
+			if (!std::unique_ptr<DIR, detail::directory_closer>(opendir((to_native(strDir) + "/."s).c_str())))
 				return false;
 #endif
 		}
 
-		CurrentDirectory() = strDir;
+		if (strDir != CurrentDirectory())
+			CurrentDirectory() = strDir;
 
 		// try to synchronize far current directory with process current directory
 		if (
@@ -4738,6 +4744,31 @@ TEST_CASE("fs.posix.current_directory")
 		REQUIRE(!os::fs::set_current_directory(L"missing"sv));
 		REQUIRE(!os::fs::set_current_directory(L"file"sv));
 		REQUIRE((os::fs::get_current_directory() == Dir / L"sub"sv));
+
+		// The same path must be validated too
+		const auto verify_current = [&](bool const Expected, int const Error = 0)
+		{
+			REQUIRE(os::fs::set_current_directory(os::fs::get_current_directory(), true) == Expected);
+			if (!Expected)
+				REQUIRE(errno == Error);
+
+			REQUIRE((os::fs::get_current_directory() == Dir / L"ref"sv));
+			REQUIRE(os::fs::set_current_directory(os::fs::get_current_directory(), false));
+		};
+
+		REQUIRE(symlink("sub", Dir.native("ref").c_str()) == 0);
+		REQUIRE(os::fs::set_current_directory(Dir / L"ref"sv));
+		verify_current(true);
+
+		REQUIRE(unlink(Dir.native("ref").c_str()) == 0);
+		verify_current(false, ENOENT);
+
+		REQUIRE(create(Dir / L"ref"sv));
+		verify_current(false, ENOTDIR);
+
+		REQUIRE(unlink(Dir.native("ref").c_str()) == 0);
+		REQUIRE(os::fs::create_directory(Dir / L"ref"sv));
+		verify_current(true);
 
 		// It is logical, the process directory must stay the same
 		string Current;

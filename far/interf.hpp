@@ -297,6 +297,9 @@ void AdjustConsoleScreenBufferSize();
 
 void SetPalette();
 
+// Tells the console about the new current directory
+void PropagateCurrentDirectory(string_view Directory);
+
 class consoleicons: public singleton<consoleicons>
 {
 	IMPLEMENTS_SINGLETON;

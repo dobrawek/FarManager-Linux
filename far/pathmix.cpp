@@ -728,9 +728,34 @@ bool PathStartsWith(const string_view Path, const string_view Start)
 	return Path.starts_with(PathPart) && (Path.size() == PathPart.size() || path::get_is_separator(Path)(Path[PathPart.size()]));
 }
 
+bool equal_paths(string_view const Path1, string_view const Path2)
+{
+#ifdef _WIN32
+	return equal_icase(Path1, Path2);
+#else
+	return Path1 == Path2;
+#endif
+}
+
 #ifdef ENABLE_TESTS
 
 #include "testing.hpp"
+
+TEST_CASE("path.equal_paths")
+{
+#ifdef _WIN32
+	constexpr auto IgnoreCase = true;
+#else
+	constexpr auto IgnoreCase = false;
+#endif
+
+	REQUIRE(equal_paths({}, {}));
+	REQUIRE(equal_paths(L"/tmp/A"sv, L"/tmp/A"sv));
+	REQUIRE(!equal_paths(L"/tmp/A"sv, L"/tmp/B"sv));
+	REQUIRE(!equal_paths(L"/tmp/A"sv, L"/tmp/A/b"sv));
+	REQUIRE(equal_paths(L"/tmp/A"sv, L"/tmp/a"sv) == IgnoreCase);
+	REQUIRE(equal_paths(L"/tmp/\x141"sv, L"/tmp/\x142"sv) == IgnoreCase);
+}
 
 #ifdef _WIN32
 TEST_CASE("path.is_separator")

@@ -101,11 +101,11 @@ filepanels_ptr FilePanels::create(bool CreateRealPanels)
 	return FilePanelsPtr;
 }
 
-static void PrepareOptFolder(string &strSrc, bool IsLocalPath_FarPath)
+static void PrepareOptFolder(string &strSrc, string_view const FarPath, [[maybe_unused]] bool IsLocalPath_FarPath)
 {
 	if (strSrc.empty())
 	{
-		strSrc = Global->g_strFarPath;
+		strSrc = FarPath;
 		DeleteEndSlash(strSrc);
 	}
 	else
@@ -113,9 +113,11 @@ static void PrepareOptFolder(string &strSrc, bool IsLocalPath_FarPath)
 		strSrc = os::env::expand(strSrc);
 	}
 
+	// In POSIX it is just a valid directory
+#ifdef _WIN32
 	if (strSrc == L"/"sv)
 	{
-		strSrc = Global->g_strFarPath;
+		strSrc = FarPath;
 
 		if (IsLocalPath_FarPath)
 		{
@@ -124,12 +126,22 @@ static void PrepareOptFolder(string &strSrc, bool IsLocalPath_FarPath)
 		}
 	}
 	else
+#endif
 	{
 		if (!os::fs::is_directory(strSrc))
 			CutToExistingParent(strSrc);
 	}
 
 	//ConvertNameToFull(strSrc,strSrc);
+}
+
+static string_view GetInitialFolder(string_view const Folder, string_view const FarPath)
+{
+#ifdef _WIN32
+	return os::fs::exists(Folder)? Folder : FarPath;
+#else
+	return os::fs::is_directory(Folder)? Folder : FarPath;
+#endif
 }
 
 void FilePanels::Init()
@@ -175,7 +187,7 @@ void FilePanels::Init()
 	const auto SetFolder = [&](const std::pair<panel_ptr, Options::PanelOptions&>& Params)
 	{
 		auto Folder = Params.second.Folder.Get();
-		PrepareOptFolder(Folder, IsLocalPath_FarPath);
+		PrepareOptFolder(Folder, Global->g_strFarPath, IsLocalPath_FarPath);
 		Params.second.Folder = Folder;
 	};
 
@@ -184,7 +196,7 @@ void FilePanels::Init()
 
 	const auto InitCurDir_checked = [&](const std::pair<panel_ptr, const Options::PanelOptions&>& Params)
 	{
-		Params.first->InitCurDir(os::fs::exists(Params.second.Folder.Get())? Params.second.Folder.Get() : Global->g_strFarPath);
+		Params.first->InitCurDir(GetInitialFolder(Params.second.Folder.Get(), Global->g_strFarPath));
 	};
 
 	InitCurDir_checked(Left);
@@ -1218,8 +1230,8 @@ void FilePanels::GoToFile(const string_view FileName)
 		     панелях, тем самым добиваемся того, что выделение с элементов
 		     панелей не сбрасывается.
 		*/
-		const auto AExist = (ActiveMode == panel_mode::NORMAL_PANEL) && equal_icase(ADir, NameDir);
-		const auto PExist = (PassiveMode == panel_mode::NORMAL_PANEL) && equal_icase(PDir, NameDir);
+		const auto AExist = (ActiveMode == panel_mode::NORMAL_PANEL) && equal_paths(ADir, NameDir);
+		const auto PExist = (PassiveMode == panel_mode::NORMAL_PANEL) && equal_paths(PDir, NameDir);
 
 		// если нужный путь есть на пассивной панели
 		if (!AExist && PExist)
@@ -1285,3 +1297,87 @@ void FilePanels::Show()
 		TopMenuBar->Show();
 	}
 }
+
+#if defined ENABLE_TESTS && !defined _WIN32
+
+#include "testing.hpp"
+
+#include <filesystem>
+
+TEST_CASE("filepanels.posix.initial_folder")
+{
+	// Everything is created in TMPDIR and deleted at the end
+	class test_directory
+	{
+	public:
+		NONCOPYABLE(test_directory);
+
+		test_directory()
+		{
+			string Temp;
+			REQUIRE(os::fs::GetTempPath(Temp));
+			m_Native = os::fs::to_native(path::join(Temp, L"far_filepanels_test_XXXXXX"sv));
+			REQUIRE(mkdtemp(m_Native.data()));
+		}
+
+		~test_directory()
+		{
+			std::error_code Error;
+			std::filesystem::remove_all(m_Native, Error);
+		}
+
+		string operator/(string_view const Name) const { return path::join(os::fs::from_native(m_Native), Name); }
+
+	private:
+		std::string m_Native;
+	};
+
+	test_directory const Dir;
+
+	for (const auto& i: { L"far"sv, L"a"sv, L"a/dir"sv })
+		REQUIRE(os::fs::create_directory(Dir / i));
+
+	REQUIRE(os::fs::file(Dir / L"a/file"sv, GENERIC_WRITE, os::fs::file_share_all, nullptr, CREATE_NEW));
+	REQUIRE(os::fs::CreateSymbolicLink(Dir / L"a/file_link"sv, L"file"sv, 0));
+	REQUIRE(os::fs::CreateSymbolicLink(Dir / L"a/dir_link"sv, L"dir"sv, SYMBOLIC_LINK_FLAG_DIRECTORY));
+
+	const auto FarPath = Dir / L"far/"sv;
+
+	// The same steps as in FilePanels::Init
+	const auto initial = [&](string Folder)
+	{
+		PrepareOptFolder(Folder, FarPath, false);
+		return string(GetInitialFolder(Folder, FarPath));
+	};
+
+	REQUIRE((initial(L"/"s) == L"/"sv));
+	REQUIRE((initial(L"/far_test_missing"s) == L"/"sv));
+	REQUIRE((initial({}) == Dir / L"far"sv));
+	REQUIRE((initial(L"far_test_missing"s) == FarPath));
+
+	static const struct
+	{
+		string_view Folder, Result;
+	}
+	Tests[]
+	{
+		{ L"a/dir"sv,              L"a/dir"sv },
+		{ L"a/dir_link"sv,         L"a/dir_link"sv },
+		{ L"a/missing/b"sv,        L"a"sv },
+		{ L"a/file"sv,             L"a"sv },
+		{ L"a/file/wanted"sv,      L"a"sv },
+		{ L"a/file_link"sv,        L"a"sv },
+		{ L"a/file_link/wanted"sv, L"a"sv },
+	};
+
+	for (const auto& i: Tests)
+	{
+		CAPTURE(&i - Tests);
+		REQUIRE((initial(Dir / i.Folder) == Dir / i.Result));
+	}
+
+	// Whatever is configured, a panel cannot be opened in a file
+	REQUIRE((GetInitialFolder(Dir / L"a/file"sv, FarPath) == FarPath));
+	REQUIRE((GetInitialFolder(Dir / L"a/file_link"sv, FarPath) == FarPath));
+}
+#endif

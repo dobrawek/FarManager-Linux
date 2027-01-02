@@ -96,6 +96,11 @@ namespace os::env
 #ifdef _WIN32
 	[[nodiscard]]
 	string get_pathext();
+#else
+	// https://specifications.freedesktop.org/basedir-spec/latest/
+	// Returns an empty string if neither Variable nor the home directory is known
+	[[nodiscard]]
+	string get_xdg_directory(string_view Variable, string_view HomeSubdirectory);
 #endif
 }
 

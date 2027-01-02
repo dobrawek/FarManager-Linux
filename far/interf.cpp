@@ -1841,6 +1841,11 @@ void SetPalette()
 		console.SetPalette(colors::default_palette());
 }
 
+void PropagateCurrentDirectory(string_view const Directory)
+{
+	console.propagate_cd(Directory);
+}
+
 static point& NonMaximisedBufferSize()
 {
 	static point s_Size;

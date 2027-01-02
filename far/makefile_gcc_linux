@@ -134,6 +134,7 @@ READY_SRCS = \
 	ctrlobj.cpp \
 	cvtname.cpp \
 	desktop.cpp \
+	dirmix.cpp \
 	dlgedit.cpp \
 	eol.cpp \
 	FarDlgBuilder.cpp \
@@ -195,6 +196,8 @@ check: $(patsubst %.cpp,$(OBJDIR)%.o,$(READY_SRCS))
 # If a test does need something like that, it is a linker error.
 TEST_SRCS = \
 	cvtname.cpp \
+	dirmix.cpp \
+	filepanels.cpp \
 	pathmix.cpp \
 	platform.chrono.cpp \
 	platform.env.cpp \

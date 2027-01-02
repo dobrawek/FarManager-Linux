@@ -300,7 +300,7 @@ bool Panel::SetCurDir(string_view const NewDir, bool const ClosePanel, bool cons
 
 void Panel::InitCurDir(string_view const CurDir)
 {
-	if (!equal_icase(m_CurDir, CurDir) || !equal_icase(os::fs::get_current_directory(), CurDir))
+	if (!equal_paths(m_CurDir, CurDir) || !equal_paths(os::fs::get_current_directory(), CurDir))
 	{
 		m_CurDir = CurDir;
 
@@ -343,11 +343,17 @@ bool Panel::SetCurPath()
 	{
 		// Propagate passive panel curent directory to the environment
 		// (only if it won't be overwritten by the active)
+#ifdef _WIN32
 		if (!AnotherPanel->m_CurDir.empty() && (m_CurDir.empty() || !equal_icase(AnotherPanel->m_CurDir[0], m_CurDir[0])))
 		{
 			set_drive_env_curdir(AnotherPanel->m_CurDir);
 			console.propagate_cd(AnotherPanel->m_CurDir);
 		}
+#else
+		// There are no drives, so the active one always overwrites it
+		if (!AnotherPanel->m_CurDir.empty() && m_CurDir.empty())
+			console.propagate_cd(AnotherPanel->m_CurDir);
+#endif
 	}
 
 	for (string_view CurDirView = m_CurDir; ;)
@@ -898,7 +904,7 @@ bool Panel::GetCurBaseName(string &strName, string &strShortName) const
 bool Panel::NeedUpdatePanel(const Panel *AnotherPanel) const
 {
 	/* Обновить, если обновление разрешено и пути совпадают */
-	return (!Global->Opt->AutoUpdateLimit || static_cast<unsigned>(GetFileCount()) <= static_cast<unsigned>(Global->Opt->AutoUpdateLimit)) && equal_icase(AnotherPanel->m_CurDir, m_CurDir);
+	return (!Global->Opt->AutoUpdateLimit || static_cast<unsigned>(GetFileCount()) <= static_cast<unsigned>(Global->Opt->AutoUpdateLimit)) && equal_paths(AnotherPanel->m_CurDir, m_CurDir);
 }
 
 bool Panel::GetShortcutInfo(ShortcutInfo& Info) const

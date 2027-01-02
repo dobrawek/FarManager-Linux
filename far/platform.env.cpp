@@ -36,6 +36,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "platform.env.hpp"
 
 // Internal:
+#include "pathmix.hpp"
 #include "strmix.hpp"
 
 // Platform:
@@ -47,6 +48,10 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "common/string_utils.hpp"
 
 // External:
+
+#ifndef _WIN32
+#include <pwd.h>
+#endif
 
 //----------------------------------------------------------------------------
 
@@ -263,6 +268,28 @@ namespace os::env
 
 		SCOPED_ACTION(std::scoped_lock)(s_EnvironmentLock);
 		return unsetenv(NativeName.c_str()) == 0;
+	}
+
+	string get_xdg_directory(string_view const Variable, string_view const HomeSubdirectory)
+	{
+		// Relative paths must be ignored
+		const auto is_valid = [](string_view const Path){ return Path.starts_with(L'/'); };
+
+		if (auto Directory = get(Variable); is_valid(Directory))
+			return Directory;
+
+		auto Home = get(L"HOME"sv);
+
+		if (!is_valid(Home))
+		{
+			if (const auto User = getpwuid(geteuid()); User && User->pw_dir)
+				Home = fs::from_native(User->pw_dir);
+
+			if (!is_valid(Home))
+				return {};
+		}
+
+		return path::join(Home, HomeSubdirectory);
 	}
 
 	// The syntax is %NAME%, same as in Windows: Far uses it in its own settings. The names are case-sensitive.

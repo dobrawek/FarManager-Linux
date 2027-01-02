@@ -44,9 +44,21 @@ Zasady:
 - `/` nigdy nie jest skracane do pustego napisu i jest zachowywane przez `path::join`.
 - Prefiks wtyczki to wszystko przed pierwszym `:`, o ile nie zawiera `/`: `far:config` ma prefiks, a `/tmp/a:b`, `katalog/a:b` i `./a:b` to ścieżki. `a:b` ma prefiks, plik o tej nazwie to `./a:b`.
 - `ConvertNameToFull` usuwa `katalog/..` tylko wtedy, gdy `katalog` jest prawdziwym katalogiem, a system potrafi w tym momencie odnaleźć `katalog/..`. `dowiązanie/..`, `brak/..` oraz `..` po katalogu bez prawa przeszukiwania pozostają bez zmian, więc ścieżka, której nie da się odnaleźć, nie staje się poprawna. To samo dotyczy `.` na końcu. Końcowy ukośnik jest zachowywany. Równoczesne lub późniejsze zmiany w systemie plików mogą sprawić, że wynik będzie się różnił od źródła.
+- `equal_paths` rozróżnia wielkość liter, `/tmp/A` i `/tmp/a` to różne katalogi. Na razie używają go tylko katalogi paneli i wiersza poleceń oraz ścieżki profili.
 - `ConvertNameToReal` rozwija dowiązania. Nieistniejąca część jest dołączana bez zmian.
 - Nie ma krótkich nazw: `ConvertNameToShort` i `ConvertNameToLong` zwracają nazwę źródłową.
 - Nieprzeniesione: `ConvertNameToUNC` (błąd linkera), `kernel_path` i `get_volume_drive` (błędy kompilacji). `unique_name` jest przeniesione, ale wymaga nieprzeniesionego `datetime`, więc nie da się go jeszcze zlinkować ani przetestować.
+
+Katalogi (`dirmix`) w Linuksie:
+- `FarChDir` wymaga prawa zarówno do odczytu, jak i do przeszukiwania katalogu. Ścieżka przez dowiązanie jest zachowywana, ale `..` po dowiązaniu to katalog nadrzędny jego celu. Po błędzie bieżący katalog się nie zmienia, a przyczyna jest w `errno`. Tak jak w Windows, jest to katalog samego Fara, a nie procesu.
+- Nie ma osobnych bieżących katalogów dla dysków ani łączenia z zasobami sieciowymi: montuje je system.
+- `TestFolder`: brak obiektu lub zerwane dowiązanie to `TSTFLD_NOTFOUND`, plik to `TSTFLD_ERROR`, a brak uprawnień to `TSTFLD_NOTACCESS`, także gdy dotyczy katalogu nadrzędnego.
+- Bieżący katalog jest sprawdzany za każdym razem, nawet gdy ścieżka jest ta sama: mógł zostać usunięty lub zastąpiony czymś innym.
+- `CutToExistingParent` zwraca tylko katalogi lub dowiązania do nich, nigdy pliki.
+- `/` w ustawieniach panelu to katalog główny, a nie katalog Fara. Jeśli folder nie jest katalogiem, panel zaczyna w najbliższym istniejącym katalogu nadrzędnym.
+- `CreatePath` podąża za dowiązaniami do katalogów, ale niczego nie zastępuje: plik lub zerwane dowiązanie na drodze to błąd.
+- Testy obejmują `TestFolder`, `CutToExistingParent` oraz kod wywoływany przez `FarChDir` i `CreatePath` (`change_directory`, `create_path`). Powiadomienie konsoli i `TreeList::AddTreeName` kompilują się, ale nie da się ich zlinkować ani przetestować, dopóki nie zostaną przeniesione `interf`, `console` i `treelist`.
+- Nieprzeniesione: `drivemix`. `drives_set` mieści tylko litery A - Z, a pusty zbiór po cichu wyłączyłby menu dysków i wyszukiwanie na wszystkich dyskach. Punkty montowania Linuksa wymagają innego typu tam i w kodzie, który z niego korzysta.
 
 Wtyczki w Linuksie. Polecenia należy uruchamiać w katalogu `plugins`:
 
@@ -64,10 +76,10 @@ Wtyczki w Linuksie. Polecenia należy uruchamiać w katalogu `plugins`:
 - Linkowanie z `-z defs`: użycie nieprzeniesionego API jest błędem kompilacji lub linkowania.
 
 Uruchamianie (`main.cpp`) w Linuksie:
-- Kompiluje się, ale nie da się go jeszcze zlinkować ani uruchomić: większość wywoływanego kodu jest w nieprzeniesionych plikach, np. `console`, `configdb`, `plugins`, `dirmix`, `exception_handler`.
+- Kompiluje się, ale nie da się go jeszcze zlinkować ani uruchomić: większość wywoływanego kodu jest w nieprzeniesionych plikach, np. `console`, `configdb`, `plugins`, `treelist`, `exception_handler`.
 - Argumenty są czytane z `/proc/self/cmdline`: mogą być potrzebne jeszcze przed `main()`.
 - Tylko `-` rozpoczyna przełącznik: `/` rozpoczyna ścieżkę. Nazwy zaczynające się od `-` należy podawać jako `./-nazwa`.
-- Domyślny profil: `$XDG_CONFIG_HOME/Far Manager/Profile` (`~/.config`), profil lokalny: `$XDG_STATE_HOME/Far Manager/Profile` (`~/.local/state`). Ścieżki są poprawne, ale `CreatePath` (`dirmix`), które tworzy te katalogi, nie jest jeszcze przeniesione.
+- Domyślny profil: `$XDG_CONFIG_HOME/Far Manager/Profile` (`~/.config`), profil lokalny: `$XDG_STATE_HOME/Far Manager/Profile` (`~/.local/state`). Brakujące katalogi są tworzone z domyślnymi uprawnieniami (`umask`), a nie z zalecanymi przez specyfikację XDG 0700. Testy tworzą je tak samo jak `InitProfile`, ale samego `InitProfile` nie da się jeszcze uruchomić.
 - `%NAZWA%` jest rozwijana tak samo jak w Windows, ale wielkość liter w nazwach ma znaczenie.
 - Nie dotyczy, tylko Windows: SEH i vectored handlers, raporty CRT i obsługa jego nieprawidłowych parametrów, `SetErrorMode`, low-fragmentation heap, `RegisterApplicationRestart`, `SetConsoleKeyShortcuts`.
 - Jeszcze nieprzeniesione: obsługa awarii, czyli krytyczne sygnały (`unhandled_exception_filter`), `abort()` (`signal_handler`), `new_handler`, `restore_system_exception_handler`. `main.cpp` nadal używa ich wszystkich, więc do czasu implementacji będą to błędy linkera.

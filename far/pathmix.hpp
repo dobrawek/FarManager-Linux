@@ -152,6 +152,8 @@ bool IsRootPath(string_view Path);
 bool HasPathPrefix(string_view Path);
 string_view ExtractPathPrefix(string_view Path);
 bool PathStartsWith(string_view Path, string_view Start);
+// Same as the file system does: case-insensitive in Windows, exact in POSIX
+bool equal_paths(string_view Path1, string_view Path2);
 bool PathCanHoldRegularFile(string_view Path);
 std::optional<string_view> GetPluginPrefixPath(string_view Path);
 bool CutToSlash(string& Str, bool RemoveSlash = false); // BUGBUG, deprecated. Use CutToParent.

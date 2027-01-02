@@ -90,10 +90,6 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // External:
 
-#ifndef _WIN32
-#include <pwd.h>
-#endif
-
 #ifdef ENABLE_TESTS
 #include "testing.hpp"
 #endif
@@ -425,31 +421,6 @@ static void InitTemplateProfile(string &strTemplatePath)
 	}
 }
 
-#ifndef _WIN32
-// https://specifications.freedesktop.org/basedir-spec/latest/
-static string get_xdg_directory(string_view const Variable, string_view const HomeSubdirectory)
-{
-	// Relative paths must be ignored
-	const auto is_valid = [](string_view const Path){ return Path.starts_with(L'/'); };
-
-	if (auto Directory = os::env::get(Variable); is_valid(Directory))
-		return Directory;
-
-	auto Home = os::env::get(L"HOME"sv);
-
-	if (!is_valid(Home))
-	{
-		if (const auto User = getpwuid(geteuid()); User && User->pw_dir)
-			Home = os::fs::from_native(User->pw_dir);
-
-		if (!is_valid(Home))
-			throw far_known_exception(L"Cannot find the home directory"sv);
-	}
-
-	return path::join(Home, HomeSubdirectory);
-}
-#endif
-
 static void InitProfile(string &strProfilePath, string &strLocalProfilePath)
 {
 	if (Global->Opt->ReadOnlyConfig < 0) // do not override 'far /ro', 'far /ro-'
@@ -487,7 +458,11 @@ static void InitProfile(string &strProfilePath, string &strLocalProfilePath)
 			// The directories are created below
 			const auto GetUserProfilePath = [](string_view const Variable, string_view const HomeSubdirectory)
 			{
-				return path::join(get_xdg_directory(Variable, HomeSubdirectory), L"Far Manager"sv, L"Profile"sv);
+				const auto Directory = os::env::get_xdg_directory(Variable, HomeSubdirectory);
+				if (Directory.empty())
+					throw far_known_exception(L"Cannot find the home directory"sv);
+
+				return path::join(Directory, L"Far Manager"sv, L"Profile"sv);
 			};
 
 			// Settings
@@ -523,7 +498,7 @@ static void InitProfile(string &strProfilePath, string &strLocalProfilePath)
 	{
 		CreatePath(path::join(Global->Opt->ProfilePath, L"PluginsData"sv), false);
 
-		const auto SingleProfile = equal_icase(Global->Opt->ProfilePath, Global->Opt->LocalProfilePath);
+		const auto SingleProfile = equal_paths(Global->Opt->ProfilePath, Global->Opt->LocalProfilePath);
 
 		if (!SingleProfile)
 			CreatePath(path::join(Global->Opt->LocalProfilePath, L"PluginsData"sv), false);
