@@ -235,6 +235,7 @@ READY_SRCS = \
 	processname.cpp \
 	qview.cpp \
 	refreshwindowmanager.cpp \
+	RegExp.cpp \
 	savescr.cpp \
 	scantree.cpp \
 	scrbuf.cpp \
@@ -247,6 +248,7 @@ READY_SRCS = \
 	string_sort.cpp \
 	string_utils.cpp \
 	strmix.cpp \
+	testing.cpp \
 	tinyxml.cpp \
 	treelist.cpp \
 	tvar.cpp \
@@ -271,6 +273,7 @@ check: $(patsubst %.cpp,$(OBJDIR)%.o,$(READY_SRCS))
 # If a test does need something like that, it is a linker error.
 TEST_SRCS = \
 	codepage.cpp \
+	components.cpp \
 	console.cpp \
 	cvtname.cpp \
 	dirmix.cpp \
@@ -291,8 +294,10 @@ TEST_SRCS = \
 	platform.env.cpp \
 	platform.fs.cpp \
 	platform.terminal.cpp \
+	RegExp.cpp \
 	string_sort.cpp \
 	string_utils.cpp \
+	testing.cpp \
 	vmenu.cpp \
 
 # More tests without editing this file: EXTRA_TEST_SRCS=my_test.cpp
@@ -301,7 +306,11 @@ TEST_SRCS += $(EXTRA_TEST_SRCS)
 # The tested units also need these, but their usual objects cannot be linked yet:
 # - The tests in *.no_tests.o need the units that are not ported, so here they are compiled without them.
 # - format.cpp adds the thousands separator from locale.cpp, so here it is the same fmt without that addition.
-TEST_DEPS = $(patsubst %,$(OBJDIR)%.no_tests.o,char_width colormix datetime interf locale scrbuf strmix) $(OBJDIR)fmt.o
+# - exception.cpp needs log.cpp and tracer.cpp, so here it is without logging and everything that prints the stack:
+#   exceptions can be thrown and caught, but their to_string() is a linker error.
+TEST_DEPS = $(patsubst %,$(OBJDIR)%.no_tests.o,char_width colormix datetime exception interf locale scrbuf strmix) $(OBJDIR)fmt.o
+
+$(OBJDIR)exception.no_tests.o: CPPFLAGS += -D EXCEPTION_NO_LOG_AND_TRACER
 
 $(OBJDIR)%.no_tests.o: %.cpp
 	@echo "$< (without tests)"
@@ -318,7 +327,7 @@ TEST_OBJS = $(TEST_RUNNER).o $(patsubst %.cpp,$(OBJDIR)%.o,$(TEST_SRCS)) $(TEST_
 
 $(TEST_RUNNER).o: | $(OBJDIR) $(GENERATED)
 # Catch2 uses AT&T syntax
-$(TEST_RUNNER).o: CPPFLAGS += -masm=att
+$(OBJDIR)testing.o: CPPFLAGS += -masm=att
 
 $(TEST_RUNNER): $(TEST_OBJS)
 	@echo Linking $@

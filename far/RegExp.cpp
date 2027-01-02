@@ -39,6 +39,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "RegExp.hpp"
 
 // Internal:
+#include "encoding.hpp"
 #include "string_utils.hpp"
 #include "plugin.hpp"
 
@@ -183,8 +184,35 @@ static const wchar_t* ops[]=
 #endif
 
 
+#ifndef _WIN32
+// Unicode White_Space. It is close to what iswspace does in Windows.
+// Here iswspace depends on the locale of the user and does not include no-break spaces.
+static bool is_space(wchar_t const Char)
+{
+	return
+		in_closed_range(L'\t', Char, L'\r') ||
+		Char == L' ' ||
+		Char == 0x0085 ||
+		Char == 0x00A0 ||
+		Char == 0x1680 ||
+		in_closed_range(0x2000, Char, 0x200A) ||
+		Char == 0x2028 ||
+		Char == 0x2029 ||
+		Char == 0x202F ||
+		Char == 0x205F ||
+		Char == 0x3000;
+}
+#endif
+
 #define ISDIGIT(c) std::iswdigit(c)
+#ifdef _WIN32
 #define ISSPACE(c) std::iswspace(c)
+#define ISXDIGIT(c) isxdigit(c)
+#else
+#define ISSPACE(c) is_space(c)
+// isxdigit is a table lookup without any checks, it is only for char
+#define ISXDIGIT(c) std::iswxdigit(c)
+#endif
 #define ISWORD(c)  (is_alphanumeric(c) || c == '_')
 #define ISLOWER(c) is_lower(c)
 #define ISUPPER(c) is_upper(c)
@@ -230,10 +258,19 @@ enum
 
 enum
 {
+#ifdef _WIN32
 	RE_CHAR_COUNT = std::numeric_limits<wchar_t>::max() + 1,
+#else
+	// The same bitset as in Windows. Characters above U+FFFF are in UniSet::Ranges.
+	RE_CHAR_COUNT = 0x10000,
+#endif
 };
 
+#ifdef _WIN32
 static_assert(sizeof(wchar_t) == 2, "512 MB for a bitset is too much, rewrite it.");
+#endif
+
+constexpr auto MaxCodepoint = 0x10FFFF;
 
 static bool isType(wchar_t chr,int type)
 {
@@ -256,6 +293,57 @@ struct RegExp::UniSet
 	char types{};
 	char nottypes{};
 	char negative{};
+#ifndef _WIN32
+	struct range
+	{
+		char32_t First, Last;
+	};
+
+	// Characters that are not in Bits. Sorted, do not overlap or touch each other.
+	std::vector<range> Ranges;
+
+	static bool IsInBits(wchar_t const chr)
+	{
+		// wchar_t is signed
+		return static_cast<char32_t>(chr) < char32_t{RE_CHAR_COUNT};
+	}
+
+	auto FindRange(char32_t const Char) const
+	{
+		const auto Iterator = std::ranges::lower_bound(Ranges, Char, {}, &range::Last);
+		return Iterator != Ranges.cend() && Iterator->First <= Char? Iterator : Ranges.cend();
+	}
+
+	void SetRange(char32_t First, char32_t Last)
+	{
+		const auto Begin = std::ranges::lower_bound(Ranges, First, {}, [](range const& i){ return i.Last + 1; });
+		const auto End = std::ranges::upper_bound(Begin, Ranges.end(), Last + 1, {}, &range::First);
+
+		if (Begin != End)
+		{
+			First = std::min(First, Begin->First);
+			Last = std::max(Last, std::prev(End)->Last);
+		}
+
+		Ranges.insert(Ranges.erase(Begin, End), { First, Last });
+	}
+
+	void ClearRange(char32_t const Char)
+	{
+		const auto Iterator = FindRange(Char);
+		if (Iterator == Ranges.cend())
+			return;
+
+		const auto [First, Last] = *Iterator;
+		auto Position = Ranges.erase(Iterator);
+
+		if (Last != Char)
+			Position = Ranges.insert(Position, { Char + 1, Last });
+
+		if (First != Char)
+			Ranges.insert(Position, { First, Char - 1 });
+	}
+#endif
 
 	UniSet()
 	{
@@ -267,6 +355,9 @@ struct RegExp::UniSet
 	void Reset()
 	{
 		Bits.reset();
+#ifndef _WIN32
+		Ranges.clear();
+#endif
 		types=0;
 		nottypes=0;
 		negative=0;
@@ -337,18 +428,41 @@ struct RegExp::UniSet
 			}
 		}
 
+#ifdef _WIN32
 		const bool Set = Bits[chr];
+#else
+		const bool Set = IsInBits(chr)? Bits[chr] : FindRange(chr) != Ranges.cend();
+#endif
 		return negative? !Set : Set;
 	}
 
 	void SetBit(wchar_t  chr)
 	{
+#ifndef _WIN32
+		if (!IsInBits(chr))
+			return SetRange(chr, chr);
+#endif
 		Bits.set(chr, true);
 	}
 
 	void ClearBit(wchar_t chr)
 	{
+#ifndef _WIN32
+		if (!IsInBits(chr))
+			return ClearRange(chr);
+#endif
 		Bits.set(chr, false);
+	}
+
+	// For RegExp::first: false means that there is no point in trying to match from this character.
+	bool CanBeFirst(wchar_t const chr) const
+	{
+#ifndef _WIN32
+		// Optimize() goes only through the characters in Bits, so the rest always have to be tried.
+		if (!IsInBits(chr))
+			return true;
+#endif
+		return GetBit(chr);
 	}
 };
 
@@ -530,7 +644,7 @@ static wchar_t get_next_char(string_view src, int& pos, const int shift=0, const
 }
 
 // \xh \x{h} \xhh \x{hh} \xhhh \x{hhh} \xhhhh \x{hhhh}
-//
+// If wchar_t is a whole character, also \x{hhhhh} \x{hhhhhh}
 static int get_HexChar(string_view src, int& pos, const int shift)
 {
 	auto c = get_next_char(src, pos);
@@ -539,19 +653,20 @@ static int get_HexChar(string_view src, int& pos, const int shift)
 	const auto curves = c == L'{';
 	if (curves)
 		c = get_next_char(src, pos);
-	if (!isxdigit(c))
+	if (!ISXDIGIT(c))
 	{
 		if (!curves || c) throw regex_exception(errSyntax, pos + shift);
 		throw regex_exception(errBrackets, curve_pos);
 	}
 
+	const auto max_digits = curves && sizeof(wchar_t) > 2? 6 : 4;
 	int unicode_char = 0;
-	for (int j = 1; j <= 4; ++j)
+	for (int j = 1; j <= max_digits; ++j)
 	{
 		c = TOLOWER(c);
 		unicode_char = (unicode_char << 4) | (c - (c > '9' ? 'a' - 10 : '0'));
 		c = get_next_char(src, pos);
-		if (!isxdigit(c))
+		if (!ISXDIGIT(c))
 			break;
 	}
 	if (!curves)
@@ -562,8 +677,30 @@ static int get_HexChar(string_view src, int& pos, const int shift)
 		else throw regex_exception(errSyntax, pos + shift);
 	}
 
+	if (unicode_char > MaxCodepoint)
+		throw regex_exception(errSyntax, curve_pos);
+
 	return unicode_char;
 }
+
+#ifndef _WIN32
+// In Windows a character above U+FFFF is two wchar_t and two escapes, e.g. \xD83D\xDE00.
+// Here it is one wchar_t in the text, so it has to be one in the expression too.
+static int get_HexCodepoint(string_view src, int& pos, const int shift)
+{
+	const auto First = get_HexChar(src, pos, shift);
+	if (!encoding::utf16::is_high_surrogate(First) || !src.substr(pos + 1).starts_with(L"\\x"sv))
+		return First;
+
+	auto SecondPos = pos + 2;
+	const auto Second = get_HexChar(src, SecondPos, shift);
+	if (!encoding::utf16::is_low_surrogate(Second))
+		return First;
+
+	pos = SecondPos;
+	return static_cast<int>(encoding::utf16::extract_codepoint(First, Second));
+}
+#endif
 
 // (?{name}... or (?<name>...
 //   ^              ^
@@ -1018,7 +1155,11 @@ void RegExp::InnerCompile(const wchar_t* src, const int srclength, const int shi
 
 	const auto hex_char = [src, srclength, shift](int& pos)
 	{
+#ifdef _WIN32
 		return get_HexChar({src, static_cast<size_t>(srclength)}, pos, shift);
+#else
+		return get_HexCodepoint({src, static_cast<size_t>(srclength)}, pos, shift);
+#endif
 	};
 
 	const auto named_group = [src, srclength, shift](int& pos)
@@ -1433,7 +1574,8 @@ void RegExp::InnerCompile(const wchar_t* src, const int srclength, const int shi
 				}
 
 				int lastchar=-1;
-				int classsize=0;
+				// Ranges can repeat, so their total size does not fit into int
+				uint64_t classsize=0;
 				op->op=opSymbolClass;
 				op->symbolclass=new UniSet();
 				tmpclass=op->symbolclass;
@@ -1526,9 +1668,18 @@ void RegExp::InnerCompile(const wchar_t* src, const int srclength, const int shi
 								if (to=='x')
 								{
 									i+=2;
+#ifndef _WIN32
+									// If the range starts with a surrogate, it is a range of surrogates,
+									// and the next one is not the second half: [\xD800-\xDBFF\xDC00-\xDFFF]
+									to = encoding::utf16::is_high_surrogate(lastchar) || encoding::utf16::is_low_surrogate(lastchar)?
+										get_HexChar({ src, static_cast<size_t>(srclength) }, i, shift) :
+										hex_char(i);
+									// The last character of the escape is skipped below
+									i--;
+#else
 									to=TOLOWER(src[i+1]);
 
-									if(isxdigit(to))
+									if(ISXDIGIT(to))
 									{
 										to-='0';
 
@@ -1537,7 +1688,7 @@ void RegExp::InnerCompile(const wchar_t* src, const int srclength, const int shi
 										for(int j=1,k=(i+1);j<4 && k+j<srclength;j++)
 										{
 											int c=TOLOWER(src[k+j]);
-											if(isxdigit(c))
+											if(ISXDIGIT(c))
 											{
 												i++;
 												c-='0';
@@ -1555,6 +1706,7 @@ void RegExp::InnerCompile(const wchar_t* src, const int srclength, const int shi
 									}
 									else
 										throw regex_exception(errSyntax, i + shift);
+#endif
 								}
 								else
 								{
@@ -1567,6 +1719,33 @@ void RegExp::InnerCompile(const wchar_t* src, const int srclength, const int shi
 							i++;
 							dpf((L"from %d to %d\n",lastchar,to));
 
+#ifndef _WIN32
+							// Not Unicode, and the loops below must be finite
+							if (lastchar < 0 || to > MaxCodepoint)
+								throw regex_exception(errInvalidRange, i + shift);
+
+							if (to >= RE_CHAR_COUNT)
+							{
+								if (const auto from = std::max<int>(lastchar, RE_CHAR_COUNT); from <= to)
+								{
+									tmpclass->SetRange(from, to);
+									classsize += to - from + 1;
+
+									// Everything else is already there
+									for (int j = from; icase && j <= to; j++)
+									{
+										if (const auto Lower = TOLOWER(j); Lower != j)
+											tmpclass->SetBit(Lower);
+
+										if (const auto Upper = TOUPPER(j); Upper != j)
+											tmpclass->SetBit(Upper);
+									}
+								}
+
+								// The rest is in the bitset
+								to = RE_CHAR_COUNT - 1;
+							}
+#endif
 							for (int j=lastchar; j<=to; j++)
 							{
 								if (icase)
@@ -3339,7 +3518,7 @@ bool RegExp::MatchEx(string_view const text, size_t const From, regex_match& mat
 	const auto textend = text.data() + text.size();
 
 
-	if (textstart != textend && havefirst && !first[*textstart])
+	if (textstart != textend && havefirst && !first.CanBeFirst(*textstart))
 		return false;
 
 	auto tempend = textend;
@@ -3677,7 +3856,7 @@ bool RegExp::SearchEx(string_view const text, size_t const From, regex_match& ma
 			bool res = false;
 			do
 			{
-				while (!first[*str] && str<tempend)str++;
+				while (str<tempend && !first.CanBeFirst(*str))str++;
 
 				if (InnerMatch(start, str, tempend, match, stack))
 				{
@@ -4372,4 +4551,226 @@ TEST_CASE("regex.atomic_groups")
 	REQUIRE_THROWS_MATCHES(re.Compile(L"(?>abc"sv), regex_exception, Matcher(errBrackets));
 	REQUIRE_THROWS_MATCHES(re.Compile(L"(?>+)"sv), regex_exception, Matcher(errInvalidQuantifiersCombination));
 }
+
+TEST_CASE("regex.unicode")
+{
+	static const struct tests
+	{
+		string_view Regex, Input;
+		std::initializer_list<RegExpMatch> Match;
+		int Flags;
+	}
+	Tests[]
+	{
+		// The same in Windows and POSIX
+		{ L"^\\x104\\x{0105}$"sv,                L"\x0104\x0105"sv,      {{ 0, 2 }} },
+		{ L"^[\\x104-\\x107]+$"sv,               L"\x0104\x0107"sv,      {{ 0, 2 }} },
+		{ L"^[\\x104-\\x107]+$"sv,               L"\x0104\x0108"sv,      {} },
+		{ L"^\\x1F600$"sv,                       L"\x1F60" L"0"sv,       {{ 0, 2 }} },
+		{ L"\\x104"sv,                           L"\x0105"sv,            {{ 0, 1 }}, OP_IGNORECASE },
+		{ L"[^\\x104]"sv,                        L"\x0105"sv,            {},         OP_IGNORECASE },
+		{ L"[\\x0-\\xFFFF]"sv,                   L"\xFFFF"sv,            {{ 0, 1 }} },
+
+#ifndef _WIN32
+		// Do not depend on the locale
+		{ L"^\\s+$"sv,                           L" \t\xA0\x2003\x3000"sv, {{ 0, 5 }} },
+		{ L"\\s"sv,                              L"\x200B\x10020"sv,     {} },
+
+		// One character, however it is written
+		{ L"\U0001F600"sv,                       L"a\U0001F600"sv,       {{ 1, 2 }} },
+		{ L"\\x{1F600}"sv,                       L"a\U0001F600"sv,       {{ 1, 2 }} },
+		{ L"\\xD83D\\xDE00"sv,                   L"a\U0001F600"sv,       {{ 1, 2 }} },
+		{ L"\\x{D83D}\\x{DE00}"sv,               L"a\U0001F600"sv,       {{ 1, 2 }} },
+		{ L"^\\xD83D\\xDE00{2}$"sv,              L"\U0001F600\U0001F600"sv, {{ 0, 2 }} },
+		{ L"^.$"sv,                              L"\U0001F600"sv,        {{ 0, 1 }} },
+		{ L"^(.)\\1$"sv,                         L"\U0001F600\U0001F600"sv, {{ 0, 2 }, { 0, 1 }} },
+
+		// Unpaired surrogates, e.g. invalid bytes in file names
+		{ L"\\xDC80"sv,                          L"a\xDC80"sv,           {{ 1, 2 }} },
+		{ L"\\xD83D\\x61"sv,                     L"\xD83D" L"a"sv,       {{ 0, 2 }} },
+		{ L"[\\xD800-\\xDBFF\\xDC00-\\xDFFF]"sv, L"a\xDC80"sv,           {{ 1, 2 }} },
+		{ L"[\\xD800-\\xDBFF\\xDC00-\\xDFFF]"sv, L"\xD83D"sv,            {{ 0, 1 }} },
+		{ L"[\\xD800-\\xDBFF\\xDC00-\\xDFFF]"sv, L"\xE000\U0001F600"sv,  {} },
+
+		// The upper bits matter
+		{ L"a"sv,                                L"\U00010061"sv,        {} },
+		{ L"[ab]"sv,                             L"\U00010061"sv,        {} },
+		{ L"[a-z]+"sv,                           L"\U00010061z"sv,       {{ 1, 2 }} },
+		{ L"[\\x{10061}x]"sv,                    L"a"sv,                 {} },
+
+		// Classes, ranges and negation
+		{ L"[\U0001F600]"sv,                     L"a\U0001F600"sv,       {{ 1, 2 }} },
+		{ L"[a\\xD83D\\xDE00]+"sv,               L"-a\U0001F600-"sv,     {{ 1, 3 }} },
+		{ L"[\U0001F600-\U0001F64F]+"sv,         L"a\U0001F600\U0001F64F\U0001F650"sv, {{ 1, 3 }} },
+		{ L"[\\x{1F600}-\\x{1F64F}]+"sv,         L"a\U0001F600\U0001F64F\U0001F650"sv, {{ 1, 3 }} },
+		{ L"[\\xD83D\\xDE00-\\xD83D\\xDE4F]+"sv, L"a\U0001F600\U0001F64F\U0001F650"sv, {{ 1, 3 }} },
+		{ L"[\\xD800\\xDC00-\\xDBFF\\xDFFF]+"sv, L"\xFFFF\U00010000\U0010FFFF"sv, {{ 1, 3 }} },
+		{ L"[a-\\x{10FFFF}]+"sv,                 L"Az\xFFFF\U00010000\U0010FFFF"sv, {{ 1, 5 }} },
+		{ L"[\\x{1F601}-\\x{1F600}]"sv,          L"\U0001F600"sv,        {} },
+		{ L"^[\\x{1F600}-\\x{1F600}]$"sv,        L"\U0001F600"sv,        {{ 0, 1 }} },
+		{ L"[\\xDC80-\\xDCFF]+"sv,               L"a\xDC80\xDCFF\xDD00"sv, {{ 1, 3 }} },
+		{ L"[^a]"sv,                             L"a\U0001F600"sv,       {{ 1, 2 }} },
+		{ L"[^a-z]"sv,                           L"a\U0001F600"sv,       {{ 1, 2 }} },
+		{ L"[^\\x{1F600}]"sv,                    L"\U0001F600\U0001F601"sv, {{ 1, 2 }} },
+		{ L"[^\\x{1F600}-\\x{1F64F}]"sv,         L"\U0001F600\U0001F64F\U0001F650"sv, {{ 2, 3 }} },
+		{ L"[^\\x0-\\x{10FFFF}]"sv,              L"a\U0001F600"sv,       {} },
+
+		// Types
+		{ L"\\w+"sv,                             L"\U0001F600\U00010400\U0001D504"sv, {{ 1, 3 }} },
+		{ L"\\W"sv,                              L"\U00010400\U0001F600"sv, {{ 1, 2 }} },
+		{ L"[\\u]"sv,                            L"\U00010428\U00010400"sv, {{ 1, 2 }} },
+		{ L"[\\L]"sv,                            L"\U00010428\U00010400"sv, {{ 1, 2 }} },
+		{ L"[^\\w]"sv,                           L"\U00010400\U0001F600"sv, {{ 1, 2 }} },
+
+		// Case
+		{ L"\\x{10400}"sv,                       L"\U00010428"sv,        {} },
+		{ L"\\x{10400}"sv,                       L"\U00010428"sv,        {{ 0, 1 }}, OP_IGNORECASE },
+		{ L"\\x{10428}+"sv,                      L"\U00010428\U00010400"sv, {{ 0, 2 }}, OP_IGNORECASE },
+		{ L"[\\x{10400}-\\x{10427}]"sv,          L"\U00010428"sv,        {} },
+		{ L"[\\x{10400}-\\x{10427}]+"sv,         L"\U00010428\U00010400"sv, {{ 0, 2 }}, OP_IGNORECASE },
+		{ L"[a\\x{10428}]+"sv,                   L"\U00010428\U00010400" L"A"sv, {{ 0, 3 }}, OP_IGNORECASE },
+		{ L"[^\\x{10428}-\\x{1044F}]"sv,         L"\U00010400\U00010450"sv, {{ 1, 2 }}, OP_IGNORECASE },
+#endif
+	};
+
+	RegExp re;
+	regex_match Match;
+
+	for (const auto& i: Tests)
+	{
+		INFO(encoding::utf8::get_bytes(i.Regex));
+
+		const auto MatchExpected = i.Match.size() != 0;
+
+		for (const auto OptFlag: { OP_NONE, OP_OPTIMIZE })
+		{
+			REQUIRE_NOTHROW(re.Compile(i.Regex, i.Flags | OptFlag));
+			REQUIRE(re.Search(i.Input, Match) == MatchExpected);
+
+			if (MatchExpected)
+				REQUIRE(Match.Matches == i.Match);
+		}
+	}
+}
+
+#ifndef _WIN32
+TEST_CASE("regex.posix.ranges")
+{
+	// Any order, overlapping, adjacent
+	RegExp re;
+	REQUIRE_NOTHROW(re.Compile(L"[\\x{10020}-\\x{10028}\\x{10000}\\x{10010}-\\x{10018}\\x{10019}\\x{10014}-\\x{1001A}\\x{1001C}\\x{10030}\\x{1000F}]"sv));
+
+	regex_match Match;
+
+	for (const auto i: std::views::iota(0xFFF0, 0x10040))
+	{
+		const auto Char = static_cast<wchar_t>(i);
+
+		const auto Expected =
+			i == 0x10000 ||
+			in_closed_range(0x1000F, i, 0x1001A) ||
+			i == 0x1001C ||
+			in_closed_range(0x10020, i, 0x10028) ||
+			i == 0x10030;
+
+		REQUIRE(re.Match({ &Char, 1 }, Match) == Expected);
+	}
+}
+
+TEST_CASE("regex.posix.class_size")
+{
+	// 2^32 + 1 characters in total: with a 32-bit counter this is a class with one character.
+	// Each range also counts its first character twice.
+	string Regex = L"["s;
+
+	for ([[maybe_unused]] const auto i: std::views::iota(0, 4095))
+		Regex += L"\\x{10000}-\\x{10FFFF}"sv;
+
+	Regex += L"\\x{10000}-\\x{10F000}]"sv;
+
+	RegExp re;
+	REQUIRE_NOTHROW(re.Compile(Regex));
+	REQUIRE(re.Search(L"\U0001F600"sv));
+	REQUIRE(!re.Search(L"a"sv));
+}
+
+TEST_CASE("regex.posix.set")
+{
+	RegExp::UniSet Set;
+
+	const auto count = [&]
+	{
+		return std::ranges::count_if(std::views::iota(0xFF00, 0x10100), [&](int const i){ return std::as_const(Set)[static_cast<wchar_t>(i)]; });
+	};
+
+	Set.SetRange(0x10000, 0x1000F);
+	Set[0xFFFF] = true;
+	REQUIRE(count() == 17);
+
+	// Beginning, middle, end, absent
+	Set[0x10000] = false;
+	Set[0x10008] = false;
+	Set[0x1000F] = false;
+	Set[0x10020] = false;
+	REQUIRE(count() == 14);
+	REQUIRE(Set.Ranges.size() == 2uz);
+
+	Set[0x10008] = true;
+	REQUIRE(count() == 15);
+	REQUIRE(Set.Ranges.size() == 1uz);
+
+	Set.Reset();
+	REQUIRE(count() == 0);
+}
+
+TEST_CASE("regex.posix.invalid")
+{
+	static const struct tests
+	{
+		string_view Regex;
+		int Error;
+	}
+	Tests[]
+	{
+		{ L"\\x{110000}"sv,          errSyntax },
+		{ L"\\x{FFFFFF}"sv,          errSyntax },
+		{ L"\\x{0010FFFF}"sv,        errSyntax },
+		{ L"\\x{1F600"sv,            errBrackets },
+		{ L"\\xD83D\\x"sv,           errSyntax },
+		{ L"[\\xD83D\\xZ]"sv,        errSyntax },
+		{ L"[a-\\x{110000}]"sv,      errSyntax },
+		{ L"[a-\\xZ]"sv,             errSyntax },
+		// Not hexadecimal digits, and not valid indices for isxdigit
+		{ L"\\x\x4E00"sv,            errSyntax },
+		{ L"\\x{\U0010FFFF}"sv,      errSyntax },
+		{ L"[a-\x7FFFFFFF]"sv,       errInvalidRange },
+	};
+
+	RegExp re;
+
+	for (const auto& i: Tests)
+	{
+		INFO(encoding::utf8::get_bytes(i.Regex));
+
+		REQUIRE_THROWS_MATCHES(re.Compile(i.Regex), regex_exception, generic_exception_matcher([&](std::any const& e)
+		{
+			return std::any_cast<regex_exception const&>(e).code() == i.Error;
+		}));
+	}
+
+	// Anything can be in the text
+	for (const auto Char: { std::numeric_limits<wchar_t>::min(), wchar_t{-1}, wchar_t{0x110000}, std::numeric_limits<wchar_t>::max() })
+	{
+		for (const int Flags: { +OP_NONE, +OP_OPTIMIZE, OP_OPTIMIZE | OP_IGNORECASE })
+		{
+			REQUIRE_NOTHROW(re.Compile(L"[a\\x{1F600}-\\x{10FFFF}]"sv, Flags));
+			REQUIRE(!re.Search({ &Char, 1 }));
+			REQUIRE_NOTHROW(re.Compile(L"[^a]"sv, Flags));
+			REQUIRE(re.Search({ &Char, 1 }));
+			REQUIRE_NOTHROW(re.Compile(L"[\\w\\s\\d\\u\\l]"sv, Flags));
+			REQUIRE(!re.Search({ &Char, 1 }));
+		}
+	}
+}
+#endif
 #endif

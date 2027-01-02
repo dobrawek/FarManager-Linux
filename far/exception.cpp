@@ -36,8 +36,11 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // Internal:
 #include "encoding.hpp"
+// Defined only for the native tests, where the log and the tracer cannot be linked yet, see makefile_gcc_linux. Never defined for Far itself.
+#ifndef EXCEPTION_NO_LOG_AND_TRACER
 #include "log.hpp"
 #include "tracer.hpp"
+#endif
 
 // Platform:
 #include "platform.debug.hpp"
@@ -61,6 +64,7 @@ string source_location_to_string(source_location const& Location)
 		Location.line());
 }
 
+#ifndef EXCEPTION_NO_LOG_AND_TRACER
 static auto with_exception_stacktrace(string_view const Str)
 {
 	string Result;
@@ -72,18 +76,23 @@ static auto with_exception_stacktrace(string_view const Str)
 
 	return Result.empty()? string(Str) : concat(Str, L"\n\n"sv, Result);
 }
+#endif
 
 namespace detail
 {
+#ifndef EXCEPTION_NO_LOG_AND_TRACER
 	string far_base_exception::to_string() const
 	{
 		return with_exception_stacktrace(far::format(L"Exception: {{{}}}"sv, error_state_ex::to_string()));
 	}
+#endif
 
 	far_base_exception::far_base_exception(error_state_ex ErrorState):
 		error_state_ex(std::move(ErrorState))
 	{
+#ifndef EXCEPTION_NO_LOG_AND_TRACER
 		LOGTRACE(L"{}"sv, *this);
+#endif
 	}
 
 	far_std_exception::far_std_exception(error_state_ex ErrorState):
@@ -145,6 +154,7 @@ string error_state_ex::to_string() const
 	return far::format(L"Message: {} ({})"sv, What, source_location_to_string(Location));
 }
 
+#ifndef EXCEPTION_NO_LOG_AND_TRACER
 string formattable<std::exception>::to_string(std::exception const& e)
 {
 	if (const auto FarException = dynamic_cast<far_exception const*>(&e))
@@ -157,6 +167,7 @@ string unknown_exception_t::to_string()
 {
 	return with_exception_stacktrace(L"Unknown exception"sv);
 }
+#endif
 
 void throw_far_exception(std::string_view const Message, source_location const& Location)
 {

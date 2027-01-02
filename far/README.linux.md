@@ -15,7 +15,7 @@ Run in the `far` directory:
 | Command | Action |
 | --- | --- |
 | `make -f makefile_gcc_linux -j8 check` | Compile the units that are already ported and verify that they are non-empty ELF objects, then run `test`. Must succeed. |
-| `make -f makefile_gcc_linux -j8 test` | Link the original units from `TEST_SRCS` with a Catch2 runner (`testing_native.cpp`) and run their unit tests. Also builds the ported plugins, because the tests load them. Must succeed. |
+| `make -f makefile_gcc_linux -j8 test` | Link the original units from `TEST_SRCS` with the original `testing.cpp` (Catch2) and run their unit tests. `testing_native.cpp` has only `main()`, because `main.cpp` cannot be linked yet. So `/service:test` of Far is compiled, but not run. Also builds the ported plugins, because the tests load them. Must succeed. |
 | `make -f makefile_gcc_linux -j8 status` | Try all the units, print a summary and the first error of each failed one. |
 | `make -f makefile_gcc_linux main` | Compile the original `main.cpp`. Must succeed. |
 | `make -f makefile_gcc_linux -j8 -k` | Compile everything. |
@@ -147,6 +147,14 @@ Text, time and waiting on Linux:
 - Case conversion and character classes use the `C.UTF-8` locale, whatever the user has. If there is none, the locale of the user, then only ASCII. The results can differ from Windows for rare characters.
 - Ported: unnamed events, `wait_any`, ordinal comparison, the time functions that do not depend on the locale of the user. Failures of events are `std::system_error`.
 - Not ported, linker errors: threads, mutexes, timers, `wait_all`, linguistic and invariant sorting, fuzzy search, the locale of the user. Named events fail with `ENOTSUP`.
+
+Regular expressions (`RegExp`) on Linux:
+- This is the original engine, and its original tests run too. In the tests `exception.cpp` is compiled without logging and stack traces (`EXCEPTION_NO_LOG_AND_TRACER`), because `log` and `tracer` are not ported. Far itself never uses this mode.
+- A character above U+FFFF is one character for `.`, classes, quantifiers, back references and match positions. In Windows it is two.
+- It can be written as is, as `\x{1F600}` (up to 6 digits, up to `10FFFF`, Linux only) or as `\xD83D\xDE00`, including the bounds of ranges: `[\x{1F600}-\x{1F64F}]`. Without braces there are still up to 4 digits: `\x1F600` is U+1F60 and `0`.
+- Expressions that match the halves separately, e.g. `\xD83D[\xDE00-\xDE4F]` or `[\xD800-\xDBFF][\xDC00-\xDFFF]`, do not find such characters: use ranges of whole ones. Unpaired surrogates, e.g. invalid bytes in file names, are found by `\xDC80` or `[\xDC80-\xDCFF]`.
+- `\d` is only `0` - `9`, other decimal digits are `\i` and `\w`. `\s` is Unicode White_Space, including no-break spaces, and does not depend on the locale.
+- Classes use the same 8 KB bitset as in Windows, characters above U+FFFF are a sorted list of ranges. The first character optimization does not skip them.
 
 User interface and settings on Linux:
 - Dialogs, menus, edit controls, filters, highlighting, history, macros, the plugin manager and the databases compile, but most of `interf` and the units they need are not ported yet, so none of them can be run.

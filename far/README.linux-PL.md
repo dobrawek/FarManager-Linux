@@ -15,7 +15,7 @@ Polecenia należy uruchamiać w katalogu `far`:
 | Polecenie | Działanie |
 | --- | --- |
 | `make -f makefile_gcc_linux -j8 check` | Kompiluje już przeniesione pliki i sprawdza, czy powstały niepuste obiekty ELF, a potem uruchamia `test`. Musi się udać. |
-| `make -f makefile_gcc_linux -j8 test` | Linkuje oryginalne pliki z `TEST_SRCS` z programem uruchamiającym Catch2 (`testing_native.cpp`) i wykonuje ich testy jednostkowe. Buduje też przeniesione wtyczki, bo testy je ładują. Musi się udać. |
+| `make -f makefile_gcc_linux -j8 test` | Linkuje oryginalne pliki z `TEST_SRCS` z oryginalnym `testing.cpp` (Catch2) i wykonuje ich testy jednostkowe. `testing_native.cpp` zawiera tylko `main()`, bo `main.cpp` nie da się jeszcze zlinkować. Dlatego `/service:test` Fara jest kompilowane, ale nie uruchamiane. Buduje też przeniesione wtyczki, bo testy je ładują. Musi się udać. |
 | `make -f makefile_gcc_linux -j8 status` | Próbuje skompilować wszystkie pliki, wypisuje podsumowanie i pierwszy błąd każdego nieudanego. |
 | `make -f makefile_gcc_linux main` | Kompiluje oryginalny `main.cpp`. Musi się udać. |
 | `make -f makefile_gcc_linux -j8 -k` | Kompiluje wszystko. |
@@ -147,6 +147,14 @@ Tekst, czas i oczekiwanie w Linuksie:
 - Zmiana wielkości liter i klasy znaków używają locale `C.UTF-8`, niezależnie od ustawień użytkownika. Jeśli go nie ma, używane jest locale użytkownika, a w ostateczności tylko ASCII. Dla rzadkich znaków wyniki mogą się różnić od Windows.
 - Przeniesione: nienazwane zdarzenia, `wait_any`, porównywanie binarne i funkcje czasu niezależne od locale użytkownika. Błędy zdarzeń to `std::system_error`.
 - Nieprzeniesione, błędy linkera: wątki, muteksy, timery, `wait_all`, sortowanie językowe i niezmienne (invariant), wyszukiwanie rozmyte, locale użytkownika. Nazwane zdarzenia kończą się błędem `ENOTSUP`.
+
+Wyrażenia regularne (`RegExp`) w Linuksie:
+- To oryginalny silnik, działają też jego oryginalne testy. W testach `exception.cpp` jest kompilowany bez logowania i śladów stosu (`EXCEPTION_NO_LOG_AND_TRACER`), bo `log` i `tracer` nie są przeniesione. Sam Far nigdy nie używa tego trybu.
+- Znak powyżej U+FFFF to jeden znak dla `.`, klas, kwantyfikatorów, odwołań wstecznych i pozycji dopasowania. W Windows to dwa znaki.
+- Można go zapisać wprost, jako `\x{1F600}` (do 6 cyfr, najwyżej `10FFFF`, tylko w Linuksie) albo jako `\xD83D\xDE00`, także na granicach zakresów: `[\x{1F600}-\x{1F64F}]`. Bez nawiasów nadal obowiązują najwyżej 4 cyfry: `\x1F600` to U+1F60 i `0`.
+- Wyrażenia dopasowujące połówki osobno, np. `\xD83D[\xDE00-\xDE4F]` lub `[\xD800-\xDBFF][\xDC00-\xDFFF]`, nie znajdują takich znaków: należy użyć zakresów całych znaków. Niesparowane surogaty, np. niepoprawne bajty nazw plików, znajduje `\xDC80` lub `[\xDC80-\xDCFF]`.
+- `\d` to tylko `0` - `9`, pozostałe cyfry dziesiętne pasują do `\i` i `\w`. `\s` to White_Space z Unicode, także spacje niełamliwe, niezależnie od locale.
+- Klasy używają tej samej mapy bitowej 8 KB co w Windows, a znaki powyżej U+FFFF są posortowaną listą zakresów. Optymalizacja pierwszego znaku ich nie pomija.
 
 Interfejs użytkownika i ustawienia w Linuksie:
 - Dialogi, menu, pola edycji, filtry, kolorowanie plików, historia, makra, menedżer wtyczek i bazy danych kompilują się, ale większość `interf` i potrzebnych im plików nie jest jeszcze przeniesiona, więc niczego z tego nie da się uruchomić.

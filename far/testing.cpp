@@ -42,10 +42,15 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // Internal:
 #include "components.hpp"
 #include "locale.hpp"
+#ifdef _WIN32
 #include "log.hpp"
+#endif
 #include "main.hpp"
 
 // Platform:
+#ifndef _WIN32
+#include "platform.fs.hpp"
+#endif
 
 // Common:
 
@@ -97,7 +102,21 @@ static int run_tests(std::span<wchar_t const* const> const Args)
 {
 	s_IsTestRun = true;
 	set_test_mode();
+#ifdef _WIN32
 	return Catch::Session().run(static_cast<int>(Args.size()), Args.data());
+#else
+	// Catch2 accepts wchar_t only in Windows. This is the opposite of what main() does with the command line.
+	std::vector<std::string> Strings;
+	Strings.reserve(Args.size());
+
+	std::vector<char const*> Pointers;
+	Pointers.reserve(Args.size());
+
+	for (const auto& i: Args)
+		Pointers.emplace_back(Strings.emplace_back(os::fs::to_native(i)).c_str());
+
+	return Catch::Session().run(static_cast<int>(Pointers.size()), Pointers.data());
+#endif
 }
 
 std::optional<int> testing_main(std::span<wchar_t const* const> const Args)
@@ -116,8 +135,11 @@ std::optional<int> testing_main(std::span<wchar_t const* const> const Args)
 			return EXIT_SUCCESS;
 		}
 
+#ifdef _WIN32
+		// The log viewer is a separate process only in Windows
 		if (Args.size() == 3 && logging::is_log_argument(Args[1]))
 			return {};
+#endif
 	}
 	else
 	{

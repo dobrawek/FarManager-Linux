@@ -33,7 +33,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "platform.headers.hpp"
 
-#define CATCH_CONFIG_RUNNER
+// Catch2 itself is in testing.cpp
 #include "testing.hpp"
 
 #include "global.hpp"
