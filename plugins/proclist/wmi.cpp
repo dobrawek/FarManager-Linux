@@ -1,4 +1,6 @@
-﻿#include "Proclist.hpp"
+﻿#ifdef _WIN32 // Only for WMI, see perfthread_posix.hpp for other platforms
+
+#include "Proclist.hpp"
 #include "perfthread.hpp"
 
 #include <wbemidl.h>
@@ -319,3 +321,5 @@ void WMIConnection::Disconnect()
 		pIWbemServices = {};
 	}
 }
+
+#endif

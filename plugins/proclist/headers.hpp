@@ -30,6 +30,7 @@ inline namespace literals
 	using namespace std::literals;
 }
 
+#ifdef _WIN32
 
 #ifndef _MSC_VER
 
@@ -49,5 +50,19 @@ inline namespace literals
 #include <sddl.h>
 #include <unknwn.h>
 #include <winternl.h>
+
+#else
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <exception>
+#include <limits>
+#include <system_error>
+#include <thread>
+
+#include <windows.h>
+
+#endif
 
 #endif // HEADERS_HPP_890CA261_D1CE_46A2_B78E_F3C8106A5AC5

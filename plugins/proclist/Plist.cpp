@@ -1,12 +1,17 @@
 ﻿#include "Proclist.hpp"
 #include "Proclng.hpp"
 #include "perfthread.hpp"
+#ifdef _WIN32
 #include "ipc.hpp"
 
 #include <psapi.h>
+#else
+#include "process_posix.hpp"
+#endif
 
 using namespace std::literals;
 
+#ifdef _WIN32
 HANDLE OpenProcessForced(DebugToken* const token, DWORD const Flags, DWORD const ProcessId, BOOL const Inh)
 {
 	if (const auto Process = OpenProcess(Flags, Inh, ProcessId))
@@ -17,6 +22,7 @@ HANDLE OpenProcessForced(DebugToken* const token, DWORD const Flags, DWORD const
 
 	return {};
 }
+#endif
 
 bool GetPData(ProcessData& Data, const ProcessPerfData& pd)
 {
@@ -29,6 +35,9 @@ bool GetPData(ProcessData& Data, const ProcessPerfData& pd)
 	Data.Sid = pd.Sid.value_or(L""s);
 	Data.CommandLine = pd.CommandLine.value_or(L""s);
 	Data.Bitness = pd.Bitness;
+#ifndef _WIN32
+	Data.StartId = pd.StartId;
+#endif
 	return true;
 }
 
@@ -61,6 +70,7 @@ bool GetList(PluginPanelItem*& pPanelItem, size_t& ItemsNumber, PerfThread& Thre
 
 		if (pd.Owner)
 		{
+#ifdef _WIN32
 			const auto FullOwner = far::format(L"{}{}{}{}{}"sv,
 				pd.Domain? *pd.Domain : L""sv,
 				pd.Domain? L"\\" : L""sv,
@@ -68,6 +78,10 @@ bool GetList(PluginPanelItem*& pPanelItem, size_t& ItemsNumber, PerfThread& Thre
 				pd.SessionId? L":"sv : L""sv,
 				pd.SessionId? str(*pd.SessionId) : L""sv
 			);
+#else
+			// Every terminal is a session here
+			const auto& FullOwner = *pd.Owner;
+#endif
 
 			CurItem.Owner = new wchar_t[FullOwner.size() + 1];
 			*std::ranges::copy(FullOwner, const_cast<wchar_t*>(CurItem.Owner)).out = L'\0';
@@ -97,13 +111,14 @@ bool GetList(PluginPanelItem*& pPanelItem, size_t& ItemsNumber, PerfThread& Thre
 
 		if (Plist::is_total(pd.dwProcessId))
 			CurItem.FileAttributes |= FILE_ATTRIBUTE_HIDDEN;
-		else if (pd.Bitness != Thread.GetDefaultBitness())
+		else if (pd.Bitness != -1 && pd.Bitness != Thread.GetDefaultBitness())
 			CurItem.FileAttributes |= FILE_ATTRIBUTE_VIRTUAL;
 	}
 
 	return true;
 }
 
+#ifdef _WIN32
 // Debug thread token
 static handle hDebugToken;
 
@@ -250,6 +265,30 @@ static void PrintModuleVersion(HANDLE InfoFile, const wchar_t* pVersion, const w
 		WriteToFile(InfoFile, pDesc);
 	}
 }
+#else
+void PrintNTCurDirAndEnv(HANDLE InfoFile, DWORD dwPID, BOOL bExportEnvironment)
+{
+	WriteToFile(InfoFile, L'\n');
+
+	if (const auto CurDir = process::current_directory(dwPID); !CurDir.empty())
+	{
+		WriteToFile(InfoFile, far::format(L"{}:\n{}\n"sv, GetMsg(MCurDir), CurDir));
+	}
+
+	if (!bExportEnvironment)
+		return;
+
+	if (const auto Names = process::environment_names(dwPID); !Names.empty())
+	{
+		WriteToFile(InfoFile, far::format(L"\n{}:\n"sv, GetMsg(MEnvironment)));
+
+		for (const auto& i: Names)
+		{
+			WriteToFile(InfoFile, far::format(L"{}=***\n"sv, i));
+		}
+	}
+}
+#endif
 
 static void print_module_impl(HANDLE const InfoFile, const std::wstring& Module, DWORD const SizeOfImage, std::wstring const& ModuleName, const options& LocalOpt)
 {
@@ -259,6 +298,7 @@ static void print_module_impl(HANDLE const InfoFile, const std::wstring& Module,
 	{
 		len += WriteToFile(InfoFile, far::format(L" {}"sv, ModuleName));
 
+#ifdef _WIN32
 		const wchar_t* pVersion, * pDesc;
 		std::unique_ptr<char[]> Buffer;
 
@@ -266,17 +306,28 @@ static void print_module_impl(HANDLE const InfoFile, const std::wstring& Module,
 		{
 			PrintModuleVersion(InfoFile, pVersion, pDesc, len);
 		}
+#endif
 	}
 
 	WriteToFile(InfoFile, L'\n');
 }
 
-static void print_module(HANDLE const InfoFile, ULONG64 const Module, DWORD const SizeOfImage, int const ProcessBitness, std::wstring const& ModuleName, options& LocalOpt)
+static void print_module(HANDLE const InfoFile, uint64_t const Module, DWORD const SizeOfImage, int const ProcessBitness, std::wstring const& ModuleName, options& LocalOpt)
 {
 	const auto ModuleStr = far::format(L"{:0{}X}"sv, Module, (ProcessBitness == -1? 64 : ProcessBitness) / std::numeric_limits<unsigned char>::digits * 2);
 	print_module_impl(InfoFile, ModuleStr, SizeOfImage, ModuleName, LocalOpt);
 }
 
+#ifndef _WIN32
+void PrintModules(HANDLE InfoFile, DWORD dwPID, int const ProcessBitness, options& LocalOpt)
+{
+	for (const auto& i: process::modules(dwPID))
+	{
+		const auto Size = static_cast<DWORD>(std::min(i.Size, uint64_t{ std::numeric_limits<DWORD>::max() }));
+		print_module(InfoFile, i.Base, Size, ProcessBitness, i.Name, LocalOpt);
+	}
+}
+#else
 static std::wstring get_module_file_name(HANDLE const Process, HMODULE const Module)
 {
 	if (wchar_t ModuleName[MAX_PATH]; GetModuleFileNameExW(Process, Module, ModuleName, static_cast<DWORD>(std::size(ModuleName))))
@@ -324,3 +375,4 @@ void PrintModules(HANDLE InfoFile, DWORD dwPID, int const ProcessBitness, option
 		print_modules(Process.get(), InfoFile, LocalOpt, ProcessBitness, print_module);
 	}
 }
+#endif

@@ -24,7 +24,9 @@ void WINAPI SetStartupInfoW(const struct PluginStartupInfo *Info)
 {
   thePlug = new CPlugin(Info);
 
+#ifdef _WIN32
   OleThread::Startup();
+#endif
 }
 
 void WINAPI GetPluginInfoW(struct PluginInfo *Info)
@@ -46,7 +48,9 @@ void WINAPI ExitFARW(const ExitInfo* Info)
 {
   thePlug->ExitFAR();
 
+#ifdef _WIN32
   OleThread::Cleanup();
+#endif
 
   delete thePlug;
 }

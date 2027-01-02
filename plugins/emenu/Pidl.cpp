@@ -1,4 +1,5 @@
-﻿#include "Pidl.h"
+﻿#ifdef _WIN32 // Shell item identifiers. File names are used elsewhere.
+#include "Pidl.h"
 #include <cassert>
 
 CPidl::~CPidl()
@@ -90,3 +91,4 @@ unsigned CPidl::Count()
 {
   return m_nCount;
 }
+#endif

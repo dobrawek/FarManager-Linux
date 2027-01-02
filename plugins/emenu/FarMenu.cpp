@@ -14,7 +14,7 @@ CFarMenu::CFarMenu(COORD MousePositionFromFar, LPCWSTR szHelp/*={}*/, const GUID
   , m_Id(MenuId? new GUID(*MenuId) : nullptr)
   , m_nMaxItems(nMaxItems)
 {
-  m_pfmi=new FarMenuItem[nMaxItems];
+  m_pfmi=new FarMenuItem[nMaxItems]{};
   m_pbHasSubMenu=new bool[nMaxItems];
 }
 
@@ -22,7 +22,7 @@ CFarMenu::~CFarMenu()
 {
   for(unsigned i = 0; i < m_nItemCnt; i++)
     if(m_pfmi[i].Text != empty_wstr)
-      delete m_pfmi[i].Text;
+      delete[] m_pfmi[i].Text;
   delete[] m_pfmi;
   delete[] m_pbHasSubMenu;
   delete m_Id;
@@ -116,7 +116,7 @@ void CFarMenu::AddArrows()
           wchar_t *pn = new wchar_t[len+1];
           wcscpy(pn, m_pfmi[i].Text);
           if (m_pfmi[i].Text != empty_wstr)  // paranoya
-            delete m_pfmi[i].Text;
+            delete[] m_pfmi[i].Text;
           m_pfmi[i].Text = pn;
         }
         for (unsigned n=0; n<nMaxLen-nLen; n++)
@@ -149,6 +149,7 @@ void CFarMenu::SetSelectedItem(unsigned nIndex)
   }
 }
 
+#ifdef _WIN32
 static bool GetCursorXY(int* pnX, int* pnY)
 {
 	POINT pt={0};
@@ -184,13 +185,16 @@ static bool GetCursorXY(int* pnX, int* pnY)
 
 	return true;
 }
+#endif
 
 int CFarMenu::Show(LPCWSTR szTitle, int nSelItem/*=0*/, bool bAtCursorPos/*=false*/)
 {
   int nX=-1, nY=-1;
   if (bAtCursorPos)
   {
+#ifdef _WIN32 // A terminal reports the mouse position only to Far
     if (!GetCursorXY(&nX, &nY))
+#endif
     {
       if (m_MousePositionFromFar.X && m_MousePositionFromFar.Y)
       {

@@ -5,6 +5,38 @@
 #include "perfthread.hpp" // fot GetProcessData
 #include "Proclng.hpp"
 
+#ifndef _WIN32
+
+#include "process_posix.hpp"
+
+bool PrintHandleInfo(DWORD dwPID, HANDLE file, bool bIncludeUnnamed, PerfThread*)
+{
+	const auto Descriptors = process::descriptors(dwPID);
+	if (Descriptors.empty())
+		return false;
+
+	WriteToFile(file, far::format(L"\n{}:\n{:6} {:8} {:15} {}\n"sv,
+		GetMsg(MHandles),
+		GetMsg(MHandlesHandle),
+		GetMsg(MHandlesAccess),
+		GetMsg(MHandlesType),
+		GetMsg(MHandlesName))
+	);
+
+	for (const auto& i: Descriptors)
+	{
+		if (!bIncludeUnnamed && !i.HasPath)
+			continue;
+
+		// Access is the flags of open()
+		WriteToFile(file, far::format(L"{:6} {:08X} {:15} {}\n"sv, i.Number, i.Flags, i.Type, i.Name));
+	}
+
+	return true;
+}
+
+#else
+
 #include <algorithm.hpp>
 #include <smart_ptr.hpp>
 #include <string_utils.hpp>
@@ -432,3 +464,5 @@ bool PrintHandleInfo(DWORD dwPID, HANDLE file, bool bIncludeUnnamed, PerfThread*
 
 	return true;
 }
+
+#endif

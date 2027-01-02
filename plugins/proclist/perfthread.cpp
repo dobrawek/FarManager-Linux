@@ -1,14 +1,18 @@
 ﻿#include "Proclist.hpp"
 #include "Proclng.hpp"
 #include "perfthread.hpp"
+#ifdef _WIN32
 #include "ipc.hpp"
+#endif
 #include "guid.hpp"
 
+#ifdef _WIN32
 #include <algorithm.hpp>
 #include <smart_ptr.hpp>
 #include <utility.hpp>
 
 #include <winperf.h>
+#endif
 
 const counters Counters[]
 {
@@ -36,6 +40,12 @@ const counters Counters[]
 	{ L"IO Other Operations/sec", MIOOtherOperations, MColIOOtherOperations, counter_type::number,   },
 	{ L"Working Set - Private",   MWorkingSetPrivate, MColWorkingSetPrivate, counter_type::bytes,    },
 };
+
+#ifndef _WIN32
+
+#include "perfthread_posix.hpp"
+
+#else
 
 // A wrapper class to provide auto-closing of registry key
 class RegKey
@@ -931,3 +941,5 @@ HRESULT PerfThread::GetWMIStatus() const
 
 	return WMIConnectionStatus;
 }
+
+#endif

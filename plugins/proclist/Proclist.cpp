@@ -11,6 +11,7 @@ options Opt;
 PluginStartupInfo PsInfo;
 FarStandardFunctions FSF;
 
+#ifdef _WIN32
 //-----------------------------------------------------------------------------
 static NTSTATUS NTAPI fNtQueryInformationProcess(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG)
 {
@@ -141,6 +142,7 @@ bool is_wow64_itself()
 	return IsWow64;
 #endif
 }
+#endif
 
 int Message(unsigned Flags, const wchar_t* HelpTopic, const wchar_t** Items, size_t nItems, size_t nButtons)
 {
@@ -162,12 +164,16 @@ void WINAPI GetGlobalInfoW(GlobalInfo* Info)
 
 void WINAPI SetStartupInfoW(const PluginStartupInfo* Info)
 {
+#ifdef _WIN32
 	dynamic_bind();
+#endif
 	PsInfo = *Info;
 	FSF = *PsInfo.FSF;
 	PsInfo.FSF = &FSF;
 	Opt.Read();
+#ifdef _WIN32
 	DebugToken::CreateToken();
+#endif
 }
 
 
@@ -289,6 +295,12 @@ intptr_t WINAPI ProcessSynchroEventW(const ProcessSynchroEventInfo* Info)
 {
 	if (Info->Event != SE_COMMONSYNCHRO)
 		return 0;
+
+#ifndef _WIN32
+	// The event could have been queued before the panel was closed
+	if (!Plist::is_open(static_cast<const Plist*>(Info->Param)))
+		return 0;
+#endif
 
 	auto& Panel = *static_cast<Plist*>(Info->Param);
 	Panel.ProcessSynchroEvent();

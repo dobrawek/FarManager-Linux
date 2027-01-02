@@ -28,6 +28,46 @@ absolutely necessary.
 
  See also: ~Performance Counters~@PerfCounters@ help
            ~Special Column Types~@Columns@ help
+           ~Linux and macOS~@Posix@
+
+
+@Posix
+$ #Linux and macOS#
+   Only local processes are available. #F6#, switching to a window with
+#Enter#, window titles, GDI/USER objects, file versions and descriptions are
+not supported.
+
+   #F8# sends SIGKILL. The process is not killed if its PID has been reused
+since the last update of the panel.
+
+   #Priority# is 20 - nice: 1 is the lowest, 20 is the default, 40 is the
+highest. #Shift-F1# and #Shift-F2# switch between nice values 19, 10, 0, -5,
+-10 and -20. Raising the priority usually requires additional permissions.
+
+   #Handles# are file descriptors, and their access is the flags of open().
+Unnamed handles are pipes, sockets and so on.
+
+   #Modules# are the files mapped as executable.
+
+   #Environment# includes only the names of variables. It is turned off by
+default. Their values are never shown, because they often contain passwords.
+For the same reason the values that look like passwords, tokens and keys are
+replaced with #***# in command lines. This recognizes only common forms, such
+as --password=..., --token ..., NAME_SECRET=... and https://user:...@host.
+Check the output before sharing it.
+
+   #Performance counters#. If a counter is not supported or is not available
+without additional permissions (e.g. for processes of other users), the
+column is empty.
+
+   Linux: Page File Bytes are the swapped out memory, Private Bytes are the
+anonymous memory, including swapped out, IO counters include everything that
+the process has read and written, not only files on disks. Page File Bytes
+Peak, both Pools and IO Other are not supported.
+
+   macOS: Private Bytes are the memory footprint, IO Bytes include only disks.
+Page File Bytes, Working Set Peak, both Pools, Virtual Bytes Peak, IO Other,
+IO Operations and Private Working Set are not supported.
 
 
 @PerfCounters

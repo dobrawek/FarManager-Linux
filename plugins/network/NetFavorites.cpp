@@ -8,10 +8,13 @@
 #include <vector>
 
 const wchar_t SZ_FAVORITES[] = L"Favorites";
+#ifdef _WIN32
 const wchar_t SZ_USERNAME[] = L"UserName";
 const wchar_t SZ_USERPASS[] = L"Password";
+#endif
 static wchar_t szFavProv[] = L"Far Favorites Provider";
 
+#ifdef _WIN32
 static std::vector<std::wstring> SplitPath(const wchar_t* lpRemoteName)
 {
 	// lpRemoteName = Favorite\\share \\machine\share or \\machine
@@ -50,6 +53,37 @@ static std::vector<std::wstring> SplitPath(const wchar_t* lpRemoteName)
 
 	return result;
 }
+#else
+static std::vector<std::wstring> SplitPath(std::wstring_view remote_name)
+{
+	// remote_name = //machine/share, //machine, machine/share or machine
+	// result  {Favorite , machine, share} or {Favorite , machine}
+	// A share can contain slashes. The machine name is always in lowercase.
+	std::vector<std::wstring> result{ SZ_FAVORITES };
+	network_posix::trim_slashes(remote_name);
+	const auto pos = remote_name.find(L'/');
+	network_posix::fold_server(result.emplace_back(remote_name.substr(0, pos)));
+	if (pos != remote_name.npos)
+		result.emplace_back(remote_name.substr(pos + 1));
+
+	return result;
+}
+
+static std::vector<std::wstring> EnumSubKeys(PluginSettings& settings, size_t root)
+{
+	std::vector<std::wstring> result;
+	FarSettingsEnum fse{};
+	if (root && settings.Enum(root, &fse))
+	{
+		for (size_t i = 0; i < fse.Count; i++)
+		{
+			if (fse.Items[i].Type == FST_SUBKEY)
+				result.emplace_back(fse.Items[i].Name);
+		}
+	}
+	return result;
+}
+#endif
 
 bool EnumFavorites(const NetResource* pNR, NetResourceList* pList)
 {
@@ -66,6 +100,20 @@ bool EnumFavorites(const NetResource* pNR, NetResourceList* pList)
 		PluginSettings settings(MainGuid, PsInfo.SettingsControl);
 		size_t favorites_root = settings.CreateSubKey(0, SZ_FAVORITES);
 
+#ifndef _WIN32
+		// Shares can be opened directly, so they are here too
+		for (const auto& server: EnumSubKeys(settings, favorites_root))
+		{
+			pList->Push(NetResource(network_posix::location{ server, {} }));
+
+			for (const auto& share: EnumSubKeys(settings, settings.OpenSubKey(favorites_root, server.c_str())))
+			{
+				NetResource tmp(network_posix::location{ server, share });
+				tmp.dwScope = RESOURCE_REMEMBERED;
+				pList->Push(tmp);
+			}
+		}
+#else
 		FarSettingsEnum fse{};
 		if (settings.Enum(favorites_root, &fse))
 		{
@@ -90,6 +138,7 @@ bool EnumFavorites(const NetResource* pNR, NetResourceList* pList)
 				}
 			}
 		}
+#endif
 		return true;
 	}
 	return false;
@@ -130,10 +179,13 @@ void WriteFavoriteItem(const FAVORITEITEM* lpFavItem)
 		if (level_root == 0)
 			return;
 	}
+#ifdef _WIN32
 	settings.Set(level_root, SZ_USERNAME, lpFavItem->lpUserName);
 	settings.Set(level_root, SZ_USERPASS, lpFavItem->lpPassword);
+#endif
 }
 
+#ifdef _WIN32
 bool ReadFavoriteItem(FAVORITEITEM* lpFavItem)
 {
 	if (lpFavItem)
@@ -154,6 +206,7 @@ bool ReadFavoriteItem(FAVORITEITEM* lpFavItem)
 	}
 	return false;
 }
+#endif
 
 bool GetFavoritesParent(const NetResource& SrcRes, NetResource* lpParent)
 {
@@ -170,13 +223,10 @@ bool GetFavoritesParent(const NetResource& SrcRes, NetResource* lpParent)
 
 	if (InFavoriteExists(SrcRes.lpRemoteName.c_str()))
 	{
-		wchar_t res[MAX_PATH];
-		lstrcpy(res, GetMsg(MFavorites));
-
 		*lpParent = {};
 		lpParent->lpProvider = szFavProv;
 		lpParent->dwDisplayType = RESOURCEDISPLAYTYPE_DOMAIN;
-		lpParent->lpRemoteName = res;
+		lpParent->lpRemoteName = GetMsg(MFavorites);
 
 		return true;
 	}
@@ -186,6 +236,18 @@ bool GetFavoritesParent(const NetResource& SrcRes, NetResource* lpParent)
 
 bool GetFavoriteResource(const wchar_t* SrcName, NetResource* DstNetResource)
 {
+#ifndef _WIN32
+	if (InFavoriteExists(SrcName))
+	{
+		if (DstNetResource)
+		{
+			const auto split_path = SplitPath(SrcName);
+			*DstNetResource = NetResource(network_posix::location{ split_path[1], split_path.size() > 2? split_path[2] : std::wstring{} });
+		}
+
+		return true;
+	}
+#else
 	wchar_t szKey[MAX_PATH];
 	if (InFavoriteExists(SrcName))
 	{
@@ -201,6 +263,7 @@ bool GetFavoriteResource(const wchar_t* SrcName, NetResource* DstNetResource)
 
 		return true;
 	}
+#endif
 
 	return false;
 }

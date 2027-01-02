@@ -1,6 +1,8 @@
 ﻿#include <cstdlib>
 #include <windows.h>
+#ifdef _WIN32
 #include <lm.h>
+#endif
 #include "NetCommon.hpp"
 #include "Network.hpp"
 #include "NetCfg.hpp"
@@ -13,6 +15,83 @@
 
 NetResourceList* CommonRootResources;
 bool SavedCommonRootResources = false;
+
+#ifndef _WIN32
+static bool GetShares(std::vector<network_posix::share>& Shares)
+{
+	return network_posix::get_shares(Opt.MountTable, Shares);
+}
+
+// FSF.sprintf does not know the size of the buffer
+template<typename... args>
+static string Format(const wchar_t* FormatString, args... Args)
+{
+	string Result(32000, L'\0');
+	const int Size = FSF.sprintf(Result.data(), FormatString, Args...);
+	Result.resize(std::max(Size, 0));
+	return Result;
+}
+
+// The errors are in errno, and getting the messages must not change it
+static void ShowError()
+{
+	const auto Error = errno;
+	const auto Message = GetMsg(MError);
+	errno = Error;
+	PsInfo.Message(
+		&MainGuid,
+		nullptr,
+		FMSG_WARNING | FMSG_ERRORTYPE | FMSG_MB_OK | FMSG_ALLINONE,
+		{},
+		static_cast<const wchar_t* const*>(static_cast<const void*>(Message)),
+		0,
+		0);
+	errno = Error;
+}
+
+// The same share can be mounted more than once
+static bool SelectPath(const string& Title, const std::vector<string>& Paths, string& Path)
+{
+	if (Paths.empty())
+	{
+		errno = ENOTCONN;
+		return false;
+	}
+
+	intptr_t Index = 0;
+	if (Paths.size() > 1)
+	{
+		std::vector<FarMenuItem> Items(Paths.size());
+		for (size_t i = 0; i != Paths.size(); ++i)
+			Items[i].Text = Paths[i].c_str();
+		Items.front().Flags = MIF_SELECTED;
+
+		Index = PsInfo.Menu(
+			&MainGuid,
+			nullptr,
+			-1,
+			-1,
+			0,
+			FMENU_SHOWAMPERSAND | FMENU_WRAPMODE,
+			Title.c_str(),
+			nullptr,
+			StrHelpNetBrowse,
+			nullptr,
+			nullptr,
+			Items.data(),
+			Items.size());
+
+		if (Index < 0)
+		{
+			errno = ECANCELED;
+			return false;
+		}
+	}
+
+	Path = Paths[Index];
+	return true;
+}
+#endif
 
 // -- NetResourceList --------------------------------------------------------
 #ifdef NETWORK_LOGGING
@@ -90,6 +169,39 @@ bool NetResourceList::Enumerate(
 		|| lpNetResource->dwDisplayType == RESOURCEDISPLAYTYPE_NETWORK))
 		return true;
 
+#ifndef _WIN32
+	std::vector<network_posix::share> Shares;
+	if (!GetShares(Shares))
+		return false;
+
+	for (const auto& i: Shares)
+	{
+		if (dwScope == RESOURCE_CONNECTED)
+		{
+			// One for each mount point
+			NetResource Res(i);
+			Res.dwScope = dwScope;
+			Res.lpLocalName = i.Path;
+			Push(Res);
+			continue;
+		}
+
+		NetResource Res(network_posix::location{ i.Server, lpNetResource? i.Share : string{} });
+		if (lpNetResource)
+		{
+			// See GetHiddenShares
+			if (i.hidden() || lpNetResource->lpRemoteName != L"//" + i.Server)
+				continue;
+
+			Res.lpComment = i.description();
+		}
+
+		if (std::ranges::find(ResList, Res.lpRemoteName, &NetResource::lpRemoteName) == ResList.cend())
+			Push(Res);
+	}
+
+	return true;
+#else
 	NETRESOURCE lp_net_res;
 	NETRESOURCE* net_res{nullptr};
 
@@ -131,6 +243,7 @@ bool NetResourceList::Enumerate(
 
 	WNetCloseEnum(hEnum);
 	return !EnumFailed;
+#endif
 }
 
 // -- NetBrowser -------------------------------------------------------------
@@ -157,7 +270,7 @@ NetBrowser::NetBrowser()
 			PCurResource = {};
 	}
 
-	NetListRemoteName[0] = L'\0';
+	NetListRemoteName.clear();
 #ifdef NETWORK_LOGGING
 	OpenLogFile(L"c:\\network.log");
 #endif
@@ -204,10 +317,12 @@ bool NetBrowser::EnumerateNetList()
 		}
 		else
 		{
+#ifdef _WIN32
 			// try again with connection
 			AddConnection(*PCurResource);
 
 			if (!NetList.Enumerate(RESOURCE_GLOBALNET,RESOURCETYPE_ANY, 0, PCurResource))
+#endif
 				NetList.Clear();
 		}
 	}
@@ -260,7 +375,12 @@ bool NetBrowser::GotoFavorite(wchar_t* lpPath)
 #endif
 	NetResource nr;
 
-	if (GetFavoriteResource(lpPath, &nr))
+	if (GetFavoriteResource(lpPath, &nr)
+#ifndef _WIN32
+		// GotoComputer does the rest
+		&& nr.dwDisplayType == RESOURCEDISPLAYTYPE_SERVER && IsResourceReadable(nr)
+#endif
+		)
 	{
 #ifdef NETWORK_LOGGING
 		LogData(L"GetFavoriteResource SUCCEEDED");
@@ -294,7 +414,9 @@ int NetBrowser::GetFindData(PluginPanelItem** pPanelItem, size_t* pItemsNumber, 
 	{
 		*pPanelItem = {};
 		*pItemsNumber = 0;
+#ifdef _WIN32 // Nothing is scanned on other platforms
 		TSaveScreen SS;
+#endif
 
 		// get the list of connections, so that we can show mapped drive letters
 		if (!ConnectedList.Enumerate(RESOURCE_CONNECTED,RESOURCETYPE_DISK, 0, {}))
@@ -335,9 +457,15 @@ int NetBrowser::GetFindData(PluginPanelItem** pPanelItem, size_t* pItemsNumber, 
 		if (!NetList[I].lpComment.empty())
 			Comment = NetList[I].lpComment;
 
+#ifndef _WIN32
+		// The only visible result of adding to favorites
+		if (!CheckFavoriteItem(PCurResource) && !CheckFavoriteItem(&NetList[I]) && InFavoriteExists(NetList[I].lpRemoteName.c_str()))
+			Comment += (Comment.empty()? L"" : L", ") + string(GetMsg(MFavorites));
+#endif
+
 		memset(&NewPanelItem[CurItemPos], 0, sizeof(PluginPanelItem));
 		string LocalName = GetLocalName(&NetList[I].lpRemoteName);
-		auto* CustomColumnData = (LPTSTR*)malloc(sizeof(LPTSTR) * 2);
+		auto* CustomColumnData = (LPWSTR*)malloc(sizeof(LPWSTR) * 2);
 		CustomColumnData[0] = _wcsdup(LocalName.c_str());
 		CustomColumnData[1] = _wcsdup(Comment.c_str());
 		NewPanelItem[CurItemPos].CustomColumnData = CustomColumnData;
@@ -439,6 +567,76 @@ int NetBrowser::DeleteFiles(PluginPanelItem* PanelItem, size_t ItemsNumber, OPER
 	return TRUE;
 }
 
+#ifndef _WIN32
+bool NetBrowser::CancelConnection(const wchar_t* RemoteName)
+{
+	string FullName;
+
+	if (Opt.FullPathShares)
+		FullName = RemoteName;
+	else if (PCurResource && !PCurResource->lpRemoteName.empty())
+		FullName = PCurResource->lpRemoteName + L'/' + RemoteName;
+	else
+		return false;
+
+	// What was shown could have been unmounted or replaced since then
+	std::vector<network_posix::share> Shares;
+	if (!GetShares(Shares))
+	{
+		ShowError();
+		return false;
+	}
+
+	string LocalName;
+	if (!SelectPath(FullName, network_posix::find_paths(Shares, FullName), LocalName))
+	{
+		if (errno != ECANCELED)
+			ShowError();
+		return false;
+	}
+
+	int UpdateProfile = 0;
+
+	if (!ConfirmCancelConnection(LocalName.data(), FullName.data(), UpdateProfile))
+		return false;
+
+	// if we're in the directory we're disconnecting, leave it and try again
+	if (network_posix::unmount(LocalName, false))
+		return true;
+
+	auto LastError = errno;
+	if (network_posix::leave_directory(LocalName))
+	{
+		if (network_posix::unmount(LocalName, false))
+			return true;
+		LastError = errno;
+	}
+
+	const auto MsgText = Format(GetMsg(MNetCannotDisconnect), LocalName.c_str());
+
+	if (LastError == EBUSY)
+	{
+		const wchar_t* MsgItems[] = {
+			GetMsg(MError), MsgText.c_str(), L"\x1", GetMsg(MOpenFiles), GetMsg(MAskDisconnect), GetMsg(MOk),
+			GetMsg(MCancel)
+		};
+
+		errno = LastError;
+		if (PsInfo.Message(&MainGuid, nullptr, FMSG_WARNING | FMSG_ERRORTYPE, {}, MsgItems, ARRAYSIZE(MsgItems), 2) != 0)
+			return true;
+
+		if (network_posix::unmount(LocalName, true))
+			return true;
+
+		LastError = errno;
+	}
+
+	const wchar_t* MsgItems[] = {GetMsg(MError), MsgText.c_str(), GetMsg(MOk)};
+	errno = LastError;
+	PsInfo.Message(&MainGuid, nullptr, FMSG_WARNING | FMSG_ERRORTYPE, {}, MsgItems, ARRAYSIZE(MsgItems), 1);
+	return false;
+}
+#else
 bool NetBrowser::CancelConnection(const wchar_t* RemoteName)
 {
 	wchar_t LocalName[MAX_PATH];
@@ -565,9 +763,17 @@ bool NetBrowser::GetDriveToDisconnect(const wchar_t* RemoteName, wchar_t* LocalN
 
 	return true;
 }
+#endif
 
 bool NetBrowser::ConfirmCancelConnection(wchar_t* LocalName, wchar_t* RemoteName, int& UpdateProfile)
 {
+#ifndef _WIN32
+	// What is mounted at startup is up to the system
+	constexpr bool IsPersistent = false;
+	constexpr int CONNECT_UPDATE_PROFILE = 0;
+	const auto Question = Format(GetMsg(MConfirmDisconnectQuestion), LocalName);
+	const auto MsgText = Question.c_str();
+#else
 	wchar_t MsgText[MAX_PATH];
 	bool IsPersistent = true;
 	// Check if this was a permanent connection or not.
@@ -584,6 +790,7 @@ bool NetBrowser::ConfirmCancelConnection(wchar_t* LocalName, wchar_t* RemoteName
 			RegCloseKey(hKey);
 	}
 	FSF.sprintf(MsgText, GetMsg(MConfirmDisconnectQuestion), LocalName);
+#endif
 	/*
 	wchar_t tmp[MAX_PATH];
 	DialogItems[3].Data = tmp;
@@ -625,6 +832,7 @@ bool NetBrowser::NeedConfirmCancelConnection()
 }
 
 
+#ifdef _WIN32
 bool NetBrowser::HandsOffDisconnectDrive(const wchar_t* LocalName)
 {
 	wchar_t DirBuf[MAX_PATH];
@@ -640,6 +848,7 @@ bool NetBrowser::HandsOffDisconnectDrive(const wchar_t* LocalName)
 	DirBuf[3] = L'\0'; // truncate to "X:\\"
 	return SetCurrentDirectory(DirBuf);
 }
+#endif
 
 void NetBrowser::GetOpenPanelInfo(OpenPanelInfo* Info)
 {
@@ -664,27 +873,27 @@ void NetBrowser::GetOpenPanelInfo(OpenPanelInfo* Info)
 	}
 	else
 	{
-		static wchar_t CurDir[MAX_PATH];
+		static string CurDir;
 
 		if (PCurResource->lpRemoteName.empty())
 		{
 			if (CheckFavoriteItem(PCurResource))
-				lstrcpy(CurDir, GetMsg(MFavorites));
+				CurDir = GetMsg(MFavorites);
 			else
-				lstrcpy(CurDir, PCurResource->lpProvider.c_str());
+				CurDir = PCurResource->lpProvider;
 		}
 		else
 		{
-			lstrcpy(CurDir, PCurResource->lpRemoteName.c_str());
+			CurDir = PCurResource->lpRemoteName;
 		}
 
-		Info->CurDir = CurDir;
+		Info->CurDir = CurDir.c_str();
 	}
 
 	Info->Format = const_cast<wchar_t*>(GetMsg(MNetwork));
-	static wchar_t Title[MAX_PATH];
-	FSF.sprintf(Title, L" %s: %s ", GetMsg(MNetwork), Info->CurDir);
-	Info->PanelTitle = Title;
+	static string Title;
+	Title = string(L" ") + GetMsg(MNetwork) + L": " + Info->CurDir + L" ";
+	Info->PanelTitle = Title.c_str();
 	Info->InfoLines = {};
 	Info->InfoLinesNumber = 0;
 	Info->DescrFiles = {};
@@ -703,6 +912,12 @@ void NetBrowser::GetOpenPanelInfo(OpenPanelInfo* Info)
 	PanelModesArray[5].ColumnTypes = L"N,C0,C1";
 	PanelModesArray[5].ColumnWidths = L"0,2,0";
 	PanelModesArray[5].ColumnTitles = ColumnTitles;
+#ifndef _WIN32
+	// Mount points instead of drive letters
+	ColumnTitles[1] = L"/";
+	PanelModesArray[3].ColumnWidths = PanelModesArray[5].ColumnWidths = L"0,0,0";
+	PanelModesArray[4].ColumnWidths = L"0,0";
+#endif
 	Info->PanelModesArray = PanelModesArray;
 	Info->PanelModesNumber = ARRAYSIZE(PanelModesArray);
 	Info->StartPanelMode = m_PanelMode[0];
@@ -713,9 +928,15 @@ void NetBrowser::GetOpenPanelInfo(OpenPanelInfo* Info)
 		static WORD FKeys[] =
 		{
 			VK_F3, 0, 0,
+#ifdef _WIN32
 			VK_F4, 0, MF4,
 			VK_F5, 0, MF5,
 			VK_F6, 0, MF6,
+#else
+			VK_F4, 0, MFavorites,
+			VK_F5, 0, 0,
+			VK_F6, 0, 0,
+#endif
 			VK_F7, 0, 0,
 			VK_F8, 0, MF8,
 			VK_F5,LEFT_CTRL_PRESSED, 0,
@@ -727,8 +948,13 @@ void NetBrowser::GetOpenPanelInfo(OpenPanelInfo* Info)
 			VK_F2,SHIFT_PRESSED, 0,
 			VK_F3,SHIFT_PRESSED, 0,
 			VK_F4,SHIFT_PRESSED, 0,
+#ifdef _WIN32
 			VK_F5,SHIFT_PRESSED, MSHIFTF5,
 			VK_F6,SHIFT_PRESSED, MSHIFTF6,
+#else
+			VK_F5,SHIFT_PRESSED, 0,
+			VK_F6,SHIFT_PRESSED, 0,
+#endif
 			VK_F7,SHIFT_PRESSED, 0,
 			VK_F8,SHIFT_PRESSED, 0,
 		};
@@ -795,6 +1021,10 @@ void NetBrowser::GetOpenPanelInfo(OpenPanelInfo* Info)
 				switch (FKeys[i])
 				{
 				case VK_F4:
+#ifndef _WIN32
+					kbl[j].Text = kbl[j].LongText = CheckFavoriteItem(PCurResource)? L"" : GetMsg(MFavorites);
+					break;
+#endif
 					kbl[j].Text = kbl[j].LongText = (PCurResource && PCurResource->dwDisplayType ==
 						                                RESOURCEDISPLAYTYPE_DOMAIN)?
 						                                GetMsg(MF4) :
@@ -833,7 +1063,11 @@ int NetBrowser::SetDirectory(const wchar_t* Dir, OPERATION_MODES OpMode)
 	bool TmpOpenFromFilePanel = OpenFromFilePanel;
 	OpenFromFilePanel = false;
 
-	if (!Dir || lstrcmp(Dir, L"\\") == 0)
+	if (!Dir || lstrcmp(Dir, L"\\") == 0
+#ifndef _WIN32
+		|| lstrcmp(Dir, L"/") == 0
+#endif
+		)
 	{
 		PCurResource = {};
 		RootResources.Clear();
@@ -879,6 +1113,29 @@ int NetBrowser::SetDirectory(const wchar_t* Dir, OPERATION_MODES OpMode)
 			return true;
 		}
 
+#ifndef _WIN32
+		// It was found, but cannot be opened
+		if (!ChangeDirSuccess)
+			return FALSE;
+
+		// The names of other servers and shares are accepted only in the full form
+		std::vector<network_posix::share> Shares;
+		if (!GetShares(Shares))
+			return FALSE;
+
+		const string Name = Dir;
+		if (!Name.starts_with(L"//") && !Name.starts_with(L"\\\\") && !network_posix::parse_location(Name) &&
+			std::ranges::find(Shares, Name, &network_posix::share::Path) == Shares.cend())
+			return FALSE;
+
+		const auto RemoteName = network_posix::normalize_name(Shares, Name);
+		// The same as above, *this can be deleted
+		if (!TmpOpenFromFilePanel && !network_posix::is_server_name(RemoteName))
+			return OpenShare(RemoteName, OpMode);
+
+		ChangeDirSuccess = GotoComputer(RemoteName.c_str());
+		return ChangeDirSuccess;
+#else
 		if (GetLastError() == ERROR_CANCELLED)
 			return FALSE;
 
@@ -921,12 +1178,82 @@ int NetBrowser::SetDirectory(const wchar_t* Dir, OPERATION_MODES OpMode)
 			ChangeDirSuccess = GotoComputer(AnsiDir.c_str());
 			return ChangeDirSuccess;
 		}
+#endif
 	}
 
 	return FALSE;
 }
 
 
+#ifndef _WIN32
+bool NetBrowser::ChangeToDirectory(const wchar_t* Dir, OPERATION_MODES opmodes, bool)
+{
+	// if we already have the resource list for the current directory,
+	// do not read it again
+	if (!PCurResource || PCurResource->lpRemoteName.empty() || PCurResource->lpRemoteName != NetListRemoteName)
+		EnumerateNetList();
+
+	for (size_t I = 0; I < NetList.Count(); I++)
+	{
+		if (GetRemoteName(&NetList[I]) != Dir)
+			continue;
+
+		if (NetList[I].dwDisplayType == RESOURCEDISPLAYTYPE_SHARE)
+		{
+			// The panel is closed and *this is deleted on success
+			if (OpenShare(NetList[I].lpRemoteName, opmodes))
+				return true;
+
+			ChangeDirSuccess = false;
+			return false;
+		}
+
+		if (!IsResourceReadable(NetList[I]))
+		{
+			ShowError();
+			ChangeDirSuccess = false;
+			return false;
+		}
+
+		CurResource = NetList[I];
+		PCurResource = &CurResource;
+		return true;
+	}
+
+	return false;
+}
+
+// Closes the panel and goes to the mount point, or to a directory in it. *this must not be used after that.
+bool NetBrowser::OpenShare(const string& RemoteName, OPERATION_MODES OpMode)
+{
+	std::vector<network_posix::share> Shares;
+	if (!GetShares(Shares))
+	{
+		ShowError();
+		return false;
+	}
+
+	string Name = RemoteName, Tail, Path;
+	auto Paths = network_posix::find_paths(Shares, Name, Tail);
+	if ((OpMode & OPM_SILENT) && Paths.size() > 1)
+		Paths.resize(1);
+
+	if (SelectPath(Name, Paths, Path))
+	{
+		Path += Tail;
+		if (IsReadable(Path))
+		{
+			PsInfo.PanelControl(this, FCTL_CLOSEPANEL, 0, Path.data());
+			return true;
+		}
+	}
+
+	if (errno != ECANCELED)
+		ShowError();
+
+	return false;
+}
+#else
 bool NetBrowser::ChangeToDirectory(const wchar_t* Dir, OPERATION_MODES opmodes, bool IsExplicit)
 {
 	bool IsFind = (opmodes & OPM_FIND) != 0;
@@ -1091,6 +1418,7 @@ bool NetBrowser::ChangeToDirectory(const wchar_t* Dir, OPERATION_MODES opmodes, 
 
 	return false;
 }
+#endif
 
 
 bool NetBrowser::IsMSNetResource(const NetResource& Res)
@@ -1111,6 +1439,12 @@ bool NetBrowser::IsResourceReadable(const NetResource& Res)
 		RESOURCEDISPLAYTYPE_NETWORK))
 		return true;
 
+#ifndef _WIN32
+	// Only the mount table is checked, not the server
+	string Name = Res.lpRemoteName;
+	NetResource Info;
+	return GetResourceInfo(Name.data(), Info);
+#else
 	HANDLE hEnum = INVALID_HANDLE_VALUE;
 	auto net_res = Res.getNETRESOURCE();
 	DWORD result = WNetOpenEnum(RESOURCE_GLOBALNET, RESOURCETYPE_ANY, 0, &net_res, &hEnum);
@@ -1130,6 +1464,7 @@ bool NetBrowser::IsResourceReadable(const NetResource& Res)
 		WNetCloseEnum(hEnum);
 
 	return true;
+#endif
 }
 
 /*DELETING
@@ -1209,6 +1544,33 @@ bool NetBrowser::GetResourceInfo(wchar_t* SrcName, NetResource& DstNetResource)
 		fwprintf(LogFile, L"GetResourceInfo %s\n", SrcName);
 
 #endif
+#ifndef _WIN32
+	std::vector<network_posix::share> Shares;
+	if (!GetShares(Shares))
+		return false;
+
+	auto Name = network_posix::normalize_name(Shares, SrcName);
+	if (network_posix::is_server_name(Name))
+	{
+		for (const auto& i: Shares)
+		{
+			if (L"//" + i.Server == Name)
+			{
+				DstNetResource = NetResource(network_posix::location{ i.Server, {} });
+				return true;
+			}
+		}
+	}
+	else if (string Tail; !network_posix::find_paths(Shares, Name, Tail).empty())
+	{
+		const auto Slash = Name.find(L'/', 2);
+		DstNetResource = NetResource(network_posix::location{ Name.substr(2, Slash - 2), Name.substr(Slash + 1) });
+		return true;
+	}
+
+	errno = ENOTCONN;
+	return false;
+#else
 	NETRESOURCE nrOut[32]; // provide buffer space
 	NETRESOURCE* lpnrOut = &nrOut[0];
 	DWORD cbBuffer = sizeof(nrOut);
@@ -1257,6 +1619,7 @@ bool NetBrowser::GetResourceInfo(wchar_t* SrcName, NetResource& DstNetResource)
 
 #endif
 	return false;
+#endif
 }
 
 
@@ -1268,6 +1631,10 @@ bool NetBrowser::GetResourceParent(const NetResource& SrcRes, NetResource* DstNe
 		if (GetFavoritesParent(SrcRes, DstNetResource))
 			return true;
 	}
+#ifndef _WIN32
+	// Servers are in the root
+	return false;
+#else
 	if (!Opt.ScanNetwork)
 		return false;
 
@@ -1333,6 +1700,7 @@ bool NetBrowser::GetResourceParent(const NetResource& SrcRes, NetResource* DstNe
 	}
 
 	return Ret;
+#endif
 }
 
 bool NetBrowser::EditFavorites()
@@ -1346,6 +1714,14 @@ bool NetBrowser::EditFavorites()
 	PanelInfo PInfo = {sizeof(PanelInfo)};
 	PsInfo.PanelControl(this, FCTL_GETPANELINFO, 0, &PInfo);
 
+#ifndef _WIN32
+	const auto Name = GetItemName(FCTL_GETPANELITEM, PInfo.CurrentItem);
+	for (size_t I = 0; I < NetList.Count(); ++I)
+	{
+		if (GetRemoteName(&NetList[I]) == Name)
+			Path = NetList[I].lpRemoteName;
+	}
+#else
 	size_t Size = PsInfo.PanelControl(this, FCTL_GETPANELDIRECTORY, 0, nullptr);
 	auto* dir = static_cast<FarPanelDirectory*>(malloc(Size));
 	dir->StructSize = sizeof(FarPanelDirectory);
@@ -1362,6 +1738,7 @@ bool NetBrowser::EditFavorites()
 		Path += PPI->FileName;
 		free(PPI);
 	}
+#endif
 
 	NetResource nr;
 
@@ -1386,7 +1763,7 @@ bool NetBrowser::EditFavorites()
 			nullptr,
 			FMSG_ALLINONE,
 			L"Data",
-			reinterpret_cast<const wchar_t* const *>(message.c_str()),
+			static_cast<const wchar_t* const*>(static_cast<const void*>(message.c_str())),
 			0,
 			1);
 
@@ -1409,6 +1786,7 @@ int NetBrowser::ProcessKey(const INPUT_RECORD* Rec)
 
 	if (!Ctrl && !Alt && (Key == VK_F5 || Key == VK_F6))
 	{
+#ifdef _WIN32 // There are no drive letters on other platforms, and mounting is up to the system
 		if (PCurResource && PCurResource->dwDisplayType == RESOURCEDISPLAYTYPE_SERVER)
 		{
 			PanelInfo PInfo = {sizeof(PanelInfo)};
@@ -1452,6 +1830,7 @@ int NetBrowser::ProcessKey(const INPUT_RECORD* Rec)
 			PsInfo.PanelControl(this, FCTL_UPDATEPANEL, 0, {});
 			PsInfo.PanelControl(this, FCTL_REDRAWPANEL, 0, {});
 		}
+#endif
 
 		return TRUE;
 	}
@@ -1470,6 +1849,13 @@ int NetBrowser::ProcessKey(const INPUT_RECORD* Rec)
 		FileNames2Clipboard(false);
 		return TRUE;
 	}
+#ifndef _WIN32
+	else if (Key == VK_F4 && !Alt && !Ctrl && !Shift)
+	{
+		AddToFavorites();
+		return TRUE;
+	}
+#else
 	else if (Key == VK_F4 && !Alt && !Ctrl && !Shift)
 	{
 		PanelInfo PInfo = {sizeof(PanelInfo)};
@@ -1497,6 +1883,7 @@ int NetBrowser::ProcessKey(const INPUT_RECORD* Rec)
 		free(PPI);
 		return TRUE;
 	}
+#endif
 	else if (Key == VK_F4 && Shift)
 	{
 		EditFavorites();
@@ -1516,6 +1903,52 @@ int NetBrowser::ProcessKey(const INPUT_RECORD* Rec)
 }
 
 
+#ifndef _WIN32
+string NetBrowser::GetItemName(FILE_CONTROL_COMMANDS Command, size_t Index)
+{
+	string Name;
+	const size_t Size = PsInfo.PanelControl(this, Command, static_cast<intptr_t>(Index), {});
+	if (!Size)
+		return Name;
+
+	if (auto* PPI = (PluginPanelItem*)malloc(Size))
+	{
+		FarGetPluginPanelItem gpi = {sizeof(FarGetPluginPanelItem), Size, PPI};
+		if (PsInfo.PanelControl(this, Command, static_cast<intptr_t>(Index), &gpi))
+			Name = PPI->FileName;
+		free(PPI);
+	}
+
+	return Name;
+}
+
+void NetBrowser::AddToFavorites()
+{
+	if (CheckFavoriteItem(PCurResource))
+		return;
+
+	PanelInfo PInfo = {sizeof(PanelInfo)};
+	PsInfo.PanelControl(this, FCTL_GETPANELINFO, 0, &PInfo);
+
+	for (size_t I = 0; I < PInfo.SelectedItemsNumber; ++I)
+	{
+		const auto Name = GetItemName(FCTL_GETSELECTEDPANELITEM, I);
+
+		for (size_t J = 0; J < NetList.Count(); ++J)
+		{
+			if (!CheckFavoriteItem(&NetList[J]) && GetRemoteName(&NetList[J]) == Name)
+			{
+				const FAVORITEITEM Item{ NetList[J].lpRemoteName.c_str() };
+				WriteFavoriteItem(&Item);
+				break;
+			}
+		}
+	}
+
+	PsInfo.PanelControl(this, FCTL_UPDATEPANEL, 0, {});
+	PsInfo.PanelControl(this, FCTL_REDRAWPANEL, 0, {});
+}
+#else
 bool NetBrowser::MapNetworkDrive(const wchar_t* RemoteName, bool AskDrive, bool Permanent)
 {
 	DWORD DriveMask = GetLogicalDrives();
@@ -1901,6 +2334,8 @@ void NetBrowser::DisconnectFromServer(const NetResource* nr)
 	}
 }
 
+#endif
+
 string NetBrowser::GetLocalName(const string* RemoteName)
 {
 	string LocalName;
@@ -1922,6 +2357,7 @@ string NetBrowser::GetLocalName(const string* RemoteName)
 	return LocalName;
 }
 
+#ifdef _WIN32
 bool NetBrowser::GetNameAndPassword(NameAndPassInfo* passInfo)
 {
 	static wchar_t LastName[256], LastPassword[256];
@@ -1954,6 +2390,7 @@ bool NetBrowser::GetNameAndPassword(NameAndPassInfo* passInfo)
 
 	return false;
 }
+#endif
 
 
 void NetBrowser::FileNames2Clipboard(bool ToCommandLine)
@@ -1961,6 +2398,42 @@ void NetBrowser::FileNames2Clipboard(bool ToCommandLine)
 	PanelInfo PInfo = {sizeof(PanelInfo)};
 	PsInfo.PanelControl(this, FCTL_GETPANELINFO, 0, &PInfo);
 
+#ifndef _WIN32
+	const auto GetQuotedName = [&](FILE_CONTROL_COMMANDS Command, size_t Index)
+	{
+		auto Name = GetItemName(Command, Index);
+		if (Name == L"..")
+			Name = PCurResource? PCurResource->lpRemoteName : L"./";
+
+		// It is modified in place
+		const auto Size = Name.size();
+		Name.resize(Size + 3);
+		FSF.QuoteSpaceOnly(Name.data());
+		Name.resize(wcslen(Name.c_str()));
+		return Name;
+	};
+
+	if (ToCommandLine)
+	{
+		if (PInfo.ItemsNumber > 0)
+		{
+			auto Name = GetQuotedName(FCTL_GETPANELITEM, PInfo.CurrentItem) + L' ';
+			PsInfo.PanelControl(this, FCTL_INSERTCMDLINE, 0, Name.data());
+		}
+		return;
+	}
+
+	string CopyData;
+	for (size_t I = 0; I < PInfo.SelectedItemsNumber; ++I)
+	{
+		if (I)
+			CopyData += L'\n';
+		CopyData += GetQuotedName(FCTL_GETSELECTEDPANELITEM, I);
+	}
+
+	if (!CopyData.empty())
+		FSF.CopyToClipboard(FCT_STREAM, CopyData.c_str());
+#else
 	wchar_t* CopyData = nullptr;
 	long DataSize = 0;
 
@@ -2053,9 +2526,11 @@ void NetBrowser::FileNames2Clipboard(bool ToCommandLine)
 		FSF.CopyToClipboard(FCT_STREAM, CopyData);
 		free(CopyData);
 	}
+#endif
 }
 
 
+#ifdef _WIN32
 void NetBrowser::ManualConnect()
 {
 	PanelInfo PInfo = {sizeof(PanelInfo)};
@@ -2076,6 +2551,8 @@ void NetBrowser::ManualConnect()
 	}
 }
 
+
+#endif
 
 string NetBrowser::GetRemoteName(NetResource* NetRes)
 {
@@ -2105,6 +2582,13 @@ string NetBrowser::GetRemoteName(NetResource* NetRes)
 	{
 		RemoteName = NetRes->lpRemoteName;
 	}
+#ifndef _WIN32
+	else if (NetRes->dwDisplayType == RESOURCEDISPLAYTYPE_SHARE)
+	{
+		// The name of the share can contain slashes. The server is obvious everywhere except Favorites.
+		RemoteName = NetRes->lpRemoteName.substr(NetRes->dwScope == RESOURCE_REMEMBERED? 2 : NetRes->lpRemoteName.find(L'/', 2) + 1);
+	}
+#endif
 	else
 	{
 		RemoteName = FSF.PointToName(NetRes->lpRemoteName.c_str());
@@ -2116,6 +2600,9 @@ string NetBrowser::GetRemoteName(NetResource* NetRes)
 
 bool NetBrowser::IsReadable(const string& Remote)
 {
+#ifndef _WIN32
+	return network_posix::is_readable(Remote);
+#else
 	string Mask;
 
 	if (Remote.compare(0, 2, L"\\\\") == 0)
@@ -2137,8 +2624,46 @@ bool NetBrowser::IsReadable(const string& Remote)
 	}
 
 	return (FindHandle != INVALID_HANDLE_VALUE);
+#endif
 }
 
+#ifndef _WIN32
+bool NetBrowser::SetOpenFromCommandLine(wchar_t* cmd)
+{
+	const std::wstring_view Command = cmd;
+	const auto Colon = Command.find(L':');
+	if (Colon == Command.npos)
+		return false;
+
+	// There are no domains, so both prefixes are the same
+	const auto Prefix = Command.substr(0, Colon);
+	if (!network_posix::equal_icase(Prefix, L"net") && !network_posix::equal_icase(Prefix, L"netg"))
+		return false;
+
+	string Path(Command.substr(Colon + 1));
+	FSF.Trim(Path.data());
+	Path.resize(wcslen(Path.c_str()));
+	FSF.Unquote(Path.data());
+	Path.resize(wcslen(Path.c_str()));
+	Path = network_posix::expand_environment(Path);
+
+	// Just open the panel
+	if (Path.empty())
+		return true;
+
+	std::vector<network_posix::share> Shares;
+	if (!GetShares(Shares))
+	{
+		ShowError();
+		return true;
+	}
+
+	Path = network_posix::normalize_name(Shares, Path);
+	if (!GotoFavorite(Path.data()))
+		GotoComputer(Path.c_str());
+	return true;
+}
+#else
 bool NetBrowser::SetOpenFromCommandLine(wchar_t* cmd)
 {
 #ifdef NETWORK_LOGGING
@@ -2200,6 +2725,8 @@ bool NetBrowser::SetOpenFromCommandLine(wchar_t* cmd)
 	return false;
 }
 
+#endif
+
 bool NetBrowser::SetOpenFromFilePanel(wchar_t* ShareName)
 {
 	NetResource nr;
@@ -2214,6 +2741,32 @@ bool NetBrowser::SetOpenFromFilePanel(wchar_t* ShareName)
 	return true;
 }
 
+#ifndef _WIN32
+// Dir is normalized
+bool NetBrowser::GotoComputer(const wchar_t* Dir)
+{
+	string ShareName = Dir;
+	auto ComputerName = ShareName.substr(0, ShareName.find(L'/', 2));
+	NetResource res;
+
+	if (!GetResourceInfo(ComputerName.data(), res))
+	{
+		ShowError();
+		return false;
+	}
+
+	CurResource = res;
+	PCurResource = &CurResource;
+	PsInfo.PanelControl(this, FCTL_UPDATEPANEL, 0, {});
+
+	if (ShareName.size() != ComputerName.size())
+		SetCursorToShare(ShareName.data());
+	else
+		PsInfo.PanelControl(this, FCTL_REDRAWPANEL, 0, {});
+
+	return true;
+}
+#else
 bool NetBrowser::GotoComputer(const wchar_t* Dir)
 {
 #ifdef NETWORK_LOGGING
@@ -2317,11 +2870,34 @@ void NetBrowser::GotoLocalNetwork()
 	PCurResource = &CurResource;
 }
 
+#endif
+
 void NetBrowser::SetCursorToShare(wchar_t* Share)
 {
 	PanelInfo PInfo = {sizeof(PanelInfo)};
 	// this returns the items in sorted order, so we can position correctly
 	PsInfo.PanelControl(this, FCTL_GETPANELINFO, 0, &PInfo);
+
+#ifndef _WIN32
+	// Share can also be a directory in the share
+	std::vector<network_posix::share> Shares;
+	string Name = Share, Tail;
+	if (GetShares(Shares))
+		network_posix::find_paths(Shares, Name, Tail);
+	if (!Opt.FullPathShares)
+		Name.erase(0, Name.find(L'/', 2) + 1);
+
+	for (size_t i = 0; i < PInfo.ItemsNumber; i++)
+	{
+		if (GetItemName(FCTL_GETPANELITEM, i) == Name)
+		{
+			PanelRedrawInfo info = {sizeof(PanelRedrawInfo), i, 0};
+			PsInfo.PanelControl(this, FCTL_REDRAWPANEL, 0, &info);
+			return;
+		}
+	}
+	PsInfo.PanelControl(this, FCTL_REDRAWPANEL, 0, {});
+#else
 
 	if (PInfo.ItemsNumber)
 	{
@@ -2348,6 +2924,7 @@ void NetBrowser::SetCursorToShare(wchar_t* Share)
 			}
 		}
 	}
+#endif
 }
 
 void NetBrowser::RemoveItems()
@@ -2359,6 +2936,12 @@ void NetBrowser::RemoveItems()
 	PanelInfo PInfo = {sizeof(PanelInfo)};
 	PsInfo.PanelControl(this, FCTL_GETPANELINFO, 0, &PInfo);
 
+#ifndef _WIN32
+	const auto Confirmation = PInfo.SelectedItemsNumber == 1?
+		Format(GetMsg(MRemoveFavItem), GetItemName(FCTL_GETSELECTEDPANELITEM, 0).c_str()) :
+		Format(GetMsg(MRemoveFavItems), static_cast<int>(PInfo.SelectedItemsNumber));
+	const auto szConfirmation = Confirmation.c_str();
+#else
 	wchar_t szConfirmation[MAX_PATH * 2];
 
 	if (PInfo.SelectedItemsNumber == 1)
@@ -2376,6 +2959,7 @@ void NetBrowser::RemoveItems()
 	}
 	else // PInfo.SelectedItemsNumber > 1
 		FSF.sprintf(szConfirmation, GetMsg(MRemoveFavItems), PInfo.SelectedItemsNumber);
+#endif
 
 	const wchar_t* Msg[4];
 	Msg[0] = GetMsg(MRemoveFavCaption);
@@ -2403,6 +2987,29 @@ void NetBrowser::RemoveItems()
 	}
 }
 
+#ifndef _WIN32
+void NetBrowser::GetHiddenShares()
+{
+	std::vector<network_posix::share> Shares;
+	if (!PCurResource || !GetShares(Shares))
+		return;
+
+	for (const auto& i: Shares)
+	{
+		if (!i.hidden() || PCurResource->lpRemoteName != L"//" + i.Server)
+			continue;
+
+		NetResource Res(i);
+		Res.lpComment = i.description();
+
+		bool Exists = false;
+		for (size_t J = 0; J < NetList.Count(); ++J)
+			Exists = Exists || NetList[J].lpRemoteName == Res.lpRemoteName;
+		if (!Exists)
+			NetList.Push(Res);
+	}
+}
+#else
 void NetBrowser::GetHiddenShares()
 {
 	wchar_t lpwsNetPath[MAX_PATH];
@@ -2485,3 +3092,4 @@ void NetBrowser::GetHiddenShares()
 	}
 	while (res == ERROR_MORE_DATA);
 }
+#endif

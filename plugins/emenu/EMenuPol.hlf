@@ -13,6 +13,8 @@ plików, panelu drzewa, folderze tymczasowym lub w przeglądarce sieciowej.
     Wtyczka pozwala pokazywać menu w wersji tekstowej lub graficznej (GUI),
 zależnie od ustawień w ~oknie konfiguracji~@Config@.
 
+    Użytkownicy macOS i Linuksa: zobacz ~Obsługa i ograniczenia POSIX~@POSIX@.
+
 ^#Jak używać EMenu#
 
     EMenu może być uruchomione na dwa sposoby:
@@ -46,6 +48,37 @@ z bieżącego panelu.
     Jeżeli dowolna część z linii poleceń zawiera spacje - należy użyć cudzysłowów.
     Linia poleceń może zawierać zmienne systemowe ujęte w %. Zmienne zostaną rozwinięte
 w ich pełne wartości.
+
+
+@POSIX
+$ #Natywna obsługa macOS i Linuksa#
+    W tych systemach nie ma Eksploratora, dlatego wtyczka sama tworzy menu
+i uruchamia standardowe narzędzia pulpitu. Nazwy plików są przekazywane jako
+osobne argumenty, nigdy przez powłokę. Polecenie jest nieaktywne, jeżeli
+potrzebnego narzędzia nie ma w PATH.
+
+    Polecenia dla #rclk_cmd:#
+
+ #open#         Otwiera w domyślnej aplikacji (open, xdg-open, gio).
+ #reveal#       Zaznacza w Finderze lub w menedżerze plików.
+ #quicklook#    Szybki przegląd (macOS).
+ #cut#, #copy#    Umieszcza pliki w schowku pulpitu. W Linuksie wymaga wl-copy
+              lub xclip. Wycinanie nie działa w macOS i w KDE.
+ #copyaspath#   Kopiuje pełne ścieżki jako tekst.
+ #delete#       Przenosi do kosza. Działa jak F8, jeżeli włączono "Usuń używając
+              FAR", a pliki są zaznaczone w panelu.
+ #rename#       Shift+F6 w Far, tylko dla bieżącej pozycji panelu.
+ #information#  Pokazuje typ, rozmiar, uprawnienia, właściciela, czas i cel dowiązania.
+ #properties#   Pokazuje okno właściwości Findera lub menedżera plików.
+ #eject#        Odmontowuje wolumin wymienny.
+
+    #Mój komputer# to lista zamontowanych woluminów.
+
+    Menu graficzne, wklejanie plików, "Otwórz za pomocą", "Wyślij do" i polecenia
+dodane przez inne aplikacje nie są dostępne. #rclk_gui:# zgłasza błąd.
+    Pliki wewnątrz paneli wtyczek, np. archiwów, nie są obsługiwane.
+
+    Zobacz też: ~EMenu~@Contents@
 
 
 @Config

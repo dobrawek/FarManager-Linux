@@ -1,7 +1,7 @@
 ﻿#ifndef _AUTO_SZ_H_
 #define _AUTO_SZ_H_
 
-#include <shlobj.h>
+#include "emenu_platform.h"
 
 // BUGBUG remove & use string
 class auto_sz
@@ -11,7 +11,9 @@ public:
   auto_sz(LPCWSTR sz);
   auto_sz(LPCWSTR szBuf, size_t nBufLen);
   auto_sz(auto_sz& str);
+#ifdef _WIN32
   auto_sz(const STRRET& sr, LPCITEMIDLIST piid);
+#endif
   ~auto_sz();
   operator LPWSTR();
   operator LPCWSTR();

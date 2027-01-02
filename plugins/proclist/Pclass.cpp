@@ -6,7 +6,13 @@
 #include <DlgBuilder.hpp>
 #include <PluginSettings.hpp>
 
+#ifdef _WIN32
 #include <winperf.h>
+#else
+#include "process_posix.hpp"
+
+#include <cerrno>
+#endif
 
 using namespace std::literals;
 
@@ -19,7 +25,7 @@ public:
 		tok(token)
 	{
 		buf.reset(wcsdup(str));
-#if defined(_UCRT)
+#if defined(_UCRT) || !defined(_WIN32)
 		ptr = std::wcstok(buf.get(), token, &pt);
 #else
 		ptr = std::wcstok(buf.get(), token);
@@ -33,7 +39,7 @@ public:
 
 	void operator++()
 	{
-#if defined(_UCRT)
+#if defined(_UCRT) || !defined(_WIN32)
 		ptr = std::wcstok({}, tok, &pt);
 #else
 		ptr = std::wcstok({}, tok);
@@ -49,7 +55,7 @@ private:
 	const wchar_t* tok;
 	wchar_t* ptr;
 	malloc_ptr<wchar_t> buf;
-#if defined(_UCRT)
+#if defined(_UCRT) || !defined(_WIN32)
 	wchar_t* pt;
 #endif
 };
@@ -78,8 +84,25 @@ static std::wstring PrintTitle(int MsgId)
 	return PrintTitle(GetMsg(MsgId));
 }
 
-Plist::Plist():
+#ifndef _WIN32
+// Accessed only from the main thread
+static std::vector<const Plist*>& open_panels()
+{
+	static std::vector<const Plist*> Panels;
+	return Panels;
+}
+
+bool Plist::is_open(const Plist* const Panel)
+{
+	return std::ranges::find(open_panels(), Panel) != open_panels().cend();
+}
+#endif
+
+Plist::Plist()
+#ifdef _WIN32
+	:
 	dwPluginThread(GetCurrentThreadId())
+#endif
 {
 	{
 		PluginSettings settings(MainGuid, PsInfo.SettingsControl);
@@ -93,6 +116,10 @@ Plist::Plist():
 	InitializePanelModes();
 
 	pPerfThread = std::make_unique<PerfThread>(this);
+
+#ifndef _WIN32
+	open_panels().emplace_back(this);
+#endif
 }
 
 int Plist::Menu(unsigned int Flags, const wchar_t* Title, const wchar_t* Bottom, const wchar_t* HelpTopic, const FarKey* BreakKeys, const FarMenuItem* Items, size_t ItemsNumber)
@@ -102,8 +129,12 @@ int Plist::Menu(unsigned int Flags, const wchar_t* Title, const wchar_t* Bottom,
 
 static wchar_t upper(wchar_t Char)
 {
+#ifdef _WIN32
 	CharUpperBuff(&Char, 1);
 	return Char;
+#else
+	return static_cast<wchar_t>(std::towupper(static_cast<wint_t>(Char)));
+#endif
 }
 
 static bool TranslateMode(const std::wstring& Src, std::wstring& Destination)
@@ -225,6 +256,20 @@ void Plist::InitializePanelModes()
 		/*9*/ { { L"N,XI,XT,X3",                        L"0,6,4,5",            }, {}, PMFLAGS_NONE,       }, // Resources
 	};
 
+#ifndef _WIN32
+	// The same modes, but only with the columns that make sense here
+#ifdef __APPLE__ // No number of IO operations
+	m_PanelModesDataLocal[0].panel_columns = { L"N,X15F,X16F,X14F",            L"12,0,0,0",         {} };
+	m_PanelModesDataLocal[7].panel_columns = { L"N,XP,X0S,X1S,X2S,X11S,X14F",  L"0,2,3,2,2,6,6",    {} };
+#else
+	m_PanelModesDataLocal[0].panel_columns = { L"N,X15F,X16F,X18S",            L"12,0,0,4",         {} };
+#endif
+	m_PanelModesDataLocal[4].panel_columns = { L"N,XI,X10F,X6F",               L"0,6,9,9",          {} };
+	m_PanelModesDataLocal[5].panel_columns = { L"N,XI,X6F,X10F,X12F,X0,X1,X2", L"0,6,9,9,9,8,8,8",  {} };
+	m_PanelModesDataLocal[6].panel_columns = { L"N,ZC",                        L"12,0",             {} };
+	m_PanelModesDataLocal[9].panel_columns = m_PanelModesDataRemote[9].panel_columns;
+#endif
+
 	PluginSettings settings(MainGuid, PsInfo.SettingsControl);
 
 	for (size_t i = 0; i != NPANELMODES; ++i)
@@ -273,6 +318,9 @@ void Plist::InitializePanelModes()
 
 Plist::~Plist()
 {
+#ifndef _WIN32
+	std::erase(open_panels(), this);
+#endif
 	pPerfThread.reset();
 }
 
@@ -405,7 +453,12 @@ void Plist::GetOpenPanelInfo(OpenPanelInfo* Info)
 	const std::scoped_lock b(m_RefreshLock);
 
 	Info->StructSize = sizeof(*Info);
+#ifdef _WIN32
 	Info->Flags = OPIF_ADDDOTS | OPIF_SHOWNAMESONLY | OPIF_USEATTRHIGHLIGHTING;
+#else
+	// Names like kworker/0:1 must be displayed as is
+	Info->Flags = OPIF_ADDDOTS | OPIF_USEATTRHIGHLIGHTING;
+#endif
 	Info->CurDir = L"";
 	static std::wstring Title;
 
@@ -422,7 +475,11 @@ void Plist::GetOpenPanelInfo(OpenPanelInfo* Info)
 
 	static WORD FKeys[] =
 	{
+#ifdef _WIN32
 		VK_F6,0,MFRemote,
+#else
+		VK_F6,0,0,
+#endif
 		VK_F7,0,0,
 		VK_F8,0,MFKill,
 		VK_F6,LEFT_ALT_PRESSED,0,
@@ -430,7 +487,11 @@ void Plist::GetOpenPanelInfo(OpenPanelInfo* Info)
 		VK_F2,SHIFT_PRESSED,MFPriorPlus,
 		VK_F3,SHIFT_PRESSED,MViewDDD,
 		VK_F5,SHIFT_PRESSED,0,
+#ifdef _WIN32
 		VK_F6,SHIFT_PRESSED,MFLocal,
+#else
+		VK_F6,SHIFT_PRESSED,0,
+#endif
 		VK_F7,SHIFT_PRESSED,0,
 		VK_F8,SHIFT_PRESSED,MFKill,
 	};
@@ -456,6 +517,7 @@ void Plist::GetOpenPanelInfo(OpenPanelInfo* Info)
 	Info->KeyBar = &kbt;
 }
 
+#ifdef _WIN32
 static BOOL CALLBACK EnumWndProc(HWND hWnd, LPARAM lParam)
 {
 	DWORD dwProcID;
@@ -475,6 +537,7 @@ static BOOL CALLBACK EnumWndProc(HWND hWnd, LPARAM lParam)
 
 	return TRUE;
 }
+#endif
 
 struct custom_data
 {
@@ -521,6 +584,7 @@ int Plist::GetFindData(PluginPanelItem*& pPanelItem, size_t& ItemsNumber, OPERAT
 	if (const auto p = wcschr(ProcPanelModes[pi.ViewMode].panel_columns.internal_types.c_str(), L'Z'))
 		cDescMode = p[1];
 
+#ifdef _WIN32
 	std::unordered_map<DWORD, HWND> Windows;
 	if (HostName.empty())
 	{
@@ -533,6 +597,7 @@ int Plist::GetFindData(PluginPanelItem*& pPanelItem, size_t& ItemsNumber, OPERAT
 
 		EnumWindows(EnumWndProc, (LPARAM)&Windows);
 	}
+#endif
 
 	for (size_t i = 0; i != ItemsNumber; ++i)
 	{
@@ -540,11 +605,13 @@ int Plist::GetFindData(PluginPanelItem*& pPanelItem, size_t& ItemsNumber, OPERAT
 		auto& pdata = *static_cast<ProcessData*>(CurItem.UserData.Data);
 		const auto IsTotal = is_total(pdata.dwPID);
 		// Make descriptions
+#ifdef _WIN32
 		wchar_t Title[MAX_PATH]{};
 		std::unique_ptr<char[]> Buffer;
 
 		if (HostName.empty())
 			pdata.hwnd = Windows[pdata.dwPID];
+#endif
 
 		const wchar_t* pDesc = {};
 
@@ -554,6 +621,7 @@ int Plist::GetFindData(PluginPanelItem*& pPanelItem, size_t& ItemsNumber, OPERAT
 			pDesc = pdata.FullPath.c_str();
 			break;
 
+#ifdef _WIN32
 		case L'W':
 			if (pdata.hwnd)
 				GetWindowText(pdata.hwnd, Title, static_cast<int>(std::size(Title)));
@@ -565,6 +633,7 @@ int Plist::GetFindData(PluginPanelItem*& pPanelItem, size_t& ItemsNumber, OPERAT
 			if (HostName.empty() && !pdata.FullPath.empty())
 				GetVersionInfo(pdata.FullPath.c_str(), Buffer, pVersion, pDesc);
 			break;
+#endif
 
 		case L'C':
 			pDesc = static_cast<ProcessData*>(CurItem.UserData.Data)->CommandLine.c_str();
@@ -631,14 +700,26 @@ int Plist::GetFindData(PluginPanelItem*& pPanelItem, size_t& ItemsNumber, OPERAT
 				case L'T': dwData = CurItem.NumberOfLinks; break;
 				case L'B': if (pdata.Bitness != -1) dwData = pdata.Bitness; break;
 
+#ifdef _WIN32
 				case L'G': if (pd) dwData = pd->dwGDIObjects; break;
 
 				case L'U': if (pd) dwData = pd->dwUSERObjects; break;
+#else
+				case L'G':
+				case L'U':
+					break;
+#endif
 
 				default:
 					if (std::iswdigit(c))
 					{
 						iCounter = FSF.atoi(&tok[1]);
+
+						if (iCounter < 0 || iCounter >= NCOUNTERS)
+						{
+							iCounter = -1;
+							break;
+						}
 
 						if (wcspbrk(&tok[1], L"Ss") && can_be_per_sec(iCounter))
 							bPerSec = true;
@@ -660,7 +741,7 @@ int Plist::GetFindData(PluginPanelItem*& pPanelItem, size_t& ItemsNumber, OPERAT
 
 				if (dwData && ((IsTotal && c == 'T') || (!IsTotal && c >= L'A'))) // Not a performance counter
 					Str = str(*dwData);
-				else if (pd && iCounter >= 0)     // Format performance counters
+				else if (pd && iCounter >= 0 && pd->is_available(iCounter))     // Format performance counters
 				{
 					switch (Counters[iCounter].Type)
 					{
@@ -694,7 +775,9 @@ int Plist::GetFindData(PluginPanelItem*& pPanelItem, size_t& ItemsNumber, OPERAT
 		}
 	}
 
+#ifdef _WIN32
 	LastUpdateTime = GetTickCount();
+#endif
 	return TRUE;
 }
 
@@ -708,12 +791,14 @@ void Plist::FreeFindData(PluginPanelItem* PanelItem, size_t ItemsNumber)
 		delete[] item.Owner;
 		delete[] item.FileName;
 		delete[] item.AlternateFileName;
-		custom_data::destroy(item.CustomColumnData, item.CustomColumnNumber);
+		if (item.CustomColumnData)
+			custom_data::destroy(item.CustomColumnData, item.CustomColumnNumber);
 	}
 
-	delete PanelItem;
+	delete[] PanelItem;
 }
 
+#ifdef _WIN32
 #define CODE_STR(Code) \
 	{ Code, L ## # Code }
 
@@ -816,6 +901,7 @@ static auto window_ex_style(HWND Hwnd)
 }
 
 #undef CODE_STR
+#endif
 
 static void DumpNTCounters(HANDLE InfoFile, PerfThread& Thread, DWORD dwPid)
 {
@@ -831,7 +917,7 @@ static void DumpNTCounters(HANDLE InfoFile, PerfThread& Thread, DWORD dwPid)
 
 	for (size_t i = 0; i != std::size(Counters); i++)
 	{
-		if (!pf->dwCounterTitles[i]) // counter is absent
+		if (!pf->dwCounterTitles[i] || !pdata->is_available(i)) // counter is absent
 			continue;
 
 		WriteToFile(InfoFile, PrintTitle(GetMsg(Counters[i].idName)));
@@ -888,23 +974,37 @@ int Plist::GetFiles(PluginPanelItem* PanelItem, size_t ItemsNumber, int Move, co
 
 		if (!(OpMode & 0x10000))
 		{
-			if (FileName.back() != L'\\')
-				FileName += L'\\';
+			if (FileName.back() != PathSeparator)
+				FileName += PathSeparator;
 
 			FileName += CurItem.FileName;
 			FileName += L".txt";
 		}
 
 		// Replace "invalid" chars by underscores
-		const auto From = FileName.rfind(L'\\') + 1;
+#ifdef _WIN32
+		const auto From = FileName.rfind(PathSeparator) + 1;
+#else
+		// The name of the process itself can contain separators
+		const auto From = OpMode & 0x10000? FileName.size() : FileName.size() - std::wcslen(CurItem.FileName) - std::size(L".txt") + 1;
+#endif
 
 		for (auto i = FileName.begin() + From; i != FileName.end(); ++i)
 		{
 			if (wcschr(invalid_chars, *i) || *i < L' ')
 				*i = L'_';
+#ifndef _WIN32
+			// Not UTF-8, see native_name.hpp. Some file systems do not support such names.
+			if (*i >= 0xDC80 && *i <= 0xDCFF)
+				*i = L'_';
+#endif
 		}
 
+#ifdef _WIN32
 		const handle InfoFile(normalise_handle(CreateFile(FileName.c_str(), GENERIC_WRITE, FILE_SHARE_READ, {}, CREATE_ALWAYS, 0, {})));
+#else
+		auto InfoFile = CreateInfoFile(FileName, (OpMode & 0x10000) != 0);
+#endif
 		if (!InfoFile)
 			return 0;
 
@@ -918,7 +1018,9 @@ int Plist::GetFiles(PluginPanelItem* PanelItem, size_t ItemsNumber, int Move, co
 		if (!IsTotal && !pdata->FullPath.empty())
 		{
 			WriteToFile(InfoFile.get(), far::format(L"{}{}\n"sv, PrintTitle(MTitleFullPath), pdata->FullPath));
+#ifdef _WIN32
 			PrintVersionInfo(InfoFile.get(), pdata->FullPath.c_str());
+#endif
 		}
 
 		if (!IsTotal)
@@ -947,25 +1049,29 @@ int Plist::GetFiles(PluginPanelItem* PanelItem, size_t ItemsNumber, int Move, co
 
 		if (CurItem.CreationTime.dwLowDateTime || CurItem.CreationTime.dwHighDateTime)
 		{
+			wchar_t DateText[MAX_DATETIME], TimeText[MAX_DATETIME];
+			ConvertDate(CurItem.CreationTime, DateText, TimeText);
+#ifdef _WIN32
 			FILETIME CurFileTime;
 			GetSystemTimeAsFileTime(&CurFileTime);
 			SYSTEMTIME Current, Compare;
 			GetLocalTime(&Current);
 			FileTimeToSystemTime(&CurItem.CreationTime, &Compare);
 			SystemTimeToTzSpecificLocalTime({}, &Compare, &Compare);
-			wchar_t DateText[MAX_DATETIME], TimeText[MAX_DATETIME];
-			ConvertDate(CurItem.CreationTime, DateText, TimeText);
+			const auto StartedToday = Current.wYear == Compare.wYear && Current.wMonth == Compare.wMonth && Current.wDay == Compare.wDay;
+#else
+			const auto Now = process::now();
+			const FILETIME CurFileTime{ static_cast<DWORD>(Now), static_cast<DWORD>(Now >> 32) };
+			wchar_t CurDateText[MAX_DATETIME];
+			ConvertDate(CurFileTime, CurDateText, {});
+			const auto StartedToday = std::wstring_view(DateText) == CurDateText;
+#endif
 
-			const auto Hns = ULARGE_INTEGER
-			{
-				.LowPart = CurItem.CreationTime.dwLowDateTime,
-				.HighPart = CurItem.CreationTime.dwHighDateTime,
-			}
-			.QuadPart % 10'000'000;
+			const auto Hns = (static_cast<uint64_t>(CurItem.CreationTime.dwHighDateTime) << 32 | CurItem.CreationTime.dwLowDateTime) % 10'000'000;
 
 			size_t StartedTimestampLength{};
 
-			if (Current.wYear != Compare.wYear || Current.wMonth != Compare.wMonth || Current.wDay != Compare.wDay)
+			if (!StartedToday)
 			{
 				WriteToFile(InfoFile.get(), far::format(L"\n{}{} {}.{:07}\n"sv, PrintTitle(MTitleStarted), DateText, TimeText, Hns));
 				StartedTimestampLength = std::wcslen(DateText) + 1 + std::wcslen(TimeText) + 1 + 7; // Date + space + Time + space + Hns
@@ -981,6 +1087,15 @@ int Plist::GetFiles(PluginPanelItem* PanelItem, size_t ItemsNumber, int Move, co
 
 		if (!pdata->CommandLine.empty())
 			WriteToFile(InfoFile.get(), far::format(L"\n{}:\n{}\n"sv, GetMsg(MCommandLine), pdata->CommandLine));
+
+#ifndef _WIN32
+		// The pid could have been reused since the last refresh
+		const auto IsSameProcess = !IsTotal && process::start_id(pdata->dwPID) == pdata->StartId;
+
+		if (IsSameProcess)
+			PrintNTCurDirAndEnv(InfoFile.get(), pdata->dwPID, LocalOpt.ExportEnvironment);
+#else
+		const auto IsSameProcess = true;
 
 		if (!IsTotal && HostName.empty() && pdata->dwPID) // local only
 		{
@@ -1006,10 +1121,12 @@ int Plist::GetFiles(PluginPanelItem* PanelItem, size_t ItemsNumber, int Move, co
 				}
 			}
 		}
+#endif
 
 		if (LocalOpt.ExportPerformance)
 			DumpNTCounters(InfoFile.get(), *pPerfThread, pdata->dwPID);
 
+#ifdef _WIN32
 		if (HostName.empty() && pdata->hwnd)
 		{
 			wchar_t Title[MAX_PATH]; *Title = 0;
@@ -1022,8 +1139,9 @@ int Plist::GetFiles(PluginPanelItem* PanelItem, size_t ItemsNumber, int Move, co
 			const auto& [ExStyle, ExStyleStr] = window_ex_style(pdata->hwnd);
 			WriteToFile(InfoFile.get(), far::format(L"{}{:08X} {}\n"sv, PrintTitle(MTitleExtStyle), ExStyle, ExStyleStr));
 		}
+#endif
 
-		if (!IsTotal && HostName.empty() && LocalOpt.ExportModuleInfo && pdata->dwPID)
+		if (!IsTotal && HostName.empty() && LocalOpt.ExportModuleInfo && pdata->dwPID && IsSameProcess)
 		{
 			WriteToFile(InfoFile.get(), far::format(L"\n{}:\n{:<{}} {:<8} {}\n"sv,
 				GetMsg(MTitleModules),
@@ -1036,8 +1154,13 @@ int Plist::GetFiles(PluginPanelItem* PanelItem, size_t ItemsNumber, int Move, co
 			PrintModules(InfoFile.get(), pdata->dwPID, pdata->Bitness, LocalOpt);
 		}
 
-		if (!IsTotal && HostName.empty() && LocalOpt.ExportHandles && pdata->dwPID)
+		if (!IsTotal && HostName.empty() && LocalOpt.ExportHandles && pdata->dwPID && IsSameProcess)
 			PrintHandleInfo(pdata->dwPID, InfoFile.get(), LocalOpt.ExportHandlesUnnamed != 0, pPerfThread.get());
+
+#ifndef _WIN32
+		if (!CloseInfoFile(InfoFile))
+			return 0;
+#endif
 	}
 
 	return true;
@@ -1051,6 +1174,7 @@ int Plist::DeleteFiles(PluginPanelItem* PanelItem, size_t ItemsNumber, OPERATION
 	if (ItemsNumber == 1 && !PanelItem[0].UserData.Data) // Root
 		return false;
 
+#ifdef _WIN32
 	if (!HostName.empty() && !Opt.EnableWMI)
 	{
 		//cannot kill remote process
@@ -1058,6 +1182,7 @@ int Plist::DeleteFiles(PluginPanelItem* PanelItem, size_t ItemsNumber, OPERATION
 		Message(FMSG_WARNING, {}, MsgItems, std::size(MsgItems));
 		return false;
 	}
+#endif
 
 	{
 		std::wstring Msg;
@@ -1089,6 +1214,7 @@ int Plist::DeleteFiles(PluginPanelItem* PanelItem, size_t ItemsNumber, OPERATION
 		}
 	}
 
+#ifdef _WIN32
 	if (!HostName.empty())
 	{
 		if (!Opt.EnableWMI)
@@ -1100,6 +1226,7 @@ int Plist::DeleteFiles(PluginPanelItem* PanelItem, size_t ItemsNumber, OPERATION
 			return false;
 		}
 	}
+#endif
 
 	for (size_t I = 0; I != ItemsNumber; ++I)
 	{
@@ -1108,6 +1235,12 @@ int Plist::DeleteFiles(PluginPanelItem* PanelItem, size_t ItemsNumber, OPERATION
 		bool Success = false;
 		int MsgId = 0;
 
+#ifndef _WIN32
+		if (!pdata)
+			continue;
+
+		Success = process::terminate(pdata->dwPID, pdata->StartId);
+#else
 		if (HostName.empty())
 		{
 			Success = KillProcess(pdata->dwPID, pdata->hwnd);
@@ -1129,6 +1262,7 @@ int Plist::DeleteFiles(PluginPanelItem* PanelItem, size_t ItemsNumber, OPERATION
 
 			Success = true;
 		}
+#endif
 
 		if (!Success)
 		{
@@ -1171,7 +1305,7 @@ int Plist::ProcessEvent(intptr_t Event, void* Param)
 		PsInfo.PanelControl(this, FCTL_GETPANELINFO, 0, &pi);
 		PluginSettings settings(MainGuid, PsInfo.SettingsControl);
 
-		settings.Set(0, L"StartPanelMode", pi.ViewMode);
+		settings.Set(0, L"StartPanelMode", static_cast<int>(pi.ViewMode));
 		settings.Set(0, L"SortMode", pi.SortMode == FarSortModeSlot? static_cast<OPENPANELINFO_SORTMODES>(SortMode) : pi.SortMode);
 	}
 
@@ -1200,6 +1334,24 @@ void Plist::Reread()
 
 void Plist::PutToCmdLine(const wchar_t* tmp)
 {
+#ifndef _WIN32
+	std::wstring Quoted;
+
+	// Everything else can be special for the shell
+	if (std::wstring_view(tmp).find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/._-+:@%,"sv) != std::wstring_view::npos)
+	{
+		Quoted = L"'";
+		for (auto i = tmp; *i; ++i)
+		{
+			if (*i == L'\'')
+				Quoted += L"'\\''";
+			else
+				Quoted += *i;
+		}
+		Quoted += L'\'';
+		tmp = Quoted.c_str();
+	}
+#else
 	const auto l = std::wcslen(tmp);
 	std::unique_ptr<wchar_t[]> Buffer;
 
@@ -1211,11 +1363,21 @@ void Plist::PutToCmdLine(const wchar_t* tmp)
 		Buffer[l + 2] = L'\0';
 		tmp = Buffer.get();
 	}
+#endif
 
 	PsInfo.PanelControl(this, FCTL_INSERTCMDLINE, 0, const_cast<wchar_t*>(tmp));
 	PsInfo.PanelControl(this, FCTL_INSERTCMDLINE, 0, const_cast<wchar_t*>(L" "));
 }
 
+#ifndef _WIN32
+bool Plist::Connect(const wchar_t*, const wchar_t*, const wchar_t*)
+{
+	// Remote processes are available only through the Windows registry and WMI
+	errno = ENOTSUP;
+	WinError();
+	return false;
+}
+#else
 bool Plist::Connect(const wchar_t* pMachine, const wchar_t* pUser, const wchar_t* pPasw)
 {
 	std::wstring Machine = pMachine;
@@ -1303,6 +1465,7 @@ static bool is_alttab_window(HWND const Window)
 
 	return true;
 }
+#endif
 
 static constexpr auto
 	none_pressed = 0,
@@ -1358,6 +1521,7 @@ int Plist::ProcessKey(const INPUT_RECORD* Rec)
 		if (PsInfo.PanelControl(this, FCTL_GETCMDLINE, 0, {}) > 1)
 			return false;
 
+#ifdef _WIN32 // There is no way to switch to a window of another process
 		PanelInfo PInfo = { sizeof(PanelInfo) };
 		PsInfo.PanelControl(this, FCTL_GETPANELINFO, 0, &PInfo);
 
@@ -1382,6 +1546,7 @@ int Plist::ProcessKey(const INPUT_RECORD* Rec)
 					ShowWindowAsync(hWnd, SW_RESTORE);
 			}
 		}
+#endif
 
 		return TRUE;
 	}
@@ -1411,7 +1576,9 @@ int Plist::ProcessKey(const INPUT_RECORD* Rec)
 		Builder.AddText(MIncludeAdditionalInfo);
 		Builder.AddCheckbox(MInclEnvironment, &LocalOpt.ExportEnvironment);
 		Builder.AddCheckbox(MInclModuleInfo, &LocalOpt.ExportModuleInfo);
+#ifdef _WIN32
 		Builder.AddCheckbox(MInclModuleVersion, &LocalOpt.ExportModuleVersion);
+#endif
 		Builder.AddCheckbox(MInclPerformance, &LocalOpt.ExportPerformance);
 		Builder.AddCheckbox(MInclHandles, &LocalOpt.ExportHandles);
 		Builder.AddCheckbox(MInclHandlesUnnamed, &LocalOpt.ExportHandlesUnnamed)->X1 += 4;
@@ -1442,6 +1609,16 @@ int Plist::ProcessKey(const INPUT_RECORD* Rec)
 		return TRUE;
 	}
 
+#ifndef _WIN32
+	// Do not let Far move "files"
+	if ((NonePressed || OnlyAnyShiftPressed) && Key == VK_F6)
+	{
+		if (NonePressed)
+			Connect({});
+
+		return TRUE;
+	}
+#else
 	if (NonePressed && Key == VK_F6)
 	{
 		{
@@ -1504,6 +1681,7 @@ int Plist::ProcessKey(const INPUT_RECORD* Rec)
 		Reread();
 		return TRUE;
 	}
+#endif
 
 #if 0
 	if (OnlyAnyAltPressed && Key == VK_F6)
@@ -1565,6 +1743,7 @@ int Plist::ProcessKey(const INPUT_RECORD* Rec)
 			}
 		}
 
+#ifdef _WIN32
 		if (!HostName.empty())
 		{
 			if (!Opt.EnableWMI)
@@ -1593,10 +1772,11 @@ int Plist::ProcessKey(const INPUT_RECORD* Rec)
 		};
 
 		DebugToken token;
+#endif
 
 		for (size_t i = 0; i < PInfo.SelectedItemsNumber; i++)
 		{
-			const size_t Size = PsInfo.PanelControl(PANEL_ACTIVE, FCTL_GETSELECTEDPANELITEM, 0, {});
+			const size_t Size = PsInfo.PanelControl(PANEL_ACTIVE, FCTL_GETSELECTEDPANELITEM, i, {});
 			if (!Size)
 				continue;
 
@@ -1606,11 +1786,21 @@ int Plist::ProcessKey(const INPUT_RECORD* Rec)
 
 			FarGetPluginPanelItem gpi{ sizeof(FarGetPluginPanelItem), Size, PPI.get() };
 			PsInfo.PanelControl(PANEL_ACTIVE, FCTL_GETSELECTEDPANELITEM, i, &gpi);
+#ifdef _WIN32
 			SetLastError(ERROR_SUCCESS);
+#endif
+
+			if (!PPI->UserData.Data) // Root
+				continue;
 
 			const auto Pid = static_cast<ProcessData*>(PPI->UserData.Data)->dwPID;
 			if (!Pid || is_total(Pid))
 				continue;
+
+#ifndef _WIN32
+			if (!process::change_priority(Pid, static_cast<ProcessData*>(PPI->UserData.Data)->StartId, Key == VK_F2))
+				WinError();
+#else
 
 			const auto move_iterator = [&](priority_mapping const* Iterator)
 			{
@@ -1680,9 +1870,12 @@ int Plist::ProcessKey(const INPUT_RECORD* Rec)
 				if (FAILED(Result))
 					WmiError(Result);
 			}
+#endif
 		}
 
+#ifdef _WIN32
 		token.Revert();
+#endif
 
 		/*    // Copy flags from SelectedItems to PanelItems
 		for(int i1=0; i1<PInfo.SelectedItemsNumber; i1++)
@@ -1904,6 +2097,7 @@ std::wstring FileTimeDifferenceToText(const FILETIME& CurFileTime, const FILETIM
 	return DurationToText(Cur.QuadPart - Src.QuadPart);
 }
 
+#ifdef _WIN32
 template<class T>
 const T* GetValue(const char* Buffer, const wchar_t* SubBlock)
 {
@@ -1938,11 +2132,14 @@ bool Plist::GetVersionInfo(const wchar_t* pFullPath, std::unique_ptr<char[]>& Bu
 	return true;
 }
 
+#endif
+
 bool Plist::is_total(DWORD const Pid)
 {
 	return Pid == static_cast<DWORD>(-1);
 }
 
+#ifdef _WIN32
 void Plist::PrintVersionInfo(HANDLE InfoFile, const wchar_t* pFullPath)
 {
 	const wchar_t* pVersion, * pDesc;
@@ -1961,21 +2158,26 @@ void Plist::PrintVersionInfo(HANDLE InfoFile, const wchar_t* pFullPath)
 		WriteToFile(InfoFile, far::format(L"{}{}\n"sv, PrintTitle(MTitleFileDesc), pDesc));
 	}
 }
+#endif
 
 void Plist::PrintOwnerInfo(HANDLE const InfoFile, DWORD const Pid)
 {
+#ifdef _WIN32
 	if (!Opt.EnableWMI)
 		return;
 
 	if (const auto Result = pPerfThread->GetWMIStatus(); FAILED(Result))
 		return;
+#endif
 
 	std::optional<std::wstring> User, Domain, Sid;
 	std::optional<int> SessionId;
 
+#ifdef _WIN32
 	pPerfThread->RunMTA([&](WMIConnection const&)
 	{
 		pPerfThread->RefreshWMI(Pid);
+#endif
 
 		{
 			const std::scoped_lock l(*pPerfThread);
@@ -1987,7 +2189,9 @@ void Plist::PrintOwnerInfo(HANDLE const InfoFile, DWORD const Pid)
 				SessionId = Data->SessionId;
 			}
 		}
+#ifdef _WIN32
 	});
+#endif
 
 	if (User || Domain || Sid)
 	{
@@ -2104,8 +2308,10 @@ Control(FCTL_REDRAWPANEL, nullptr);
 return true;
 }
 */
+#ifdef _WIN32
 void Plist::WmiError(HRESULT const Result) const
 {
 	SetLastError(Result);
 	WinError(L"wbemcomn");
 }
+#endif

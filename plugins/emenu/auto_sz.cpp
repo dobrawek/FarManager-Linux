@@ -1,5 +1,6 @@
 ﻿#include "auto_sz.h"
 #include <cassert>
+#include <cwctype>
 
 auto_sz::auto_sz(LPCWSTR sz)
 {
@@ -18,6 +19,7 @@ auto_sz::auto_sz(auto_sz& str)
   *this=str;
 }
 
+#ifdef _WIN32
 auto_sz::auto_sz(const STRRET& sr, LPCITEMIDLIST piid)
 {
   switch (sr.uType)
@@ -39,6 +41,7 @@ auto_sz::auto_sz(const STRRET& sr, LPCITEMIDLIST piid)
     assert(0);
   }
 }
+#endif
 
 auto_sz::~auto_sz()
 {
@@ -171,12 +174,19 @@ int auto_sz::CompareNoCase(LPCWSTR sz)
   return lstrcmpi(m_sz, sz);
 }
 
+static bool EqualNoCase(LPCWSTR sz1, LPCWSTR sz2)
+{
+#ifdef _WIN32
+  return CompareString(LOCALE_USER_DEFAULT, NORM_IGNORECASE, sz1, 1, sz2, 1)==CSTR_EQUAL;
+#else
+  return *sz1==*sz2 || towlower(*sz1)==towlower(*sz2);
+#endif
+}
+
 bool auto_sz::CompareExcluding(LPCWSTR sz, wchar_t chExcl)
 {
   LPCWSTR szThis=m_sz;
-  while (CompareString(LOCALE_USER_DEFAULT, NORM_IGNORECASE
-    , (*szThis==chExcl?++szThis:szThis), 1
-    , (*sz==chExcl?++sz:sz), 1)==CSTR_EQUAL)
+  while (EqualNoCase((*szThis==chExcl?++szThis:szThis), (*sz==chExcl?++sz:sz)))
   {
     if (L'\0'==*szThis) return true;
     szThis++;

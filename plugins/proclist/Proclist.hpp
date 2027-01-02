@@ -23,6 +23,8 @@ auto make_malloc(size_t const Size)
 	return malloc_ptr<T>(static_cast<T*>(malloc(Size)));
 }
 
+#ifdef _WIN32
+
 struct handle_closer
 {
 	void operator()(HANDLE Handle) const
@@ -48,6 +50,30 @@ struct local_deleter
 
 template<typename T>
 using local_ptr = std::unique_ptr<T, local_deleter>;
+
+inline constexpr auto PathSeparator = L'\\';
+
+#else
+
+// The only handles here are the output files, and they are std::FILE*
+struct handle_closer
+{
+	void operator()(HANDLE Handle) const
+	{
+		std::fclose(static_cast<std::FILE*>(Handle));
+	}
+};
+
+using handle = std::unique_ptr<void, handle_closer>;
+
+// New: fail if it already exists
+handle CreateInfoFile(const std::wstring& Name, bool New);
+// Returns false if not everything has been written
+bool CloseInfoFile(handle& File);
+
+inline constexpr auto PathSeparator = L'/';
+
+#endif
 
 inline constexpr auto
 	NPANELMODES     = 10,      // Number of panel modes
@@ -114,7 +140,11 @@ public:
 	void ProcessSynchroEvent();
 	PanelMode* PanelModes(size_t& nModes);
 
+#ifdef _WIN32
 	static bool GetVersionInfo(const wchar_t* pFullPath, std::unique_ptr<char[]>& Buffer, const wchar_t*& pVersion, const wchar_t*& pDesc);
+#else
+	static bool is_open(const Plist* Panel);
+#endif
 
 	static void SavePanelModes();
 	static void InitializePanelModes();
@@ -122,19 +152,25 @@ public:
 	static bool is_total(DWORD Pid);
 
 private:
+#ifdef _WIN32
 	static void PrintVersionInfo(HANDLE InfoFile, const wchar_t* FullPath);
+#endif
 	void Reread();
 	void PutToCmdLine(const wchar_t* tmp);
 	static int Menu(unsigned int Flags, const wchar_t* Title, const wchar_t* Bottom, const wchar_t* HelpTopic, const FarKey* BreakKeys, const FarMenuItem* Items, size_t ItemsNumber);
 	void PrintOwnerInfo(HANDLE InfoFile, DWORD Pid);
+#ifdef _WIN32
 	void WmiError(HRESULT Result) const;
 
 	DWORD LastUpdateTime{};
-	std::wstring HostName;
+#endif
+	std::wstring HostName; // Always empty on POSIX: only local processes are supported
 	std::unique_ptr<PerfThread> pPerfThread;
 	unsigned StartPanelMode{};
 	unsigned SortMode{};
+#ifdef _WIN32
 	DWORD dwPluginThread;
+#endif
 
 	static inline std::vector<mode> m_PanelModesDataLocal, m_PanelModesDataRemote;
 
@@ -157,6 +193,7 @@ private:
 	m_RefreshLock;
 };
 
+#ifdef _WIN32
 struct InitDialogItem
 {
 	unsigned char Type;
@@ -167,6 +204,7 @@ struct InitDialogItem
 	unsigned char DefaultButton;
 	const wchar_t* Data;
 };
+#endif
 
 struct ProcessData
 {
@@ -181,10 +219,15 @@ struct ProcessData
 	std::wstring Sid;
 	uint64_t dwElapsedTime{};
 	std::wstring CommandLine;
+#ifndef _WIN32
+	uint64_t StartId{}; // See process_posix.hpp
+#endif
 };
 
 bool GetList(PluginPanelItem*& pPanelItem, size_t& ItemsNumber, PerfThread& PThread);
+#ifdef _WIN32
 bool KillProcess(DWORD pid, HWND hwnd);
+#endif
 
 const wchar_t* GetMsg(int MsgId);
 //void InitDialogItems(InitDialogItem *Init,FarDialogItem *Item, int ItemsNumber);
@@ -192,6 +235,7 @@ const wchar_t* GetMsg(int MsgId);
 void ConvertDate(const FILETIME& ft, wchar_t* DateText, wchar_t* TimeText);
 int Config();
 
+#ifdef _WIN32
 void SetRegKey(const wchar_t* Key, const wchar_t* ValueName, const wchar_t* ValueData);
 void SetRegKey(const wchar_t* Key, const wchar_t* ValueName, DWORD ValueData);
 void SetRegKey(const wchar_t* Key, const wchar_t* ValueName, LPBYTE ValueData, DWORD ValueSize);
@@ -221,6 +265,10 @@ public:
 };
 
 HANDLE OpenProcessForced(DebugToken* token, DWORD dwFlags, DWORD dwProcessId, BOOL bInh = FALSE);
+#else
+// Shows errno
+int WinError();
+#endif
 
 enum
 {
@@ -234,12 +282,17 @@ enum
 
 extern wchar_t CustomColumns[10][10];
 
+#ifdef _WIN32
 void PrintNTCurDirAndEnv(HANDLE InfoFile, HANDLE hProcess, BOOL bExportEnvironment);
+#else
+void PrintNTCurDirAndEnv(HANDLE InfoFile, DWORD dwPID, BOOL bExportEnvironment);
+#endif
 void PrintModules(HANDLE InfoFile, DWORD dwPID, int ProcessBitness, options& LocalOpt);
 bool PrintHandleInfo(DWORD dwPID, HANDLE file, bool bIncludeUnnamed, PerfThread* pThread);
 struct ProcessPerfData;
 bool GetPData(ProcessData& pdata, const ProcessPerfData& pd);
 
+#ifdef _WIN32
 //------
 #define DECLARE_IMPORT(Name, ...) \
 using  P ## Name = __VA_ARGS__; \
@@ -264,6 +317,7 @@ DECLARE_IMPORT(EnumProcessModulesEx, BOOL (WINAPI*)(HANDLE, HMODULE*, DWORD, DWO
 
 bool is_wow64_process(HANDLE Process);
 bool is_wow64_itself();
+#endif
 
 std::wstring DurationToText(uint64_t Duration);
 std::wstring FileTimeDifferenceToText(const FILETIME& CurFileTime, const FILETIME& SrcTime);

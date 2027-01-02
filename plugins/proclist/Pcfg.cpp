@@ -15,7 +15,9 @@ int Config()
 	Builder.AddText(MIncludeAdditionalInfo);
 	Builder.AddCheckbox(MInclEnvironment, &Opt.ExportEnvironment);
 	Builder.AddCheckbox(MInclModuleInfo, &Opt.ExportModuleInfo);
+#ifdef _WIN32 // ELF and Mach-O modules do not have version resources
 	Builder.AddCheckbox(MInclModuleVersion, &Opt.ExportModuleVersion);
+#endif
 	Builder.AddCheckbox(MInclPerformance, &Opt.ExportPerformance);
 	Builder.AddCheckbox(MInclHandles, &Opt.ExportHandles);
 	Builder.AddCheckbox(MInclHandlesUnnamed, &Opt.ExportHandlesUnnamed)->X1 += 4;
@@ -55,9 +57,18 @@ void options::Read()
 
 	AddToDisksMenu = settings.Get(0, L"AddToDisksMenu", 1);
 	AddToPluginsMenu = settings.Get(0, L"AddToPluginsMenu", 1);
+#ifdef _WIN32
 	ExportEnvironment = settings.Get(0, L"ExportEnvironment", 1);
+#else
+	// Only the names are exported, but even they should be asked for explicitly
+	ExportEnvironment = settings.Get(0, L"ExportEnvironment", 0);
+#endif
 	ExportModuleInfo = settings.Get(0, L"ExportModuleInfo", 1);
+#ifdef _WIN32
 	ExportModuleVersion = settings.Get(0, L"ExportModuleVersion", 0);
+#else
+	ExportModuleVersion = 0;
+#endif
 	ExportPerformance = settings.Get(0, L"ExportPerformance", 1);
 	ExportHandles = settings.Get(0, L"ExportHandles", 0);
 	ExportHandlesUnnamed = settings.Get(0, L"ExportHandlesUnnamed", 0);

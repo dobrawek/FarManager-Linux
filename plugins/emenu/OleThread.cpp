@@ -3,8 +3,23 @@
 #include <windows.h>
 
 #include "OleThread.h"
-#include "Handle.h"
 #include "FarMenu.h"
+
+#ifndef _WIN32
+namespace OleThread
+{
+  CPlugin::EDoMenu OpenPlugin(int nOpenFrom, INT_PTR nItem)
+  {
+    return thePlug->OpenPluginBkg(nOpenFrom, nItem);
+  }
+
+  int ShowMenu(CFarMenu &Menu, LPCWSTR szTitle, int nSelItem, bool bAtCursorPos)
+  {
+    return Menu.Show(szTitle, nSelItem, bAtCursorPos);
+  }
+}
+#else
+#include "Handle.h"
 
 namespace OleThread
 {
@@ -216,3 +231,4 @@ namespace OleThread
     }
   }
 }
+#endif

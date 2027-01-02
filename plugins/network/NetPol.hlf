@@ -36,6 +36,36 @@ inne dane logowania, należy wcisnąć klawisz #F4#.
 
    ~Konfiguracja przeglądarki sieci~@Config@
 
+ Użytkownicy natywnej wersji dla Linuksa / macOS: zobacz ~Obsługa i ograniczenia POSIX~@POSIX@.
+
+
+@POSIX
+$ #Natywna obsługa systemów Linux / macOS#
+ Wtyczka pokazuje sieciowe systemy plików, które system już zamontował
+(NFS, SMB, AFP, WebDAV, SSHFS i inne), pogrupowane według serwerów. Wszystko
+pochodzi z lokalnej tablicy montowań: wtyczka nie skanuje sieci, nie łączy się
+z serwerami, niczego nie montuje, nie pyta o hasła i ich nie zapisuje.
+
+ Każdy udział jest pokazany jako #//serwer/udział#, wraz z punktem montowania i systemem
+plików. Nazwy użytkowników są usuwane. Jeśli źródło ma nieznaną postać, zamiast niego
+widać #//typ/punkt/montowania#. Katalog główny serwera to #.#, a katalog domowy to #~~#.
+
+ #Enter#     Otwiera punkt montowania. Jeśli udział zamontowano kilka razy, pojawia się menu.
+ #F4#        Dodaje zaznaczone serwery i udziały do Ulubionych.
+ #F8#        Odmontowuje zaznaczone udziały albo usuwa zaznaczone pozycje z Ulubionych.
+           O tym, czy użytkownik może odmontować udział, decyduje system.
+ #Ctrl-F#    Wstawia nazwę do wiersza poleceń.
+
+ Po #net:# i #cd# można podać:
+ #//serwer#, #//serwer/udział/katalog#, #\\serwer\udział#, #serwer:/eksport#,
+#smb://serwer/udział# oraz punkt montowania. #net:# przyjmuje też nazwę serwera
+bez ukośników i rozwija #%ZMIENNA%#.
+
+ Mapowanie na litery dysków (#F5#, #F6#), łączenie z innymi danymi logowania, drukarki
+oraz lista komputerów w sieci lokalnej nie są dostępne.
+
+ Zobacz także: ~Spis treści~@Contents@
+
 
 @Config
 $ #Konfiguracja przeglądarki sieci#

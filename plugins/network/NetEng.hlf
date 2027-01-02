@@ -35,6 +35,36 @@ specifying login information explicitly use F4 key.
 
  ~Network browser configuration~@Config@
 
+ Native Linux / macOS users: see ~POSIX support and limitations~@POSIX@.
+
+
+@POSIX
+$ #Native Linux / macOS support#
+ The plugin shows network file systems that the system has already mounted
+(NFS, SMB, AFP, WebDAV, SSHFS and others), grouped by server. Everything comes
+from the local mount table: the plugin does not scan the network, connect to
+servers, mount anything, or ask for and store passwords.
+
+ Every share is shown as #//server/share#, with its mount point and file system.
+User names are removed. If the source of a mount has an unknown form, #//type/mount/point#
+is shown instead. The root of a server is #.# and a home directory is #~~#.
+
+ #Enter#     Open the mount point. If the share is mounted more than once, a menu is shown.
+ #F4#        Add the selected servers and shares to Favorites.
+ #F8#        Unmount the selected shares, or remove the selected items from Favorites.
+           The system decides whether the current user is allowed to unmount.
+ #Ctrl-F#    Insert the name into the command line.
+
+ The following forms are accepted after #net:# and #cd#:
+ #//server#, #//server/share/directory#, #\\server\share#, #server:/export#,
+#smb://server/share# and the mount point. #net:# also accepts a server name
+without slashes and expands #%VARIABLE%#.
+
+ Mapping to drive letters (#F5#, #F6#), connecting with other credentials, printers
+and the list of computers in the local network are not available.
+
+ See also: ~Contents~@Contents@
+
 
 @Config
 $ #Network browser configuration#

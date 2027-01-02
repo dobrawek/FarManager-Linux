@@ -6,6 +6,10 @@
 #include <vector>
 #include <plugin.hpp>
 
+#ifndef _WIN32
+#include "network_posix.hpp"
+#endif
+
 #ifdef NETWORK_LOGGING
 #include <cstdio>
 #endif
@@ -27,6 +31,7 @@ public:
 public:
 	NetResource() = default;
 
+#ifdef _WIN32
 	explicit NetResource(NETRESOURCE& other)
 	{
 		dwScope = other.dwScope;
@@ -57,6 +62,18 @@ public:
 		tmp.lpProvider = lpProvider.empty()? nullptr : const_cast<wchar_t*>(lpProvider.data());
 		return tmp;
 	}
+#else
+	// A server if the share is empty
+	explicit NetResource(const network_posix::location& Location)
+	{
+		const auto IsShare = !Location.Share.empty();
+		dwScope = RESOURCE_GLOBALNET;
+		dwType = IsShare? RESOURCETYPE_DISK : RESOURCETYPE_ANY;
+		dwDisplayType = IsShare? RESOURCEDISPLAYTYPE_SHARE : RESOURCEDISPLAYTYPE_SERVER;
+		dwUsage = IsShare? 0 : RESOURCEUSAGE_CONTAINER;
+		lpRemoteName = Location.name();
+	}
+#endif
 };
 
 class NetResourceList
@@ -79,6 +96,7 @@ public:
 	NetResource& operator[](size_t index) { return ResList[index]; }
 };
 
+#ifdef _WIN32
 struct NameAndPassInfo
 {
 	wchar_t* Title;
@@ -87,6 +105,7 @@ struct NameAndPassInfo
 	LPBOOL pRemember;
 	wchar_t* szFavoritePath;
 };
+#endif
 
 class NetBrowser
 {
@@ -105,26 +124,32 @@ private:
 	wchar_t m_PanelMode[2]; // current start panel mode
 
 	void RemoveItems();
-	static void DisconnectFromServer(const NetResource* nr);
 	bool ChangeToDirectory(const wchar_t* Dir, OPERATION_MODES opmodes, bool IsExplicit);
-	void ManualConnect();
 	bool CancelConnection(const wchar_t* RemoteName);
-	bool GetDriveToDisconnect(const wchar_t* RemoteName, wchar_t* LocalName);
 	static bool ConfirmCancelConnection(wchar_t* LocalName, wchar_t* RemoteName, int& UpdateProfile);
 	static bool NeedConfirmCancelConnection();
-	static bool HandsOffDisconnectDrive(const wchar_t* LocalName);
 	string GetLocalName(const std::wstring* RemoteName);
-	static bool GetNameAndPassword(NameAndPassInfo* passInfo);
 	static string GetRemoteName(NetResource* NetRes);
 	bool EnumerateNetList();
 	void GetHiddenShares();
-	static void GetFreeLetter(DWORD& DriveMask, wchar_t* DiskName);
 	static bool IsReadable(const string& Remote);
 	bool GotoComputer(const wchar_t* Dir);
 	void SetCursorToShare(wchar_t* Share);
+	void FileNames2Clipboard(bool ToCommandLine);
+#ifdef _WIN32
+	static void DisconnectFromServer(const NetResource* nr);
+	void ManualConnect();
+	bool GetDriveToDisconnect(const wchar_t* RemoteName, wchar_t* LocalName);
+	static bool HandsOffDisconnectDrive(const wchar_t* LocalName);
+	static bool GetNameAndPassword(NameAndPassInfo* passInfo);
+	static void GetFreeLetter(DWORD& DriveMask, wchar_t* DiskName);
 	static bool MapNetworkDrive(const wchar_t* RemoteName, bool AskDrive, bool Permanent);
 	static bool AskMapDrive(wchar_t* NewLocalName, bool& Permanent);
-	void FileNames2Clipboard(bool ToCommandLine);
+#else
+	string GetItemName(FILE_CONTROL_COMMANDS Command, size_t Index);
+	bool OpenShare(const string& RemoteName, OPERATION_MODES OpMode);
+	void AddToFavorites();
+#endif
 
 #ifdef NETWORK_LOGGING
 	static FILE* LogFile;
@@ -148,15 +173,19 @@ public:
 	int ProcessEvent(intptr_t Event, void* Param);
 	bool SetOpenFromCommandLine(wchar_t* cmd);
 	bool SetOpenFromFilePanel(wchar_t* ShareName);
+#ifdef _WIN32
 	void GotoLocalNetwork();
+#endif
 
 	bool GotoFavorite(wchar_t* lpPath);
 	bool EditFavorites();
 
+#ifdef _WIN32
 	static bool AddConnection(const NetResource& nr, bool Remember = true);
 	static bool AddConnectionExplicit(const NetResource* connectnr, bool Remember = true);
 	static bool AddConnectionWithLogon(const NetResource* nr, wchar_t* Name, const wchar_t* Password, bool Remember = true);
 	static bool AddConnectionFromFavorites(const NetResource* nr, bool Remember = true);
+#endif
 
 	static bool GetResourceInfo(wchar_t* SrcName, NetResource& DstNetResource);
 	static bool GetResourceParent(const NetResource& SrcRes, NetResource* DstNetResource);

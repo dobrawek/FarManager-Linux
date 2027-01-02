@@ -2,7 +2,13 @@
 #include "Proclng.hpp"
 #include "guid.hpp"
 
+#ifdef _WIN32
 #include <smart_ptr.hpp>
+#else
+#include <posix/native_name.hpp>
+
+#include <cerrno>
+#endif
 
 const wchar_t* GetMsg(int MsgId)
 {
@@ -22,6 +28,7 @@ void ConvertDate(const FILETIME& ft, wchar_t* DateText, wchar_t* TimeText)
 		return;
 	}
 
+#ifdef _WIN32
 	FILETIME ct;
 	FileTimeToLocalFileTime(&ft, &ct);
 
@@ -33,8 +40,24 @@ void ConvertDate(const FILETIME& ft, wchar_t* DateText, wchar_t* TimeText)
 
 	if (DateText)
 		GetDateFormat(LOCALE_USER_DEFAULT, 0, &st, {}, DateText, MAX_DATETIME);
+#else
+	const auto Time = static_cast<time_t>(((static_cast<uint64_t>(ft.dwHighDateTime) << 32 | ft.dwLowDateTime) / 10'000'000) - 11'644'473'600);
+	tm Local{};
+	localtime_r(&Time, &Local);
+
+	if (TimeText && !std::wcsftime(TimeText, MAX_DATETIME, L"%H:%M:%S", &Local))
+		*TimeText = 0;
+
+	if (DateText && !std::wcsftime(DateText, MAX_DATETIME, L"%Y-%m-%d", &Local))
+		*DateText = 0;
+#endif
 }
 
+#ifndef _WIN32
+int WinError()
+{
+	const auto Buffer = posix::from_native(std::system_category().message(errno));
+#else
 int WinError(const wchar_t* pSourceModule)
 {
 	local_ptr<wchar_t> SysBuffer;
@@ -57,6 +80,7 @@ int WinError(const wchar_t* pSourceModule)
 	}
 
 	Buffer.resize(Buffer.find_last_not_of(L"\r\n") + 1);
+#endif
 
 	const wchar_t* items[]
 	{

@@ -29,9 +29,11 @@ int Config()
 	Builder.AddCheckbox(MConfigAddToDisksMenu, &Opt.AddToDisksMenu);
 	Builder.AddCheckbox(MConfigAddToPluginMenu, &Opt.AddToPluginsMenu);
 	Builder.AddCheckbox(MNoRootDoublePoint, &Opt.RootDoublePoint);
+#ifdef _WIN32 // Only what is mounted is shown on other platforms: there is nothing to scan and there are no printers
 	Builder.AddCheckbox(MConfigLocalNetwork, &Opt.LocalNetwork);
 	Builder.AddCheckbox(MConfigShowPrinters, &Opt.ShowPrinters);
 	Builder.AddCheckbox(MConfigScanNetwork, &Opt.ScanNetwork);
+#endif
 	Builder.AddSeparator(MConfigShares);
 	Builder.AddCheckbox(MConfigSharesFullPath, &Opt.FullPathShares);
 
@@ -91,6 +93,9 @@ void Options::Read()
 	Opt.HiddenSharesAsHidden = settings.Get(0, StrHiddenSharesAsHidden, true);
 	Opt.NavigateToDomains = settings.Get(0, StrNavigateToDomains, false);
 	Opt.ScanNetwork = settings.Get(0, StrScanNetwork, true);
+#ifndef _WIN32
+	Opt.MountTable = settings.Get(0, L"MountTable", L"");
+#endif
 }
 
 void Options::Write()

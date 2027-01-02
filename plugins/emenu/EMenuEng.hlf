@@ -13,6 +13,8 @@ temporary panel or network browser panel.
     The plugin can show a text or GUI context menu, depending on its
 settings in the ~configuration dialog~@Config@.
 
+    Native macOS / Linux users: see ~POSIX support and limitations~@POSIX@.
+
 ^#How to use EMenu#
 
     EMenu can be launched in two ways:
@@ -46,6 +48,37 @@ selection is used.
     If any part of command line contains spaces put it in quotes.
     Command line can contain environment variables put between %. Variables
 will be expanded into their values.
+
+
+@POSIX
+$ #Native macOS / Linux support#
+    There is no Explorer on these systems, so the plugin makes the menu itself
+and runs the standard tools of the desktop. File names are passed to them as
+separate arguments and never through a shell. A command is disabled if the
+required tool is not found in PATH.
+
+    Commands for #rclk_cmd:#
+
+ #open#         Open with the default application (open, xdg-open, gio).
+ #reveal#       Select in Finder or in the file manager.
+ #quicklook#    Quick Look (macOS).
+ #cut#, #copy#    Put the files on the clipboard of the desktop. Linux requires
+              wl-copy or xclip. Cut is not available on macOS and in KDE.
+ #copyaspath#   Copy full names as text.
+ #delete#       Move to Trash. Acts like F8 if "Delete using Far" is enabled
+              and the files are selected on the panel.
+ #rename#       Shift+F6 in Far, only for the current item of the panel.
+ #information#  Show type, size, permissions, owner, time and link target.
+ #properties#   Show the properties window of Finder or of the file manager.
+ #eject#        Unmount a removable volume.
+
+    #My Computer# is the list of mounted volumes.
+
+    GUI menu, pasting files, "Open with", "Send to" and commands added by other
+applications are not available. #rclk_gui:# reports an error.
+    Files inside plugin panels such as archives are not supported.
+
+    See also: ~Contents~@Contents@
 
 
 @Config

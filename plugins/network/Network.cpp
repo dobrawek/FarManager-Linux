@@ -85,13 +85,16 @@ HANDLE WINAPI OpenW(const OpenInfo* Info)
 			return nullptr;
 		}
 	}
+#ifdef _WIN32
 	else
 	{
 		if (IsFirstRun && Opt.LocalNetwork)
 			hPlugin->GotoLocalNetwork();
 	}
+#endif
 
 	IsFirstRun = FALSE;
+#ifdef _WIN32
 	wchar_t szCurrDir[MAX_PATH];
 
 	if (GetCurrentDirectory(static_cast<DWORD>(std::size(szCurrDir)), szCurrDir))
@@ -102,6 +105,7 @@ HANDLE WINAPI OpenW(const OpenInfo* Info)
 			SetCurrentDirectory(szCurrDir);
 		}
 	}
+#endif
 
 	return hPlugin.release();
 }

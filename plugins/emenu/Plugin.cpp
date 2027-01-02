@@ -1,26 +1,31 @@
 ﻿#include <cstdio>
 #include <cassert>
+#include <string>
 #include <utility>
 
 #include "compiler.hpp"
 
+#ifdef _WIN32
 WARNING_PUSH()
 WARNING_DISABLE_MSC(5204) // 'type-name': class has virtual functions, but its trivial destructor is not virtual; instances of objects derived from this class may not be destructed correctly
 #include <shlobj.h>
 #include <comdef.h>
 #include <shlguid.h>
 WARNING_POP();
+#endif
 
 #include <PluginSettings.hpp>
 #include <DlgBuilder.hpp>
 
 #include "Plugin.h"
-#include "resource.h"
 #include "FarMenu.h"
-#include "Pidl.h"
 #include "OleThread.h"
-#include "HMenu.h"
 #include "guid.hpp"
+
+#ifdef _WIN32
+#include "resource.h"
+#include "Pidl.h"
+#include "HMenu.h"
 
 // new version of PSDK doesn't contain standard smart-pointer declaration
 _COM_SMARTPTR_TYPEDEF(IContextMenu, __uuidof(IContextMenu));
@@ -91,13 +96,21 @@ private:
 		m_StdErr{ GetStdHandle(STD_ERROR_HANDLE) },
 		m_Null{ CreateFile(L"nul", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, {}, OPEN_EXISTING, 0, {}) };
 };
+#else
+static LPCWSTR NotNull(LPCWSTR sz)
+{
+  return sz? sz : L"";
+}
+#endif
 
 static COORD MousePositionFromFar{};
 
 CPlugin::CPlugin(const PluginStartupInfo *Info)
 {
+#ifdef _WIN32
   m_hModule=(HINSTANCE)GetModuleHandle(Info->ModuleName);
   NULL_HWND={};
+#endif
   REG_WaitToContinue=L"WaitToContinue";
   REG_UseGUI=L"UseGUI";
   REG_DelUsingFar=L"DelUsingFar";
@@ -114,7 +127,9 @@ CPlugin::CPlugin(const PluginStartupInfo *Info)
 
   ReadRegValues();
 
+#ifdef _WIN32
   m_bWin2K = !IsWindowsXPOrGreater();
+#endif
 }
 
 void CPlugin::ReadRegValues()
@@ -147,7 +162,9 @@ void CPlugin::GetPluginInfo(PluginInfo *Info)
 
 static LPCWSTR g_szTopicMain=L"Main";
 static LPCWSTR g_szTopicConfig=L"Config";
+#ifdef _WIN32
 static LPCWSTR g_szTopicChooseMenuType=L"ChooseMenuType";
+#endif
 static LPCWSTR g_szTopicContextMenu=L"ContextMenu";
 static LPCWSTR g_szTopicMyComp=L"MyComp";
 static LPCWSTR g_szTopicError0=L"Error0";
@@ -206,7 +223,9 @@ int CPlugin::Configure()
 
   Builder.AddCheckbox(LNG_SHOWMESS, &m_WaitToContinue);
   m_nShowMessId=Builder.GetLastID();
+#ifdef _WIN32 // There is no system menu to show in a terminal
   Builder.AddCheckbox(LNG_SHOWGUI, &m_UseGUI, 0, true); //3STATE
+#endif
   Builder.AddCheckbox(LNG_DELETE_USING_FAR, &m_DelUsingFar);
   Builder.AddCheckbox(LNG_CLEAR_SELECTION, &m_ClearSel);
   Builder.AddCheckbox(LNG_SILENT, &m_Silent);
@@ -251,7 +270,11 @@ int CPlugin::Configure()
 
 void CPlugin::ExitFAR()
 {
+#ifdef _WIN32
   OleThread::Stop();
+#else
+  m_Launcher.reap();
+#endif
 }
 
 HANDLE CPlugin::OpenPlugin(int nOpenFrom, INT_PTR nItem)
@@ -287,6 +310,7 @@ HANDLE CPlugin::OpenPlugin(int nOpenFrom, INT_PTR nItem)
     bSuccess=true;
     break;
   case DOMENU_CANCELLED:
+  case DOMENU_BACK:
     break;
   default:
     assert(0);
@@ -310,6 +334,11 @@ CPlugin::EDoMenu CPlugin::OpenPluginBkg(int nOpenFrom, INT_PTR nItem)
   case OPEN_COMMANDLINE:
     {
       LPCWSTR sz=reinterpret_cast<OpenCommandLineInfo*>(nItem)->CommandLine;
+#ifndef _WIN32
+      const auto Expanded = emenu_posix::expand_environment(sz);
+      szCmdLine=new wchar_t[Expanded.size()+1];
+      wcscpy(szCmdLine, Expanded.c_str());
+#else
       size_t nLen=512;
       do
       {
@@ -318,6 +347,7 @@ CPlugin::EDoMenu CPlugin::OpenPluginBkg(int nOpenFrom, INT_PTR nItem)
         szCmdLine=new wchar_t[nLen];
       }
       while (ExpandEnvironmentStrings(sz, szCmdLine,(DWORD)nLen) >= nLen-1);
+#endif
     }
     break;
 
@@ -344,8 +374,16 @@ CPlugin::EDoMenu CPlugin::OpenPluginBkg(int nOpenFrom, INT_PTR nItem)
       }
       *p = reinterpret_cast<DiskMenuParam*>(nItem);
       Mode = p->Apps? CALL_APPS : CALL_RIGHTCLICK;
+#ifdef _WIN32
       szCmdLine=new wchar_t[wcslen(p->CmdLine)+1];
       wcscpy(szCmdLine, p->CmdLine);
+#else
+      // Unlike a drive root, a mount point can contain spaces
+      szCmdLine=new wchar_t[wcslen(p->CmdLine)+3];
+      wcscpy(szCmdLine, L"\"");
+      wcscat(szCmdLine, p->CmdLine);
+      wcscat(szCmdLine, L"\"");
+#endif
       MousePositionFromFar = p->MousePos;
     }
     break;
@@ -361,10 +399,12 @@ CPlugin::EDoMenu CPlugin::OpenPluginBkg(int nOpenFrom, INT_PTR nItem)
 
 CPlugin::EDoMenu CPlugin::DoMenu(LPWSTR szCmdLine, CallMode Mode)
 {
+#ifdef _WIN32
   IShellFolderPtr pDesktop;
   if (FAILED(SHGetDesktopFolder(&pDesktop)))
   	return DOMNU_ERR_SHOW;
   m_pDesktop=pDesktop;
+#endif
 
   if (Mode == CALL_RIGHTCLICK || Mode == CALL_APPS)
   {
@@ -398,8 +438,12 @@ CPlugin::EDoMenu CPlugin::DoMenu(LPWSTR szCmdLine, CallMode Mode)
     }
     else if (0==m_fsf.LStrnicmp(szCmdLine, PFX_RCLK_GUI L":", ARRAYSIZE(PFX_RCLK_GUI)))
     {
+#ifdef _WIN32
       szParams=szCmdLine+ARRAYSIZE(PFX_RCLK_GUI);
       m_UseGUI=1;
+#else
+      return DOMNU_ERR_SHOW;
+#endif
     }
     else if (0==m_fsf.LStrnicmp(szCmdLine, PFX_RCLK_CMD L":", ARRAYSIZE(PFX_RCLK_CMD)))
     {
@@ -446,6 +490,26 @@ CPlugin::EDoMenu CPlugin::DoMenu(LPWSTR szCmdLine, CallMode Mode)
 
 CPlugin::EDoMenu CPlugin::SelectDrive()
 {
+#ifndef _WIN32
+  const auto Volumes = emenu_posix::volumes();
+  CFarMenu oDrivesMenu({}, g_szTopicMyComp, nullptr, static_cast<unsigned>(Volumes.size()));
+  for (const auto& i: Volumes)
+    oDrivesMenu.AddItem(posix::from_native(i.Path).c_str());
+
+  std::wstring Title = GetMsg(LNG_SELECT_DRIVE);
+  std::erase(Title, L'&');
+  const int nItem=OleThread::ShowMenu(oDrivesMenu, Title.c_str(), 0, m_GuiPos==0);
+  switch (nItem)
+  {
+  case CFarMenu::SHOW_CANCEL:
+    return DOMENU_CANCELLED;
+  case CFarMenu::SHOW_BACK:
+    return DOMENU_BACK;
+  }
+  m_bPanelSelection=m_bPanelCurrentItem=false;
+  const auto& Path = Volumes[nItem].Path;
+  return DoMenu({ Path }, 0, 1, posix::from_native(Path).c_str());
+#else
   CPidl oPidlMyComp;
   if (FAILED(SHGetSpecialFolderLocation(NULL_HWND, CSIDL_DRIVES, &oPidlMyComp)))
   {
@@ -508,6 +572,7 @@ CPlugin::EDoMenu CPlugin::SelectDrive()
   }
   LPCWSTR sz=oDrivesMenu[nItem];
   return DoMenu(pMyComputer, oPiids.GetArray()+nItem, &sz, 0, 1);
+#endif
 }
 
 CPlugin::EDoMenu CPlugin::MenuForPanelOrCmdLine(LPWSTR szCmdLine/*={}*/
@@ -518,6 +583,9 @@ CPlugin::EDoMenu CPlugin::MenuForPanelOrCmdLine(LPWSTR szCmdLine/*={}*/
   LPCWSTR* pFiles{};
   LPCWSTR szCommand{};
   auto_sz strCommand;
+#ifndef _WIN32
+  m_bPanelSelection=m_bPanelCurrentItem=false;
+#endif
   do
   {
     unsigned nFiles=0, nFolders=0;
@@ -603,6 +671,20 @@ CPlugin::EDoMenu CPlugin::MenuForPanelOrCmdLine(LPWSTR szCmdLine/*={}*/
       enRet=DOMNU_ERR_DIFFERENT_FOLDERS;
       break;
     }
+#ifndef _WIN32
+    std::vector<std::string> Paths;
+    for (i=0; i<nFiles+nFolders; i++)
+    {
+      const auto Name = posix::to_native(emenu_posix::absolute_name(NotNull(strFilesDir), pFiles[i]));
+      struct stat Status;
+      if (Name.empty() || lstat(Name.c_str(), &Status)) break;
+      Paths.emplace_back(Name);
+    }
+    if (Paths.size()==nFolders+nFiles)
+    {
+      enRet=DoMenu(Paths, nFiles, nFolders, pFiles[0], szCommand, enAutoItem);
+    }
+#else
     CPidl oDirPidl;
     ULONG nCount;
     if (FAILED(m_pDesktop->ParseDisplayName(NULL_HWND, {}, strFilesDir, &nCount, &oDirPidl, {})))
@@ -638,6 +720,7 @@ CPlugin::EDoMenu CPlugin::MenuForPanelOrCmdLine(LPWSTR szCmdLine/*={}*/
     {
       enRet=DoMenu(pCurFolder, oPidl.GetArray(), pFiles, nFiles, nFolders, szCommand, enAutoItem);
     }
+#endif
   } while (0);
   delete[] pParams;
   return enRet;
@@ -660,10 +743,21 @@ bool CPlugin::GetFilesFromParams(LPWSTR szCmdLine, LPCWSTR** ppFiles, unsigned* 
   if (!nCnt) return false;
   *ppFiles=new LPCWSTR[nCnt];
   ParseParams(szCmdLine, *ppFiles);
+#ifndef _WIN32
+  m_Names.clear();
+#endif
   for (unsigned i=bSkipFirst?1:0; i<nCnt; i++)
   {
+#ifdef _WIN32
     DWORD dwAttr=GetFileAttributes((*ppFiles)[i]);
     if (DWORD(-1)!=dwAttr && dwAttr&FILE_ATTRIBUTE_DIRECTORY)
+#else
+    // "name", "./name" and "name/" must be in the same folder. An invalid name fails later.
+    const auto& Name = m_Names.emplace_back(emenu_posix::absolute_name(NotNull(*pstrCurDir), (*ppFiles)[i]));
+    (*ppFiles)[i]=Name.c_str();
+    struct stat Status;
+    if (!stat(posix::to_native(Name).c_str(), &Status) && S_ISDIR(Status.st_mode))
+#endif
       (*pnFolders)++;
     else
       (*pnFiles)++;
@@ -702,7 +796,12 @@ unsigned CPlugin::ParseParams(LPWSTR szParams, LPCWSTR* pFiles/*={}*/)
   return nCnt;
 }
 
-bool CPlugin::GetFilesFromPanel(LPCWSTR** ppFiles, unsigned* pnFiles, unsigned* pnFolders, auto_sz* pstrCurDir)
+CPlugin::~CPlugin()
+{
+  FreeSelectedItems();
+}
+
+void CPlugin::FreeSelectedItems()
 {
   if(SelectedItems && SelectedItemsCount)
   {
@@ -713,11 +812,23 @@ bool CPlugin::GetFilesFromPanel(LPCWSTR** ppFiles, unsigned* pnFiles, unsigned* 
     SelectedItems={};
     SelectedItemsCount=0;
   }
+}
+
+bool CPlugin::GetFilesFromPanel(LPCWSTR** ppFiles, unsigned* pnFiles, unsigned* pnFolders, auto_sz* pstrCurDir)
+{
+  FreeSelectedItems();
   PanelInfo pi = {sizeof(PanelInfo)};
   if (!PanelControl(PANEL_ACTIVE,FCTL_GETPANELINFO,0,&pi))
   {
     return false;
   }
+#ifndef _WIN32
+  // The names inside e.g. an archive can look exactly like those of unrelated real files
+  if (pi.Flags&PFLAGS_PLUGIN && !(pi.Flags&PFLAGS_REALNAMES))
+  {
+    return false;
+  }
+#endif
   {
     int Size=(int)PanelControl(PANEL_ACTIVE,FCTL_GETPANELDIRECTORY,0,{});
     const auto dirInfo=reinterpret_cast<FarPanelDirectory*>(new char[Size]);
@@ -750,7 +861,7 @@ bool CPlugin::GetFilesFromPanel(LPCWSTR** ppFiles, unsigned* pnFiles, unsigned* 
       szFName=*pstrCurDir;
     }
     static wchar_t szFNameTmp[1024];
-    lstrcpy(szFNameTmp,szFName);
+    lstrcpyn(szFNameTmp,szFName,(int)ARRAYSIZE(szFNameTmp));
     (*ppFiles)=new LPCWSTR[1];
     (*ppFiles)[0]=szFNameTmp;
     pstrCurDir->Trunc(szFName-pstrCurDir->operator LPCWSTR());
@@ -778,6 +889,10 @@ bool CPlugin::GetFilesFromPanel(LPCWSTR** ppFiles, unsigned* pnFiles, unsigned* 
       PanelControl(PANEL_ACTIVE,FCTL_GETPANELITEM,(int)pi.CurrentItem,&gpi);
       bool Equal=!lstrcmp(PPI->FileName,szPath);
       delete[]reinterpret_cast<char*>(PPI);
+#ifndef _WIN32
+      m_bPanelSelection=true;
+      m_bPanelCurrentItem=Equal && pi.SelectedItemsNumber==1;
+#endif
       if(Equal)
       {
         (*ppFiles)[i]=(*ppFiles)[0];
@@ -800,39 +915,259 @@ bool CPlugin::GetFilesFromPanel(LPCWSTR** ppFiles, unsigned* pnFiles, unsigned* 
   return true;
 }// CurDir
 
-CPlugin::EDoMenu CPlugin::DoMenu(LPSHELLFOLDER pCurFolder, LPCITEMIDLIST* pPiids, LPCWSTR pFiles[], unsigned nFiles, unsigned nFolders, LPCWSTR szCommand/*={}*/, EAutoItem enAutoItem/*=AI_NONE*/)
+void CPlugin::GetMenuTitle(LPCWSTR szFirstName, unsigned nFiles, unsigned nFolders, auto_sz* pstrTitle)
 {
   assert(nFolders+nFiles);
-  auto_sz strMnuTitle;
+  auto_sz& strMnuTitle=*pstrTitle;
   if (nFolders+nFiles==1)
   {
-    strMnuTitle=pFiles[0];
+    strMnuTitle=szFirstName;
     if (nFolders)
     {
+#ifdef _WIN32
       strMnuTitle.RemoveTrailing(L'\\');
       strMnuTitle+=L"\\";
+#else
+      if (strMnuTitle!=L"/") strMnuTitle+=L"/";
+#endif
     }
   }
   else
   {
-    auto_sz strFiles;
-    strFiles.Realloc(20);
-    wsprintf(strFiles, L"%u %s", nFiles, GetMsg(LNG_FILES));
-
-    auto_sz strFolders;
-    strFolders.Realloc(20);
-    wsprintf(strFolders, L"%u %s", nFolders, GetMsg(LNG_FOLDERS));
-
     if (nFiles)
     {
-      strMnuTitle+=strFiles;
+      strMnuTitle+=std::to_wstring(nFiles).c_str();
+      strMnuTitle+=L" ";
+      strMnuTitle+=GetMsg(LNG_FILES);
     }
     if (nFolders)
     {
       if (nFiles) strMnuTitle+=L", ";
-      strMnuTitle+=strFolders;
+      strMnuTitle+=std::to_wstring(nFolders).c_str();
+      strMnuTitle+=L" ";
+      strMnuTitle+=GetMsg(LNG_FOLDERS);
     }
   }
+}
+
+#ifndef _WIN32
+std::vector<emenu_posix::item> CPlugin::GetMenuItems(std::vector<std::string> const& Paths)
+{
+  using emenu_posix::action;
+
+  const auto Volumes = emenu_posix::volumes();
+  const auto Volume = Paths.size()==1? std::ranges::find(Volumes, Paths.front(), &emenu_posix::volume::Path) : Volumes.end();
+  const auto IsVolume = Volume!=Volumes.end();
+
+  std::vector<emenu_posix::item> Items;
+  const auto add = [&](action const Action, LPCWSTR const Verb, int const Title)
+  {
+    auto Plan = emenu_posix::make_plan(Action, Paths);
+    const auto Disabled = Plan.Commands.empty();
+    // The program to run is the best description of the command
+    auto Help = Disabled? L"" : posix::from_native(Plan.Commands.front().Arguments.front());
+    Items.push_back({ Action, Verb, Title, std::move(Help), Disabled, std::move(Plan) });
+  };
+  const auto add_internal = [&](action const Action, LPCWSTR const Verb, int const Title, LPCWSTR const Help, bool const Enabled)
+  {
+    Items.push_back({ Action, Verb, Title, Help, !Enabled });
+  };
+
+  add(action::open, L"open", LNG_OPEN);
+  add(action::reveal, L"reveal", LNG_REVEAL);
+#ifdef __APPLE__
+  add(action::quick_look, L"quicklook", LNG_QUICK_LOOK);
+#endif
+  Items.emplace_back();
+#ifndef __APPLE__ // Finder moves files on paste, not on copy
+  if (!IsVolume) add(action::cut, L"cut", LNG_CUT);
+#endif
+  add(action::copy, L"copy", LNG_COPY);
+  add_internal(action::copy_path, L"copyaspath", LNG_COPY_PATH, L"Far", true);
+  Items.emplace_back();
+  if (IsVolume)
+  {
+    if (Volume->Removable)
+    {
+      add(action::unmount, L"eject", LNG_UNMOUNT);
+      Items.emplace_back();
+    }
+  }
+  else
+  {
+    if (m_DelUsingFar && m_bPanelSelection)
+      add_internal(action::trash, L"delete", LNG_TRASH, L"Far: F8", true);
+    else
+      add(action::trash, L"delete", LNG_TRASH);
+    add_internal(action::rename, L"rename", LNG_RENAME, L"Far: Shift+F6", m_bPanelCurrentItem);
+    Items.emplace_back();
+  }
+  add_internal(action::information, L"information", LNG_INFORMATION, L"Far", true);
+  add(action::properties, L"properties", LNG_PROPERTIES);
+  return Items;
+}
+
+CPlugin::EDoMenu CPlugin::DoMenu(std::vector<std::string> const& Paths, unsigned nFiles, unsigned nFolders, LPCWSTR szTitleName, LPCWSTR szCommand/*={}*/, EAutoItem enAutoItem/*=AI_NONE*/)
+{
+  using emenu_posix::action;
+
+  auto_sz strMnuTitle;
+  GetMenuTitle(szTitleName, nFiles, nFolders, &strMnuTitle);
+
+  const auto Items = GetMenuItems(Paths);
+  int nCmd=MENUID_CANCELLED;
+  if (szCommand)
+  {
+    for (size_t i=0; i<Items.size(); i++)
+    {
+      if (!Items[i].Verb || Items[i].Disabled) continue;
+      auto_sz strAutoItem(enAutoItem==AI_VERB? Items[i].Verb : GetMsg(Items[i].Title));
+      if (strAutoItem.CompareExcluding(szCommand, L'&'))
+      {
+        nCmd=static_cast<int>(i)+MENUID_CMDOFFSET;
+        break;
+      }
+    }
+    if (nCmd<MENUID_CMDOFFSET) return DOMNU_ERR_INVOKE;
+  }
+  else
+  {
+    if (!ShowTextMenu(Items, &nCmd, strMnuTitle)) return DOMNU_ERR_SHOW;
+    if (nCmd==MENUID_CANCELLED) return DOMENU_CANCELLED;
+    if (nCmd==MENUID_BACK) return DOMENU_BACK;
+  }
+
+  const auto send_keys = [&](LPCWSTR const Keys)
+  {
+    MacroSendMacroText mcmd = {sizeof(MacroSendMacroText), 0, {}, Keys};
+    MacroControl({}, MCTL_SENDSTRING, MSSC_POST, &mcmd);
+    return DOMENU_CANCELLED;
+  };
+
+  const auto& Item = Items[nCmd-MENUID_CMDOFFSET];
+  switch (Item.Action)
+  {
+  case action::rename:
+    return send_keys(L"Keys'ShiftF6'");
+
+  case action::trash:
+    if (Item.Plan.Commands.empty())
+      return send_keys(L"Keys'F8'");
+    break;
+
+  case action::copy_path:
+    {
+      std::wstring Text;
+      for (const auto& i: Paths)
+      {
+        if (!Text.empty()) Text+=L'\n';
+        Text+=posix::from_native(i);
+      }
+      return m_fsf.CopyToClipboard(FCT_STREAM, Text.c_str())? DOMNU_OK : DOMNU_ERR_INVOKE;
+    }
+
+  case action::information:
+    ShowInformation(Paths, strMnuTitle);
+    return DOMENU_CANCELLED;
+
+  default:
+    break;
+  }
+  return m_Launcher.run(Item.Plan)? DOMNU_OK : DOMNU_ERR_INVOKE;
+}
+
+bool CPlugin::ShowTextMenu(std::vector<emenu_posix::item> const& Items, int* pnCmd, LPCWSTR szTitle)
+{
+  CFarMenu oFarMenu(MousePositionFromFar, g_szTopicContextMenu, nullptr, static_cast<unsigned>(Items.size()));
+  for (const auto& i: Items)
+  {
+    if (!i.Verb)
+    {
+      oFarMenu.AddSeparator();
+      continue;
+    }
+    auto_sz szItem(GetMsg(i.Title));
+    if (m_enHelptext != AS_NONE)
+    {
+      LPCWSTR szAddInfo=m_enHelptext==AS_VERB? i.Verb : i.Help.c_str();
+      if (*szAddInfo && (!m_DifferentOnly || !szItem.CompareExcluding(szAddInfo, L'&')))
+      {
+        szItem+=L" (";
+        szItem+=szAddInfo;
+        szItem+=L")";
+      }
+    }
+    oFarMenu.AddItem(szItem, false, CFarMenu::UNCHECKED, i.Disabled);
+  }
+  const int nItem=OleThread::ShowMenu(oFarMenu, szTitle, 0, m_GuiPos==0);
+  switch (nItem)
+  {
+  case CFarMenu::SHOW_CANCEL:
+    *pnCmd=MENUID_CANCELLED;
+    return true;
+  case CFarMenu::SHOW_BACK:
+    *pnCmd=MENUID_BACK;
+    return true;
+  }
+  // The break keys work on any item
+  if (!Items[nItem].Verb || Items[nItem].Disabled) return false;
+  *pnCmd=nItem+MENUID_CMDOFFSET;
+  return true;
+}
+
+void CPlugin::ShowInformation(std::vector<std::string> const& Paths, LPCWSTR szTitle)
+{
+  std::vector<std::wstring> Lines;
+  const auto add = [&](int const Label, std::wstring const& Value)
+  {
+    Lines.emplace_back(std::wstring(GetMsg(Label)) + L' ' + Value);
+  };
+
+  uint64_t Size = 0;
+  bool HasSize = false;
+  for (const auto& i: Paths)
+  {
+    struct stat Status;
+    if (lstat(i.c_str(), &Status))
+    {
+      Lines.emplace_back(posix::from_native(i) + L": " + posix::from_native(std::strerror(errno)));
+      continue;
+    }
+    if (S_ISREG(Status.st_mode))
+    {
+      Size += Status.st_size;
+      HasSize = true;
+    }
+    if (Paths.size() != 1)
+      continue;
+
+    Lines.emplace_back(posix::from_native(i));
+    add(LNG_INFO_TYPE, GetMsg(
+      S_ISREG(Status.st_mode)? LNG_TYPE_FILE :
+      S_ISDIR(Status.st_mode)? LNG_TYPE_FOLDER :
+      S_ISLNK(Status.st_mode)? LNG_TYPE_SYMLINK :
+      LNG_TYPE_SPECIAL));
+    if (S_ISLNK(Status.st_mode))
+      add(LNG_INFO_LINK, emenu_posix::link_target(i));
+    add(LNG_INFO_PERMISSIONS, emenu_posix::permissions(Status.st_mode));
+    add(LNG_INFO_OWNER, emenu_posix::owner(Status.st_uid, Status.st_gid));
+    add(LNG_INFO_MODIFIED, emenu_posix::local_time(Status.st_mtime));
+  }
+  // Only the files themselves: counting the contents of folders can take forever
+  if (HasSize)
+    add(LNG_INFO_SIZE, std::to_wstring(Size));
+
+  std::vector<LPCWSTR> Items{ szTitle };
+  for (const auto& i: Lines)
+    Items.emplace_back(i.c_str());
+  // Requested explicitly, so "never show messages" does not apply
+  PluginStartupInfo::Message(&MainGuid, nullptr, FMSG_MB_OK|FMSG_LEFTALIGN, g_szTopicContextMenu, Items.data(), Items.size(), 0);
+}
+#else
+CPlugin::EDoMenu CPlugin::DoMenu(LPSHELLFOLDER pCurFolder, LPCITEMIDLIST* pPiids, LPCWSTR pFiles[], unsigned nFiles, unsigned nFolders, LPCWSTR szCommand/*={}*/, EAutoItem enAutoItem/*=AI_NONE*/)
+{
+  auto_sz strMnuTitle;
+  GetMenuTitle(pFiles[0], nFiles, nFolders, &strMnuTitle);
   IContextMenuPtr pCMenu1;
 
   if (FAILED(pCurFolder->GetUIObjectOf(NULL_HWND, nFolders+nFiles, pPiids, IID_IContextMenu, {}, reinterpret_cast<void**>(&pCMenu1))))
@@ -1421,3 +1756,4 @@ bool CPlugin::ShowFolder(LPSHELLFOLDER pParentFolder, LPCITEMIDLIST piid, int* p
   }
   return true;
 }
+#endif

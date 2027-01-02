@@ -2,7 +2,7 @@
 #define _FARMENU_H_
 
 #include <plugin.hpp>
-#include <guiddef.h>
+#include "emenu_platform.h"
 
 class CFarMenu
 {

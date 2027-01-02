@@ -2,7 +2,9 @@
 #define PERFTHREAD_HPP_319B828C_E001_4BB5_93EE_3A505C9A5ABF
 #pragma once
 
+#ifdef _WIN32
 #include <expected.hpp>
+#endif
 
 constexpr inline auto NCOUNTERS = 23;
 constexpr inline auto MAX_USERNAME_LENGTH = 128;
@@ -30,8 +32,8 @@ struct ProcessPerfData
 	DWORD       dwThreads{};
 	DWORD       dwCreatingPID{};
 	uint64_t    dwElapsedTime{};
-	LONGLONG    qwCounters[NCOUNTERS]{};
-	LONGLONG    qwResults[NCOUNTERS]{};
+	int64_t     qwCounters[NCOUNTERS]{};
+	int64_t     qwResults[NCOUNTERS]{};
 
 	std::wstring ProcessName;
 
@@ -45,6 +47,15 @@ struct ProcessPerfData
 	uint64_t    CreationTime{};
 	DWORD       dwGDIObjects{}, dwUSERObjects{};
 	int         Bitness{-1};
+
+#ifdef _WIN32
+	bool is_available(size_t) const { return true; }
+#else
+	uint64_t    StartId{}; // To tell apart processes with the same pid, see process_posix.hpp
+	unsigned    Available{}; // Bits. Some of the counters are not available without permissions.
+
+	bool is_available(size_t const Counter) const { return (Available & 1u << Counter) != 0; }
+#endif
 };
 
 struct PerfLib
@@ -58,6 +69,8 @@ struct PerfLib
 	DWORD dwCounterTitles[std::size(Counters)]{};
 	DWORD CounterTypes[std::size(Counters)]{};
 };
+
+#ifdef _WIN32
 
 struct IWbemServices;
 
@@ -151,6 +164,66 @@ private:
 	std::wstring m_Password;
 	std::function<void(WMIConnection const& WMI)> MTACallable;
 };
+
+#else
+
+// How to display a counter. These are not the values from winperf.h.
+enum: DWORD
+{
+	PERF_COUNTER_RAWCOUNT = 1,
+	PERF_COUNTER_LARGE_RAWCOUNT,
+	PERF_100NSEC_TIMER,
+	PERF_COUNTER_COUNTER,
+	PERF_COUNTER_BULK_COUNT,
+};
+
+class PerfThread
+{
+public:
+	explicit PerfThread(Plist* Owner);
+	~PerfThread();
+
+	PerfThread(const PerfThread&) = delete;
+	PerfThread& operator=(const PerfThread&) = delete;
+
+	void lock();
+	void unlock();
+
+	auto& ProcessData() { return m_ProcessesData; }
+	ProcessPerfData* GetProcessData(DWORD Pid);
+	const PerfLib* GetPerfLib() const { return &pf; }
+	void AsyncReread();
+	void SyncReread();
+	void SmartReread() { if (dwLastRefreshTicks > 1000) AsyncReread(); else SyncReread(); }
+	bool IsOK() const { return bOK; }
+	int GetDefaultBitness() const { return DefaultBitness; }
+
+private:
+	void ThreadProc();
+	bool RefreshImpl();
+	void Refresh();
+
+	Plist* m_Owner;
+	int DefaultBitness;
+	PerfLib pf;
+
+	// Windows mutexes are recursive too
+	std::recursive_mutex m_DataMutex;
+	std::unordered_map<DWORD, ProcessPerfData> m_ProcessesData;
+
+	std::atomic<bool> bOK{};
+	std::atomic<DWORD> dwLastRefreshTicks{};
+	std::chrono::steady_clock::time_point m_LastRefresh{};
+
+	std::mutex m_EventMutex;
+	std::condition_variable m_Event;
+	uint64_t m_Requested{}, m_Completed{};
+	bool m_Break{};
+
+	std::thread m_Thread;
+};
+
+#endif
 
 enum
 {

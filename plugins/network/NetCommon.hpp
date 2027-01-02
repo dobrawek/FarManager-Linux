@@ -18,6 +18,9 @@ extern struct Options
 	int RootDoublePoint;
 	int NavigateToDomains; // not configurable
 	int ScanNetwork;
+#ifndef _WIN32
+	string MountTable; // not configurable, a file to use instead of the mount table of the system
+#endif
 
 	static void Read();
 	static void Write();

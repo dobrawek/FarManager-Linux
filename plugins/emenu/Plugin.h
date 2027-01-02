@@ -2,8 +2,12 @@
 #define _PLUGIN_H_
 
 #include <plugin.hpp>
-#include <shlobj.h>
+#include "emenu_platform.h"
 #include "auto_sz.h"
+#ifndef _WIN32
+#include <deque>
+#include "emenu_posix.hpp"
+#endif
 
 #define PFX_RCLK L"rclk"
 #define PFX_RCLK_TXT L"rclk_txt"
@@ -16,9 +20,11 @@ class CPlugin : public PluginStartupInfo
   PluginPanelItem **SelectedItems;
   int SelectedItemsCount;
   CPlugin();
+  void FreeSelectedItems();
 
 public:
   explicit CPlugin(const struct PluginStartupInfo *Info);
+  ~CPlugin();
   void GetPluginInfo(PluginInfo *Info);
   HANDLE OpenPlugin(int nOpenFrom, INT_PTR nItem);
   enum EDoMenu
@@ -39,7 +45,9 @@ public:
   EDoMenu OpenPluginBkg(int nOpenFrom, INT_PTR nItem);
   int Configure();
   void ExitFAR();
+#ifdef _WIN32
   HINSTANCE m_hModule;
+#endif
 
 protected:
   LPCWSTR GetMsg(int nMsgId);
@@ -53,11 +61,19 @@ protected:
     AI_ITEM
   };
   EDoMenu MenuForPanelOrCmdLine(LPWSTR szCmdLine={}, EAutoItem enAutoItem=AI_NONE);
-  EDoMenu DoMenu(LPSHELLFOLDER pCurFolder, LPCITEMIDLIST* pPiids, LPCWSTR pFiles[], unsigned nFiles, unsigned nFolders, LPCWSTR szCommand={}, EAutoItem enAutoItem=AI_NONE);
+  void GetMenuTitle(LPCWSTR szFirstName, unsigned nFiles, unsigned nFolders, auto_sz* pstrTitle);
+#ifdef _WIN32
+  EDoMenu DoMenu(LPSHELLFOLDER pCurFolder,LPCITEMIDLIST* pPiids, LPCWSTR pFiles[], unsigned nFiles, unsigned nFolders, LPCWSTR szCommand={}, EAutoItem enAutoItem=AI_NONE);
   bool ShowGuiMenu(HMENU hMenu, LPCONTEXTMENU pMenu1, LPCONTEXTMENU2 pMenu2, LPCONTEXTMENU3 pMenu, int* pnCmd);
   bool ShowTextMenu(HMENU hMenu, LPCONTEXTMENU pPreferredMenu, LPCONTEXTMENU2 pMenu2, LPCONTEXTMENU3 pMenu3, int* pnCmd, LPCWSTR szTitle, LPSHELLFOLDER pCurFolder, LPCITEMIDLIST* ppiid, unsigned nPiidCnt);
   bool ShowFolder(LPSHELLFOLDER pParentFolder, LPCITEMIDLIST piid, int* pnCmd, LPCWSTR szTitle, LPDROPTARGET* ppDropTarget);
   static LRESULT CALLBACK WindowProc(HWND hwnd, UINT nMsg, WPARAM wParam, LPARAM lParam);
+#else
+  EDoMenu DoMenu(std::vector<std::string> const& Paths, unsigned nFiles, unsigned nFolders, LPCWSTR szTitleName, LPCWSTR szCommand={}, EAutoItem enAutoItem=AI_NONE);
+  std::vector<emenu_posix::item> GetMenuItems(std::vector<std::string> const& Paths);
+  bool ShowTextMenu(std::vector<emenu_posix::item> const& Items, int* pnCmd, LPCWSTR szTitle);
+  void ShowInformation(std::vector<std::string> const& Paths, LPCWSTR szTitle);
+#endif
   void Init();
   bool GetFilesFromParams(LPWSTR szCmdLine, LPCWSTR** ppFiles, unsigned* pnFiles, unsigned* pnFolders, auto_sz* pstrCurDir, bool bSkipFirst);
   bool GetFilesFromPanel(LPCWSTR** ppFiles, unsigned* pnFiles, unsigned* pnFolders, auto_sz* pstrCurDir);
@@ -67,7 +83,9 @@ protected:
   static intptr_t WINAPI CfgDlgProcStatic(HANDLE hDlg, intptr_t Msg, intptr_t Param1, void *Param2);
   void CfgDlgProc(HANDLE hDlg, intptr_t Msg, intptr_t Param1, void *Param2);
   enum EAdditionalStr {AS_NONE=0, AS_HELPTEXT=1, AS_VERB=2};
+#ifdef _WIN32
   bool GetAdditionalString(IContextMenu* pContextMenu, UINT nID, EAdditionalStr enAdditionalString, auto_sz* pstr);
+#endif
 protected:
   enum
   {
@@ -97,9 +115,33 @@ protected:
     LNG_ERR_DIFFERENT_FOLDERS,
     LNG_ERR_SHOW,
     LNG_ERR_INVOKE,
-    LNG_CLOSE
+    LNG_CLOSE,
+    // POSIX only: Windows itself provides the text there
+    LNG_OPEN,
+    LNG_REVEAL,
+    LNG_QUICK_LOOK,
+    LNG_COPY,
+    LNG_CUT,
+    LNG_COPY_PATH,
+    LNG_TRASH,
+    LNG_RENAME,
+    LNG_PROPERTIES,
+    LNG_INFORMATION,
+    LNG_UNMOUNT,
+    LNG_INFO_TYPE,
+    LNG_INFO_SIZE,
+    LNG_INFO_PERMISSIONS,
+    LNG_INFO_OWNER,
+    LNG_INFO_MODIFIED,
+    LNG_INFO_LINK,
+    LNG_TYPE_FILE,
+    LNG_TYPE_FOLDER,
+    LNG_TYPE_SYMLINK,
+    LNG_TYPE_SPECIAL
   };
+#ifdef _WIN32
   HWND NULL_HWND;
+#endif
   FarStandardFunctions m_fsf;
   LPCWSTR REG_WaitToContinue;
   LPCWSTR REG_UseGUI;
@@ -117,7 +159,16 @@ protected:
   EAdditionalStr m_enHelptext;
   int m_DifferentOnly;
   int m_GuiPos;
+#ifdef _WIN32
   LPSHELLFOLDER m_pDesktop;
+#else
+  emenu_posix::launcher m_Launcher;
+  // The names from the command line
+  std::deque<std::wstring> m_Names;
+  // The keys sent to Far act on the panel, so they are suitable only if the files come from there
+  bool m_bPanelSelection{};
+  bool m_bPanelCurrentItem{};
+#endif
   enum
   {
     MENUID_CANCELLED=0,
@@ -128,7 +179,9 @@ protected:
     MENUID_SENDTO_WIN98=MENUID_CMDOFFSET+27,
     MENUID_SENDTO_WINME=MENUID_CMDOFFSET+28,
   };
+#ifdef _WIN32
   bool m_bWin2K;
+#endif
   LPCWSTR m_PluginMenuString;
   LPCWSTR m_PluginConfigString;
   int m_nShowMessId;
