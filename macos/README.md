@@ -7,6 +7,10 @@ languages, help files and Plugins in `mac-build/`. The app wrapper targets
 macOS 13+, but the bundled Far executable can require a newer system. The
 current CI artifact targets macOS 26.
 
+Build Far and the plugins first as described in
+[the macOS build instructions](../far/README.macos.md). The plugin build needs
+the Homebrew libarchive headers and `LUA_DIR`.
+
 SwiftTerm must already be cloned at `mac-build/vendor/SwiftTerm`, version 1.99.8,
 commit `4f6daccd1c63da27deac354d112472d3299627a1`. The package uses a local path,
 not a remote SwiftTerm dependency. SwiftPM still resolves SwiftTerm's transitive
@@ -99,6 +103,9 @@ to other Macs.
 
 For the `FarManager-macos-arm64` CI artifact, `package.py` copies that app, adds
 ICU and the licenses, signs the copy ad hoc and verifies the extracted ZIP.
+The Lua license comes from `plugins/build-mac.py`. Libarchive is not bundled.
+ArcLite must link to the library supplied with macOS, and the package check
+rejects any other copy.
 The result does not need Homebrew and is not notarized. Its minimum macOS
 version in `Info.plist` is the highest one required by any bundled Mach-O file,
 currently macOS 26. Run this command after `build.sh` to make a package locally.

@@ -2,7 +2,7 @@
 # The list of plugins comes from the original makefile_all_gcc, makefile_gcc_linux builds each of them.
 # It also checks the command line variables: they are inherited.
 
-# Everything, fails until all the plugins are ported
+# Everything
 .PHONY: native
 native:
 
@@ -15,13 +15,19 @@ endif
 # Extend the list when more plugins are ported, never remove anything from it.
 override READY := \
 	align \
+	arclite \
 	autowrap \
 	brackets \
 	compare \
 	drawline \
 	editcase \
+	emenu \
+	farcmds \
 	filecase \
 	hlfviewer \
+	luamacro \
+	network \
+	proclist \
 	samefolder \
 	tmppanel \
 
@@ -44,6 +50,14 @@ endif
 endif
 
 override PLUGIN_ARGS := --no-print-directory -f ../makefile_gcc_linux
+
+# The Lua sources for luamacro, see prepare-lua.py. A relative path is relative to this directory, not to the plugin.
+ifneq (,$(LUA_DIR))
+ifneq (1,$(words $(LUA_DIR)))
+$(error LUA_DIR="$(LUA_DIR)": spaces are not supported)
+endif
+override PLUGIN_ARGS += LUA_DIR="$(abspath $(LUA_DIR))"
+endif
 
 native: $(addprefix native_,$(ALLDIRS))
 

@@ -18,10 +18,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "mac-build"
-PLUGINS = ("align", "autowrap", "brackets", "compare", "drawline", "editcase",
-           "farcmds", "filecase", "hlfviewer", "samefolder", "tmppanel")
+PLUGINS = ("align", "arclite", "autowrap", "brackets", "compare", "drawline", "editcase", "emenu",
+           "farcmds", "filecase", "hlfviewer", "luamacro", "network", "proclist", "samefolder", "tmppanel")
 RESOURCES = ("*.lng", "*.hlf", "*.lua", "*.farconfig", "changelog")
-LICENSES = ("FarManager.txt", "ICU.txt", "SwiftTerm.txt")
+LICENSES = ("FarManager.txt", "ICU.txt", "Lua.txt", "SwiftTerm.txt")
 # Anything else would also need its license here, so it is an error
 BUNDLED = re.compile(r"libicu(data|i18n|uc)\.\d+\.dylib")
 SYSTEM = ("/usr/lib/", "/System/Library/")
@@ -141,7 +141,9 @@ def add_licenses(app, libraries):
     keg = next(iter(libraries.values())).parent.parent
     icu = [path for path in [keg / "LICENSE", *sorted(keg.glob("share/icu/*/LICENSE"))] if path.is_file()]
     check(icu, f"Cannot find the ICU license in {keg}")
-    sources = dict(zip(LICENSES, (ROOT / "LICENSE", icu[0], BUILD / "vendor/SwiftTerm/LICENSE")))
+    lua = BUILD / "licenses/Lua.txt"
+    check(lua.is_file(), "No Lua license, run plugins/build-mac.py first")
+    sources = dict(zip(LICENSES, (ROOT / "LICENSE", icu[0], lua, BUILD / "vendor/SwiftTerm/LICENSE")))
     sources.update(dependency_licenses())
     for name, source in sources.items():
         shutil.copyfile(source, directory / name)
@@ -190,6 +192,10 @@ def verify(app):
         for pattern in RESOURCES:
             for path in source.glob(pattern):
                 expected[path] = far / "Plugins" / name / path.name
+        # Whatever else build-mac.py has put there. The libraries are patched and signed, so they differ.
+        for path in (BUILD / "Plugins" / name).iterdir():
+            if path.suffix != ".so":
+                expected[path] = far / "Plugins" / name / path.name
     for source, path in expected.items():
         check(path.is_file() and path.read_bytes() == source.read_bytes(), f"{path} is missing or differs")
     actual = set((far / "Plugins").rglob("*.so"))
@@ -206,6 +212,9 @@ def verify(app):
                 source = macho.resolve(name)
                 check(name.startswith("@") and source and inside(source, app),
                       f"{path}: external dependency {name}")
+        # The headers come from Homebrew, the library must not
+        if path.name == "arclite.so":
+            check("/usr/lib/libarchive.2.dylib" in macho.dependencies, f"{path}: the system libarchive is not linked")
         for rpath in macho.rpaths:
             check(rpath.startswith("@") or (rpath + "/").startswith(SYSTEM), f"{path}: external rpath {rpath}")
         print("OK", path.relative_to(app), flush=True)

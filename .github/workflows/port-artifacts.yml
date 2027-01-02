@@ -208,7 +208,9 @@ jobs:
 
     env:
       PACKAGE: FarManager-linux-${{ matrix.arch }}
-      PLUGINS: align autowrap brackets compare drawline editcase filecase hlfviewer samefolder tmppanel
+      PLUGINS: >-
+        align arclite autowrap brackets compare drawline editcase emenu farcmds
+        filecase hlfviewer luamacro network proclist samefolder tmppanel
 
     steps:
       - name: Checkout source
@@ -220,8 +222,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            binutils g++ gawk gcc m4 make pkg-config python3 xauth xvfb \
-            libelf-dev libgtk-3-dev libicu-dev libsystemd-dev libx11-dev
+            binutils curl g++ gawk gcc m4 make pkg-config python3 xauth xvfb \
+            libarchive-dev libelf-dev libgtk-3-dev libicu-dev libsystemd-dev libx11-dev
+
+      - name: Prepare Lua
+        run: |
+          dir=$(python3 plugins/prepare-lua.py "$RUNNER_TEMP/lua")
+          echo "LUA_DIR=$dir" >> "$GITHUB_ENV"
 
       - name: Build Far and plugins
         working-directory: far
@@ -238,6 +245,8 @@ jobs:
           cp -R "far/Release.$DIRBIT.linux.notests.gcc/." "$out/"
           rm -rf "$out/obj" "$out/Include"
           cp LICENSE "$out/"
+          mkdir "$out/Licenses"
+          cp "$LUA_DIR/../COPYRIGHT" "$out/Licenses/Lua.txt"
 
       - name: Validate package
         env:
@@ -247,6 +256,7 @@ jobs:
 
           test -x "$out/Far" || { echo "::error::Far is missing"; exit 1; }
           test -s "$out/LICENSE"
+          test -s "$out/Licenses/Lua.txt"
           for i in $LANGUAGES; do
             test -s "$out/Far$i.lng" || { echo "::error::Far$i.lng is missing"; exit 1; }
           done
@@ -256,7 +266,9 @@ jobs:
           done
 
           # Every plugin: the library and all its language, help and script files
+          count=0
           for dir in $PLUGINS; do
+            count=$((count + 1))
             name=$(sed -n 's/^NAME *= *//p' "plugins/$dir/makefile_gcc")
             test -s "$out/Plugins/$name/$name.so" || { echo "::error::$name.so is missing"; exit 1; }
             for i in "plugins/$dir"/*.lng "plugins/$dir"/*.hlf "plugins/$dir"/*.lua "plugins/$dir"/*.farconfig "plugins/$dir/changelog"; do
@@ -266,7 +278,8 @@ jobs:
           done
 
           mapfile -t libraries < <(find "$out/Plugins" -type f -name '*.so' | sort)
-          test "${#libraries[@]}" -eq 10 || { echo "::error::${#libraries[@]} plugins instead of 10"; exit 1; }
+          test "$count" -eq 16
+          test "${#libraries[@]}" -eq "$count" || { echo "::error::${#libraries[@]} plugins instead of $count"; exit 1; }
 
           for i in "$out/Far" "${libraries[@]}"; do
             header=$(LC_ALL=C readelf -h "$i")
@@ -332,7 +345,9 @@ jobs:
 
       - name: Install dependencies
         run: |
-          brew install gawk icu4c
+          # Only the headers of libarchive are used: the SDK has the library without them
+          brew install gawk icu4c libarchive
+          test -e /opt/homebrew/opt/libarchive/include/archive_entry.h
           # The build script looks for ICU there
           if [ ! -e /opt/homebrew/opt/icu4c/include/unicode ]; then
             prefix=$(brew --prefix icu4c)
@@ -351,6 +366,11 @@ jobs:
           for i in $LANGUAGES; do
             test -s "mac-build/Far$i.lng" || { echo "::error::Far$i.lng is missing"; exit 1; }
           done
+
+      - name: Prepare Lua
+        run: |
+          dir=$(python3 plugins/prepare-lua.py "$RUNNER_TEMP/lua")
+          echo "LUA_DIR=$dir" >> "$GITHUB_ENV"
 
       - name: Build and test plugins
         run: python3 plugins/build-mac.py

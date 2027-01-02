@@ -148,12 +148,27 @@ far: $(EXEFULLNAME) $(FAR_HELP) plugins
 	@[ -f "$(EXEDIR)FarEng.lng" ] || { echo "$(EXEDIR)FarEng.lng is not found, run \"clean\" and try again"; exit 1; }
 	@echo "$(EXEFULLNAME) is ready"
 
+# The Lua sources for luamacro, see ../plugins/prepare-lua.py. A relative path is relative to this directory.
+ifneq (,$(LUA_DIR))
+ifneq (1,$(words $(LUA_DIR)))
+$(error LUA_DIR="$(LUA_DIR)": spaces are not supported)
+endif
+PLUGINS_LUA_DIR := LUA_DIR="$(abspath $(LUA_DIR))"
+endif
+
+# Everything that builds the plugins: report it now, not after the whole Far is compiled
+ifneq (,$(filter far plugins test test_plugins $(if $(filter 1,$(ENABLE_TESTS)),check),$(MAKECMDGOALS)))
+ifeq (,$(and $(LUA_DIR),$(wildcard $(LUA_DIR)/lapi.c)))
+$(error LUA_DIR="$(LUA_DIR)" is not the "src" directory of Lua 5.1.5, luamacro needs it. Run: export LUA_DIR="$$(python3 $(abspath ../plugins/prepare-lua.py))")
+endif
+endif
+
 # The ported plugins next to the program, where it looks for them.
 # See test_plugins about MAKEFLAGS.
 .PHONY: plugins
 plugins:
 	@MAKEFLAGS="$${MAKEFLAGS%%-- *}" $(MAKE) --no-print-directory -C ../plugins -f makefile_all_gcc_linux install \
-		INSTALL_DIR="$(abspath $(EXEDIR))/Plugins" CC="$(CC)" CXX="$(CXX)" $(if $(DEBUG),DEBUG="$(DEBUG)")
+		INSTALL_DIR="$(abspath $(EXEDIR))/Plugins" CC="$(CC)" CXX="$(CXX)" $(if $(DEBUG),DEBUG="$(DEBUG)") $(PLUGINS_LUA_DIR)
 
 # The original entry point
 .PHONY: main
@@ -450,7 +465,7 @@ $(TEST_RUNNER): $(TEST_OBJS)
 # Only the flags of make are passed: our command line variables do not apply there, and the unknown ones are errors.
 .PHONY: test_plugins
 test_plugins:
-	@MAKEFLAGS="$${MAKEFLAGS%%-- *}" $(MAKE) --no-print-directory -C ../plugins -f makefile_all_gcc_linux check CC="$(CC)" CXX="$(CXX)"
+	@MAKEFLAGS="$${MAKEFLAGS%%-- *}" $(MAKE) --no-print-directory -C ../plugins -f makefile_all_gcc_linux check CC="$(CC)" CXX="$(CXX)" $(PLUGINS_LUA_DIR)
 
 # All the temporary files stay in the output directory
 .PHONY: test

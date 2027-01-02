@@ -8,21 +8,25 @@ and links them into the original Far. It runs, but not everything from Windows i
 Build and run, from the root of the repository:
 
 ```sh
+LUA_DIR=$(python3 plugins/prepare-lua.py)
+export LUA_DIR
 make -C far -f makefile_gcc_linux ENABLE_TESTS=0 -j8 far
 far/Release.64.linux.notests.gcc/Far
 ```
 
-- The directory also gets the language files, the help and the 10 ported plugins (`Plugins/<name>`). Far looks for them next to itself, so move the directory as a whole.
+- `prepare-lua.py` downloads the original Lua 5.1.5 with `curl`, verifies its SHA-256 and builds an interpreter with `cc`. The result is kept in `~/.cache/farmanager` or under `XDG_CACHE_HOME`, so later runs do not download it again. With `--archive` it uses a file you have already downloaded.
+- `LUA_DIR` must be set for every target that builds the plugins. Its path cannot contain spaces. The makefiles never download anything.
+- The output directory also gets the language files, the help and the ported plugins (`Plugins/<name>`). Far looks for them next to itself, so move the directory as a whole.
 - SQLite is the bundled original, linked into `Far`. The other libraries are taken from the system.
 - 10 Windows-only units are not linked, see `WINDOWS_ONLY_SRCS`. Any other missing function is a linker error.
 - `DEBUG=1` makes a debug build in `Debug.64.linux.notests.gcc`.
 - On ARM64 the directories have `ARM64` instead of `64` in their names, e.g. `Release.ARM64.linux.notests.gcc`.
 
 The GitHub Actions workflow [`port-artifacts.yml`](../.github/workflows/port-artifacts.yml) builds four packages:
-- `FarManager-linux-x64` and `FarManager-linux-arm64` (`.tar.gz`): built on Ubuntu 26.04, with the 10 ported plugins. Uploaded only if `Far -h` and `check` succeed. They use the system libraries, so they can fail to start on other distributions.
+- `FarManager-linux-x64` and `FarManager-linux-arm64` (`.tar.gz`): built on Ubuntu 26.04, with the ported plugins and the Lua license. Uploaded only if `Far -h` and `check` succeed. They use the system libraries, so they can fail to start on other distributions.
 - `FarManager-windows-x64` and `FarManager-windows-arm64` (`.zip`): built with LLVM-MinGW, with all 16 plugins. Only the contents and the architecture are checked, Far is not run.
 
-Requirements: x86_64 or ARM64 (AArch64) Linux, glibc with `statx`, `renameat2` and `fchmodat` without following links, mounted `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config, libsystemd, libelf (elfutils), ICU (icu-i18n), GTK 3 with X11 support and libX11 1.7+ with their development files (e.g. `libsystemd-dev`, `libelf-dev`, `libicu-dev`, `libgtk-3-dev`, `libx11-dev`). The tests also need `xvfb-run` (e.g. `xvfb`, `xauth`), but not a graphical session.
+Requirements: x86_64 or ARM64 (AArch64) Linux, glibc with `statx`, `renameat2` and `fchmodat` without following links, mounted `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, curl, binutils, pkg-config, libsystemd, libelf (elfutils), libarchive, ICU (icu-i18n), GTK 3 with X11 support and libX11 1.7+ with their development files (e.g. `libsystemd-dev`, `libelf-dev`, `libarchive-dev`, `libicu-dev`, `libgtk-3-dev`, `libx11-dev`). The tests also need `xvfb-run` (e.g. `xvfb`, `xauth`), but not a graphical session.
 
 Tested locally only on x86_64 with glibc 2.43 and GCC 15.2.0. ARM64 support is experimental and has not been tested interactively. The minimum glibc version is not known, other C libraries have not been tested.
 
@@ -39,8 +43,8 @@ Tested in the running Far, in an isolated VTE terminal:
 The key bar follows Ctrl, Alt and Shift only in terminals that report their press and release through the kitty keyboard protocol. Not every VTE-based terminal does, and the Linux virtual console does not. This was tested with injected key sequences.
 
 Main limitations:
-- 10 of 16 plugins are ported. Archives (`arclite`), `luamacro`, `network`, `proclist`, `farcmds` and `emenu` are not available.
-- Far does not mount, unmount or eject anything.
+- The native `arclite`, `luamacro`, `network`, `proclist`, `farcmds` and `emenu` do not offer everything the Windows versions do. See the plugin notes below.
+- Far itself does not mount, unmount or eject anything. The `network` and `emenu` plugins can ask the system to unmount.
 - Printing through `lp` has not been tested.
 - There are no Windows access control lists (DACL), NTFS compression, encryption or streams, no elevation and no registry.
 - Anything not listed as tested here or below can have bugs.
@@ -269,35 +273,47 @@ User interface and settings on Linux:
   - There are no `Panel.Info.InfoComputerNameFormat` and `InfoUserNameFormat`: these are Windows name formats.
 - The global settings (`GetFarIniString`, `GetFarIniInt`) are in `<path of the executable>.ini`, see `Far.exe.example.ini`. Names ignore the case, the first section and the first key win, `;` starts a comment only at the beginning of a line. The file is UTF-8, or UTF-16LE with the BOM. If it cannot be read, the defaults are used silently. The reader (`os::GetPrivateProfileString`, `os::GetPrivateProfileInt`) is tested.
 
-Plugins on Linux. Run in the `plugins` directory:
+Plugins on Linux. Set `LUA_DIR` as shown at the beginning, then run in the `plugins` directory:
 
 | Command | Action |
 | --- | --- |
 | `make -f makefile_all_gcc_linux -j8 check` | Build the plugins that are already ported and verify that each `.so` exports the same functions as the DLL, loads with all the symbols resolved and returns the right metadata from `GetGlobalInfoW`. Then run `posix_test.cpp` of the plugin, if any. Must succeed. |
-| `make -f makefile_all_gcc_linux status` | Rebuild all the plugins from `makefile_all_gcc`, print the first error of each failed one. Fails until all of them are ported. |
+| `make -f makefile_all_gcc_linux status` | Rebuild all the plugins from `makefile_all_gcc`, print the first error of each failed one. Fails if any of them fails. |
 | `make -f makefile_all_gcc_linux clean` | Remove the files made by this build. Anything else in the output directories is kept. |
 
 - The names, sources, `.def` files and docs come from the original `makefile_gcc` of each plugin. One plugin: `make -C align -f ../makefile_gcc_linux`. The output goes to `<plugin>/Release.64.linux.gcc`.
-- Built, 10 of 16: `align`, `autowrap`, `brackets`, `compare`, `drawline`, `editcase`, `filecase`, `hlfviewer`, `samefolder`, `tmppanel`. `compare`, `filecase`, `hlfviewer` and `tmppanel` are tested on real files through their exported functions, but with a test host (`common/posix/plugin_test_host.hpp`). For the rest nothing beyond loading and the metadata has been tested. In the running Far only opening the `compare` dialog has been tested.
+- The build covers all the plugins from `makefile_all_gcc`. `compare`, `emenu`, `farcmds`, `filecase`, `hlfviewer`, `luamacro`, `network`, `proclist` and `tmppanel` have functional tests that call their exported functions, but with a test host (`common/posix/plugin_test_host.hpp`). `align`, `autowrap`, `brackets`, `drawline`, `editcase` and `samefolder` are checked only for loading and the metadata. `arclite` does not have functional tests of this kind yet. The running Far has been used to open the `compare` dialog, to run a Lua macro with F9 on x64, and to open a ZIP with `arclite`, extract from it with F5, create a ZIP and add a file to it. The CRC and contents of the files in the new ZIP were checked independently. Other plugin operations have not been tested in the running Far.
 - `compare` treats names as case-sensitive. Content comparison reads symbolic link targets literally and skips recursion through links. Devices and pipes produce an open error. If panel names change order, the plugin skips selection. It leaves the terminal title unchanged.
 - On Linux, `AdvControl(ACTL_CHECKESCAPE)` calls Far’s `CheckForEscSilent()`. It checks one input event and reports Esc, Break or shutdown. The plugin test simulates the host response. Interrupting an operation with Esc has not been tested in the running Far.
 - `plugapi.cpp` compiles on Linux. `os::fs::create_file` ignores Windows sharing flags. Linux currently omits logging of regular expression errors in `RegExpControl`.
 - `filecase`: nothing is ever overwritten. If the new name already exists, or the file system does not support `RENAME_NOREPLACE`, the item silently keeps its name. This most likely includes any change of case on case-insensitive file systems, e.g. FAT (not tested). Links are renamed, but not followed. `\` and the dot at the end are parts of the name.
 - `hlfviewer`: `%NAME%` in the command line is case-sensitive. The temporary file for unsaved text is UTF-8 and readable only by the user.
 - `tmppanel`: lists use UTF-8 or UTF-16 with a byte order mark. Without a mark the bytes are interpreted as native file names, including invalid UTF-8. Saving uses UTF-8 or UTF-16LE with a mark. A list cannot represent a name containing CR or LF. The `<` command runs through `/bin/sh` and captures standard output and errors. Opening a file from a menu requires `xdg-open`.
-- The output directory is fixed. Accepted command line variables: `CC`, `CXX`, `GCC_PREFIX`, `DEBUG`, `USERC`, `USERCPP`, `INSTALL_DIR` (an absolute path, only for the `install` target). All others are errors, as well as `-e`, `-i` and `-t`.
-- Not ported, 6 of 16: `arclite`, `emenu`, `farcmds`, `luamacro`, `network`, `proclist`.
+- `emenu` shows a text menu of its own commands and runs desktop tools without a shell. Opening uses `xdg-open` or `gio`. Trash and unmounting use `gio`. Showing a file or its properties uses the file manager through `gdbus` or `dbus-send`. Copying and cutting files require `wl-copy` or `xclip`, and cutting is unavailable in KDE. A command is disabled if its tool is not found. The GUI menu, pasting files, "Open with", "Send to" and commands of other applications are unavailable. Files inside plugin panels are not supported.
+- `network` lists network file systems from the local mount table, grouped by server. It opens their mount points, keeps favorites and unmounts shares if the system allows it. It does not scan the network, connect, mount, or ask for and store passwords. Drive mapping and printers are unavailable.
+- `proclist` reads local processes from `/proc`. F8 sends `SIGKILL`, and Shift+F1 and Shift+F2 change the nice value. Both are subject to the permissions of the current user. Only the names of environment variables are shown. Common forms of passwords and tokens in command lines are masked, but this cannot recognize all of them. Remote computers, window titles, switching to a window and some performance counters are unavailable.
+- `farcmds` uses the native backend described in [its help](../plugins/farcmds/FARCmdsEng.hlf). Commands whose output is captured run through `/bin/sh -c` synchronously and without input. Console replay, live echo, interactive commands, Windows console aliases and `.lnk` shortcuts are unavailable.
+- `arclite` uses the system libarchive instead of `7z.dll`. The formats and options depend on the installed version and differ from Windows. Windows 7-Zip libraries cannot be loaded, self-extracting Windows archives cannot be created and file names inside archives cannot be encrypted. An update writes a new archive. If something cannot be copied without loss, such as encrypted items or ZIP comments, the update is refused and the old archive stays intact. The commands below create a ZIP, add a second file and open the archive in the panel, where F5 extracts the selected files.
+
+  ```text
+  arc:c -t:zip out.zip first.txt
+  arc:u out.zip second.txt
+  arc:out.zip
+  ```
+
+- `luamacro` is the original LuaMacro adapted to POSIX. It includes its LuaFar and the original Lua 5.1.5 in one library. Its load and functional tests have passed on x64 and ARM64. For a quick check, type `lua:far.Message("OK")` in Far's command line and press Enter. A message box with `OK` should appear. LuaJIT and its `ffi` library are unavailable. So are `win.ShellExecute`, `win.GetRegKey`, `win.SetRegKey` and `win.GetConsoleScreenBufferInfo`. Macros that rely on Windows paths, programs or DLLs need changes. Binary Lua modules are not supported, even as native `.so` files, because the plugin does not export the Lua C API.
+- The output directory is fixed. Accepted command line variables: `CC`, `CXX`, `GCC_PREFIX`, `DEBUG`, `USERC`, `USERCPP`, `INSTALL_DIR` (an absolute path, only for the `install` target), `LUA_DIR`. All others are errors, as well as `-e`, `-i` and `-t`.
 - `plugins/common/posix/windows.h` has only the types and string functions used by the ported plugins. The no stubs rule applies there too. Comparison is ordinal, not linguistic.
 - File names must be converted with `plugins/common/posix/native_name.hpp`: the rules are the same as in `os::fs`, including the names that are not UTF-8.
 - Link with `-z defs`: an API that is not ported is a build error.
 
 Plugin loader (`plclass`, `os::rtdl`) on Linux:
-- This is the original `native_plugin_factory`. The tests cover what it calls: on the 10 plugins above they find the exports, load the original `native_plugin_module`, look up the functions, call `GetGlobalInfoW` and unload it. What follows, from `SetStartupInfoW` on, has been tested in the running Far only by opening the `compare` dialog.
+- This is the original `native_plugin_factory`. The tests cover what it calls: on the ported plugins they find the exports, load the original `native_plugin_module`, look up the functions, call `GetGlobalInfoW` and unload it. What follows, from `SetStartupInfoW` on, has been tested in the running Far only with the plugin operations listed above.
 - Linux does not load OEM plugins from Far 1.x. The `-u` option for their registry settings is available only on Windows.
 - A plugin is a `*.so` file (the case matters) that exports `GetGlobalInfoW`. As in Windows, the search only reads the file (`os::rtdl::find_export`, libelf): nothing is loaded or executed. Executables, libraries for other architectures, libraries without section headers, pipes and devices are not plugins. The reason is in the log.
 - Modules are loaded with `RTLD_NOW | RTLD_LOCAL`: a missing dependency or symbol is an error with the text from `dlerror`. The directory of the plugin is not searched for its dependencies, use `RUNPATH` with `$ORIGIN`.
 - Only the functions of the module itself are its exports, not those of its dependencies.
-- `dlclose` does not guarantee that the library is unloaded, e.g. if it has `STB_GNU_UNIQUE` symbols. The 10 plugins are unloaded.
+- `dlclose` does not guarantee that the library is unloaded, e.g. if it has `STB_GNU_UNIQUE` symbols. The tests check that the ported plugins are unloaded.
 - C++ exceptions from plugins are handled as in Windows. There is no SEH: a crash in a plugin is a crash of Far.
 
 Exceptions and crashes (`exception_handler`) on Linux:

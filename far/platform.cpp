@@ -2484,17 +2484,25 @@ static bool is_loaded(string_view const FileName)
 static constexpr struct
 {
 	string_view FileName, Title;
+	// LuaMacro exports it on purpose, see luaplug.c
+	bool HasMinFarVersion{};
 }
 TestPlugins[]
 {
 	{ L"../plugins/align/" TEST_PLUGIN_DIR L"Align.so"sv,           L"Align"sv },
+	{ L"../plugins/arclite/" TEST_PLUGIN_DIR L"arclite.so"sv,       L"ArcLite"sv },
 	{ L"../plugins/autowrap/" TEST_PLUGIN_DIR L"AutoWrap.so"sv,     L"AutoWrap"sv },
 	{ L"../plugins/brackets/" TEST_PLUGIN_DIR L"Brackets.so"sv,     L"Brackets"sv },
 	{ L"../plugins/compare/" TEST_PLUGIN_DIR L"Compare.so"sv,       L"Compare"sv },
 	{ L"../plugins/drawline/" TEST_PLUGIN_DIR L"DrawLine.so"sv,     L"DrawLine"sv },
 	{ L"../plugins/editcase/" TEST_PLUGIN_DIR L"EditCase.so"sv,     L"EditCase"sv },
+	{ L"../plugins/emenu/" TEST_PLUGIN_DIR L"EMenu.so"sv,           L"EMenu"sv },
+	{ L"../plugins/farcmds/" TEST_PLUGIN_DIR L"FARCmds.so"sv,       L"FARCmds"sv },
 	{ L"../plugins/filecase/" TEST_PLUGIN_DIR L"FileCase.so"sv,     L"FileCase"sv },
 	{ L"../plugins/hlfviewer/" TEST_PLUGIN_DIR L"HlfViewer.so"sv,   L"HlfViewer"sv },
+	{ L"../plugins/luamacro/" TEST_PLUGIN_DIR L"luamacro.so"sv,     L"LuaMacro"sv, true },
+	{ L"../plugins/network/" TEST_PLUGIN_DIR L"Network.so"sv,       L"Network"sv },
+	{ L"../plugins/proclist/" TEST_PLUGIN_DIR L"Proclist.so"sv,     L"ProcList"sv },
 	{ L"../plugins/samefolder/" TEST_PLUGIN_DIR L"SameFolder.so"sv, L"SameFolder"sv },
 	{ L"../plugins/tmppanel/" TEST_PLUGIN_DIR L"TmpPanel.so"sv,     L"TmpPanel"sv },
 };
@@ -2537,7 +2545,7 @@ TEST_CASE("platform.rtdl.posix.plugins")
 			}
 
 			REQUIRE(Module.GetProcAddress<plugin_factory::function_address>("SetStartupInfoW"));
-			REQUIRE(!Module.GetProcAddress<plugin_factory::function_address>("GetMinFarVersionW"));
+			REQUIRE((Module.GetProcAddress<plugin_factory::function_address>("GetMinFarVersionW") != nullptr) == i.HasMinFarVersion);
 			// Imported, not exported
 			REQUIRE(!Module.GetProcAddress<plugin_factory::function_address>("malloc"));
 
@@ -2546,6 +2554,8 @@ TEST_CASE("platform.rtdl.posix.plugins")
 			GlobalInfo Info{ sizeof(Info) };
 			GetInfo(&Info);
 			REQUIRE(Info.StructSize == sizeof(Info));
+			// LuaMacro leaves it empty if it cannot run _globalinfo.lua
+			REQUIRE(Info.Title);
 			REQUIRE(Info.Title == i.Title);
 			REQUIRE(*Info.Description);
 			REQUIRE(*Info.Author);

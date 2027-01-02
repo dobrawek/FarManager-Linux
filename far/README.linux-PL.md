@@ -8,21 +8,25 @@ i linkuje z nich oryginalnego Fara. Far działa, ale nie wszystko, co jest w Win
 Budowanie i uruchamianie, z głównego katalogu repozytorium:
 
 ```sh
+LUA_DIR=$(python3 plugins/prepare-lua.py)
+export LUA_DIR
 make -C far -f makefile_gcc_linux ENABLE_TESTS=0 -j8 far
 far/Release.64.linux.notests.gcc/Far
 ```
 
-- Do tego katalogu trafiają też pliki językowe, pomoc i 10 przeniesionych wtyczek (`Plugins/<nazwa>`). Far szuka ich obok siebie, więc katalog należy przenosić w całości.
+- `prepare-lua.py` pobiera oryginalne Lua 5.1.5 za pomocą `curl`, sprawdza SHA-256 i buduje interpreter poleceniem `cc`. Wynik pozostaje w `~/.cache/farmanager` lub w katalogu z `XDG_CACHE_HOME`, więc kolejne uruchomienia nie pobierają go ponownie. Opcja `--archive` pozwala użyć wcześniej pobranego pliku.
+- Zmienna `LUA_DIR` musi być ustawiona dla każdego celu, który buduje wtyczki. Jej ścieżka nie może zawierać spacji. Same pliki makefile niczego nie pobierają.
+- Do katalogu wynikowego trafiają też pliki językowe, pomoc i przeniesione wtyczki (`Plugins/<nazwa>`). Far szuka ich obok siebie, więc katalog należy przenosić w całości.
 - SQLite to dołączona oryginalna wersja, wlinkowana w `Far`. Pozostałe biblioteki pochodzą z systemu.
 - 10 plików przeznaczonych tylko dla Windows nie jest linkowanych, zob. `WINDOWS_ONLY_SRCS`. Każda inna brakująca funkcja to błąd linkera.
 - `DEBUG=1` tworzy wersję debug w `Debug.64.linux.notests.gcc`.
 - Na ARM64 nazwy katalogów zawierają `ARM64` zamiast `64`, np. `Release.ARM64.linux.notests.gcc`.
 
 Workflow GitHub Actions [`port-artifacts.yml`](../.github/workflows/port-artifacts.yml) buduje cztery pakiety:
-- `FarManager-linux-x64` i `FarManager-linux-arm64` (`.tar.gz`): budowane na Ubuntu 26.04, z 10 przeniesionymi wtyczkami. Publikowane tylko wtedy, gdy powiodą się `Far -h` i `check`. Korzystają z bibliotek systemowych, więc w innych dystrybucjach mogą się nie uruchomić.
+- `FarManager-linux-x64` i `FarManager-linux-arm64` (`.tar.gz`): budowane na Ubuntu 26.04, z przeniesionymi wtyczkami i licencją Lua. Publikowane tylko wtedy, gdy powiodą się `Far -h` i `check`. Korzystają z bibliotek systemowych, więc w innych dystrybucjach mogą się nie uruchomić.
 - `FarManager-windows-x64` i `FarManager-windows-arm64` (`.zip`): budowane przez LLVM-MinGW, ze wszystkimi 16 wtyczkami. Sprawdzana jest tylko zawartość i architektura, Far nie jest uruchamiany.
 
-Wymagania: Linux x86_64 lub ARM64 (AArch64), glibc z `statx`, `renameat2` i `fchmodat` bez podążania za dowiązaniami, zamontowany `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, binutils, pkg-config, libsystemd, libelf (elfutils), ICU (icu-i18n), GTK 3 z obsługą X11 i libX11 1.7+ z plikami deweloperskimi (np. `libsystemd-dev`, `libelf-dev`, `libicu-dev`, `libgtk-3-dev`, `libx11-dev`). Testy wymagają też `xvfb-run` (np. `xvfb`, `xauth`), ale nie sesji graficznej.
+Wymagania: Linux x86_64 lub ARM64 (AArch64), glibc z `statx`, `renameat2` i `fchmodat` bez podążania za dowiązaniami, zamontowany `/proc`, GCC 14+, GNU make 4+, m4, gawk, python3, curl, binutils, pkg-config, libsystemd, libelf (elfutils), libarchive, ICU (icu-i18n), GTK 3 z obsługą X11 i libX11 1.7+ z plikami deweloperskimi (np. `libsystemd-dev`, `libelf-dev`, `libarchive-dev`, `libicu-dev`, `libgtk-3-dev`, `libx11-dev`). Testy wymagają też `xvfb-run` (np. `xvfb`, `xauth`), ale nie sesji graficznej.
 
 Lokalnie testowano tylko na x86_64 z glibc 2.43 i GCC 15.2.0. Obsługa ARM64 jest eksperymentalna i nie była testowana interaktywnie. Minimalna wersja glibc nie jest znana, inne biblioteki C nie były testowane.
 
@@ -39,8 +43,8 @@ Przetestowane w działającym Farze, w izolowanym terminalu VTE:
 Pasek klawiszy reaguje na Ctrl, Alt i Shift tylko w terminalach, które zgłaszają ich naciśnięcie i zwolnienie przez protokół klawiatury kitty. Nie robi tego każdy terminal oparty na VTE ani konsola wirtualna Linuksa. Sprawdzono to, wstrzykując sekwencje klawiszy.
 
 Najważniejsze ograniczenia:
-- Przeniesiono 10 z 16 wtyczek. Niedostępne są archiwa (`arclite`), `luamacro`, `network`, `proclist`, `farcmds` i `emenu`.
-- Far niczego nie montuje, nie odmontowuje ani nie wysuwa.
+- Natywne wersje `arclite`, `luamacro`, `network`, `proclist`, `farcmds` i `emenu` nie oferują wszystkiego, co wersje dla Windows. Szczegóły są niżej, w części o wtyczkach.
+- Sam Far niczego nie montuje, nie odmontowuje ani nie wysuwa. Wtyczki `network` i `emenu` mogą zlecić systemowi odmontowanie.
 - Drukowanie przez `lp` nie było testowane.
 - Nie ma list kontroli dostępu Windows (DACL), kompresji, szyfrowania i strumieni NTFS, podnoszenia uprawnień ani rejestru.
 - To, czego nie wymieniono tu lub niżej jako przetestowane, może zawierać błędy.
@@ -269,35 +273,47 @@ Interfejs użytkownika i ustawienia w Linuksie:
   - Nie ma `Panel.Info.InfoComputerNameFormat` ani `InfoUserNameFormat`: to formaty nazw Windows.
 - Ustawienia globalne (`GetFarIniString`, `GetFarIniInt`) są w pliku `<ścieżka pliku wykonywalnego>.ini`, zob. `Far.exe.example.ini`. Wielkość liter w nazwach nie ma znaczenia, liczy się pierwsza sekcja i pierwszy klucz, `;` zaczyna komentarz tylko na początku wiersza. Plik jest w UTF-8 albo w UTF-16LE z BOM. Jeśli nie da się go odczytać, bez komunikatu używane są wartości domyślne. Kod odczytu (`os::GetPrivateProfileString`, `os::GetPrivateProfileInt`) jest przetestowany.
 
-Wtyczki w Linuksie. Polecenia należy uruchamiać w katalogu `plugins`:
+Wtyczki w Linuksie. Należy ustawić `LUA_DIR` tak jak na początku, a polecenia uruchamiać w katalogu `plugins`:
 
 | Polecenie | Działanie |
 | --- | --- |
 | `make -f makefile_all_gcc_linux -j8 check` | Buduje już przeniesione wtyczki i sprawdza, czy każdy plik `.so` eksportuje te same funkcje co DLL, ładuje się z kompletem symboli i zwraca właściwe metadane z `GetGlobalInfoW`. Potem uruchamia `posix_test.cpp` wtyczki, jeśli istnieje. Musi się udać. |
-| `make -f makefile_all_gcc_linux status` | Przebudowuje wszystkie wtyczki z `makefile_all_gcc` i wypisuje pierwszy błąd każdej nieudanej. Kończy się błędem, dopóki nie są przeniesione wszystkie. |
+| `make -f makefile_all_gcc_linux status` | Przebudowuje wszystkie wtyczki z `makefile_all_gcc` i wypisuje pierwszy błąd każdej nieudanej. Kończy się błędem, jeśli nie uda się którakolwiek z nich. |
 | `make -f makefile_all_gcc_linux clean` | Usuwa pliki utworzone przez tę kompilację. Wszystko inne w katalogach wynikowych pozostaje. |
 
 - Nazwy, źródła, pliki `.def` i dokumentacja pochodzą z oryginalnego `makefile_gcc` każdej wtyczki. Jedna wtyczka: `make -C align -f ../makefile_gcc_linux`. Wyniki trafiają do `<wtyczka>/Release.64.linux.gcc`.
-- Budują się, 10 z 16: `align`, `autowrap`, `brackets`, `compare`, `drawline`, `editcase`, `filecase`, `hlfviewer`, `samefolder`, `tmppanel`. `compare`, `filecase`, `hlfviewer` i `tmppanel` są testowane na prawdziwych plikach przez eksportowane funkcje, ale z hostem testowym (`common/posix/plugin_test_host.hpp`). W pozostałych poza ładowaniem i metadanymi nic nie było testowane. W działającym Farze sprawdzono tylko otwarcie okna `compare`.
+- Kompilacja obejmuje wszystkie wtyczki z `makefile_all_gcc`. `compare`, `emenu`, `farcmds`, `filecase`, `hlfviewer`, `luamacro`, `network`, `proclist` i `tmppanel` mają testy funkcjonalne, które wywołują eksportowane funkcje, ale z hostem testowym (`common/posix/plugin_test_host.hpp`). W `align`, `autowrap`, `brackets`, `drawline`, `editcase` i `samefolder` sprawdzane są tylko ładowanie i metadane. `arclite` nie ma jeszcze takich testów funkcjonalnych. W działającym Farze sprawdzono otwarcie okna `compare`, uruchomienie makra Lua klawiszem F9 na x64, a w `arclite` otwarcie archiwum ZIP, rozpakowanie z niego przez F5, utworzenie archiwum ZIP i dodanie do niego pliku. CRC i zawartość plików w nowym archiwum sprawdzono niezależnie. Innych operacji wtyczek nie testowano w działającym Farze.
 - `compare` rozróżnia wielkość liter. Przy porównywaniu zawartości odczytuje cele dowiązań symbolicznych i nie wchodzi do wskazywanych katalogów. Urządzenia i potoki zgłasza jako błąd otwarcia. Po zmianie kolejności nazw w panelu pomija zaznaczanie wyników. Nie zmienia tytułu terminala.
 - W Linuksie `AdvControl(ACTL_CHECKESCAPE)` wywołuje `CheckForEscSilent()` w Farze. Sprawdza jedno zdarzenie wejściowe i sygnalizuje Esc, Break lub zamykanie Fara. Test wtyczki symuluje odpowiedź hosta. Przerywanie operacji przez Esc nie było testowane w działającym Farze.
 - `plugapi.cpp` kompiluje się w Linuksie. `os::fs::create_file` pomija flagi współdzielenia plików z Windows. W Linuksie `RegExpControl` nie zapisuje jeszcze błędów wyrażeń regularnych w dzienniku.
 - `filecase`: nic nigdy nie jest nadpisywane. Jeśli nowa nazwa już istnieje albo system plików nie obsługuje `RENAME_NOREPLACE`, element bez komunikatu zachowuje nazwę. Najprawdopodobniej dotyczy to każdej zmiany wielkości liter w systemach plików, które jej nie rozróżniają, np. FAT (nietestowane). Nazwy dowiązań są zmieniane, ale ich cele nie są odwiedzane. `\` i kropka na końcu są częścią nazwy.
 - `hlfviewer`: w `%NAZWA%` w wierszu poleceń wielkość liter ma znaczenie. Plik tymczasowy na niezapisany tekst jest w UTF-8 i może go czytać tylko użytkownik.
 - `tmppanel`: listy są w UTF-8 lub UTF-16 ze znacznikiem kolejności bajtów. Bez znacznika bajty są odczytywane jako natywne nazwy plików, także gdy nie są poprawnym UTF-8. Zapis używa UTF-8 lub UTF-16LE ze znacznikiem. Lista nie może zawierać nazwy z CR lub LF. Polecenie po `<` wykonuje `/bin/sh`, a wtyczka przechwytuje standardowe wyjście i błędy. Do otwarcia pliku z menu potrzebny jest `xdg-open`.
-- Katalog wynikowy jest stały. Dozwolone zmienne w wierszu poleceń: `CC`, `CXX`, `GCC_PREFIX`, `DEBUG`, `USERC`, `USERCPP`, `INSTALL_DIR` (ścieżka bezwzględna, tylko dla celu `install`). Wszystkie inne są błędem, podobnie jak `-e`, `-i` i `-t`.
-- Nieprzeniesione, 6 z 16: `arclite`, `emenu`, `farcmds`, `luamacro`, `network`, `proclist`.
+- `emenu` pokazuje menu tekstowe z własnymi poleceniami i uruchamia narzędzia pulpitu bez użycia powłoki. Do otwierania służy `xdg-open` lub `gio`. Kosz i odmontowywanie korzystają z `gio`. Plik lub jego właściwości pokazuje menedżer plików wywołany przez `gdbus` lub `dbus-send`. Kopiowanie i wycinanie plików wymaga `wl-copy` lub `xclip`, a wycinanie jest niedostępne w KDE. Jeśli brakuje narzędzia, polecenie jest nieaktywne. Niedostępne są menu graficzne, wklejanie plików, „Otwórz za pomocą”, „Wyślij do” i polecenia innych aplikacji. Pliki w panelach wtyczek nie są obsługiwane.
+- `network` pokazuje sieciowe systemy plików z lokalnej tablicy montowań, pogrupowane według serwerów. Otwiera ich punkty montowania, przechowuje ulubione i odmontowuje zasoby, jeśli system na to pozwala. Nie skanuje sieci, nie łączy się z serwerami, niczego nie montuje, nie pyta o hasła ani ich nie zapisuje. Mapowanie dysków i drukarki są niedostępne.
+- `proclist` odczytuje lokalne procesy z `/proc`. F8 wysyła `SIGKILL`, a Shift+F1 i Shift+F2 zmieniają wartość nice. Obie operacje zależą od uprawnień bieżącego użytkownika. Ze zmiennych środowiskowych widoczne są tylko nazwy. Typowe zapisy haseł i tokenów w wierszach poleceń są maskowane, ale nie da się w ten sposób rozpoznać wszystkich. Niedostępne są zdalne komputery, tytuły okien, przełączanie na okno i część liczników wydajności.
+- `farcmds` korzysta z natywnego kodu opisanego w [pomocy wtyczki](../plugins/farcmds/FARCmdsEng.hlf). Polecenia, których wyjście jest przechwytywane, działają synchronicznie przez `/bin/sh -c` i bez danych wejściowych. Niedostępne są odtwarzanie wyjścia na konsoli, podgląd na żywo, polecenia interaktywne, aliasy konsoli Windows i skróty `.lnk`.
+- `arclite` korzysta z systemowej biblioteki libarchive zamiast `7z.dll`. Formaty i opcje zależą od zainstalowanej wersji i różnią się od wersji dla Windows. Nie można załadować bibliotek 7-Zip dla Windows, tworzyć samorozpakowujących się archiwów dla Windows ani szyfrować nazw plików w archiwum. Aktualizacja zapisuje nowe archiwum. Jeśli czegoś nie da się skopiować bez strat, np. zaszyfrowanych elementów lub komentarzy ZIP, wtyczka odmawia aktualizacji, a stare archiwum pozostaje nienaruszone. Poniższe polecenia tworzą archiwum ZIP, dodają drugi plik i otwierają archiwum w panelu, gdzie F5 rozpakowuje zaznaczone pliki.
+
+  ```text
+  arc:c -t:zip out.zip first.txt
+  arc:u out.zip second.txt
+  arc:out.zip
+  ```
+
+- `luamacro` to oryginalny LuaMacro dostosowany do POSIX. Zawiera swój LuaFar i oryginalne Lua 5.1.5 w jednej bibliotece. Testy ładowania i testy funkcjonalne przeszły na x64 i ARM64. Aby szybko sprawdzić działanie, wpisz `lua:far.Message("OK")` w wierszu poleceń Fara i naciśnij Enter. Powinno pojawić się okno z komunikatem `OK`. LuaJIT i jego biblioteka `ffi` są niedostępne. Nie ma też `win.ShellExecute`, `win.GetRegKey`, `win.SetRegKey` ani `win.GetConsoleScreenBufferInfo`. Makra zależne od ścieżek, programów lub bibliotek DLL z Windows wymagają zmian. Binarne moduły Lua nie są obsługiwane, nawet jako natywne pliki `.so`, ponieważ wtyczka nie eksportuje API C języka Lua.
+- Katalog wynikowy jest stały. Dozwolone zmienne w wierszu poleceń: `CC`, `CXX`, `GCC_PREFIX`, `DEBUG`, `USERC`, `USERCPP`, `INSTALL_DIR` (ścieżka bezwzględna, tylko dla celu `install`), `LUA_DIR`. Wszystkie inne są błędem, podobnie jak `-e`, `-i` i `-t`.
 - `plugins/common/posix/windows.h` zawiera tylko typy i funkcje tekstowe używane przez przeniesione wtyczki. Zakaz zaślepek obowiązuje także tam. Porównywanie jest binarne, nie językowe.
 - Nazwy plików należy konwertować przez `plugins/common/posix/native_name.hpp`: zasady są takie same jak w `os::fs`, także dla nazw niebędących UTF-8.
 - Linkowanie z `-z defs`: użycie nieprzeniesionego API jest błędem kompilacji lub linkowania.
 
 Ładowanie wtyczek (`plclass`, `os::rtdl`) w Linuksie:
-- To oryginalna `native_plugin_factory`. Testy obejmują to, co wywołuje: na 10 powyższych wtyczkach znajdują eksporty, ładują oryginalny `native_plugin_module`, pobierają funkcje, wywołują `GetGlobalInfoW` i wyładowują moduł. Dalsze kroki, od `SetStartupInfoW`, sprawdzono w działającym Farze tylko przez otwarcie okna `compare`.
+- To oryginalna `native_plugin_factory`. Testy obejmują to, co wywołuje: na przeniesionych wtyczkach znajdują eksporty, ładują oryginalny `native_plugin_module`, pobierają funkcje, wywołują `GetGlobalInfoW` i wyładowują moduł. Dalsze kroki, od `SetStartupInfoW`, sprawdzono w działającym Farze tylko na operacjach wtyczek wymienionych wyżej.
 - Linux nie ładuje wtyczek OEM z Far 1.x. Opcja `-u` dotycząca ich ustawień w rejestrze jest dostępna tylko w Windows.
 - Wtyczka to plik `*.so` (wielkość liter ma znaczenie), który eksportuje `GetGlobalInfoW`. Tak jak w Windows, wyszukiwanie tylko czyta plik (`os::rtdl::find_export`, libelf): niczego nie ładuje ani nie wykonuje. Programy, biblioteki dla innych architektur, biblioteki bez nagłówków sekcji, potoki i urządzenia nie są wtyczkami. Przyczyna trafia do logu.
 - Moduły są ładowane z `RTLD_NOW | RTLD_LOCAL`: brak zależności lub symbolu to błąd z tekstem z `dlerror`. Zależności nie są szukane w katalogu wtyczki, należy użyć `RUNPATH` z `$ORIGIN`.
 - Eksporty modułu to tylko jego własne funkcje, a nie funkcje jego zależności.
-- `dlclose` nie gwarantuje wyładowania biblioteki, np. gdy ma ona symbole `STB_GNU_UNIQUE`. 10 powyższych wtyczek jest wyładowywanych.
+- `dlclose` nie gwarantuje wyładowania biblioteki, np. gdy ma ona symbole `STB_GNU_UNIQUE`. Testy sprawdzają, czy przeniesione wtyczki są wyładowywane.
 - Wyjątki C++ z wtyczek są obsługiwane tak jak w Windows. Nie ma SEH: awaria wtyczki to awaria Fara.
 
 Wyjątki i awarie (`exception_handler`) w Linuksie:
