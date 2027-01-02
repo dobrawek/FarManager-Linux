@@ -550,6 +550,7 @@ void ScreenBuf::Flush(flush_type FlushType)
 					SetMacroChar(Where, L'P', B_GREEN | F_WHITE);
 			}
 
+#ifdef _WIN32
 			if (elevation::instance().Elevated())
 			{
 				auto& Where = Buf.back().back();
@@ -557,6 +558,7 @@ void ScreenBuf::Flush(flush_type FlushType)
 
 				SetMacroChar(Where, L'A', B_LIGHTRED | F_WHITE);
 			}
+#endif
 		}
 
 		if (!SBFlags.Check(SBFLAGS_FLUSHED))

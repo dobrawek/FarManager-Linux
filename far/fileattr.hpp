@@ -49,13 +49,17 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 //----------------------------------------------------------------------------
 
 void ESetFileAttributes(string_view Name, os::fs::attributes Attributes, bool& SkipErrors);
+#ifdef _WIN32
 void ESetFileCompression(string_view Name, bool State, os::fs::attributes CurrentAttributes, bool& SkipErrors);
 void ESetFileEncryption(string_view Name, bool State, os::fs::attributes CurrentAttributes, bool& SkipErrors);
 void ESetFileSparse(string_view Name, bool State, os::fs::attributes CurrentAttributes, bool& SkipErrors);
+#endif
 void ESetFileTime(string_view Name, os::chrono::time_point LastWriteTime, os::chrono::time_point CreationTime, os::chrono::time_point LastAccessTime, os::chrono::time_point ChangeTime, bool& SkipErrors);
 void ESetFileOwner(const string& Computer, string_view Name, const string& Owner, bool& SkipErrors);
+#ifdef _WIN32
 void EDeleteReparsePoint(string_view Name, os::fs::attributes CurrentAttributes, bool& SkipErrors);
 
+#endif
 void enum_attributes(function_ref<bool(os::fs::attributes, wchar_t)> Pred);
 
 

@@ -346,7 +346,9 @@ string ConvertNameToReal(string_view const Object)
 {
 	const auto PathPrefix = ExtractPathPrefix(Object);
 
+#ifdef _WIN32
 	SCOPED_ACTION(elevation::suppress);
+#endif
 
 	// Получим сначала полный путь до объекта обычным способом
 	const auto FullPath = ConvertNameToFull(Object);
@@ -483,8 +485,6 @@ string ConvertNameToUNC(string_view const Object)
 	return ConvertNameToReal(strFileName);
 }
 #else
-// TODO: ConvertNameToUNC is not ported, so using it is a linker error.
-
 string ConvertNameToReal(string_view const Object)
 {
 	const auto FullPath = ConvertNameToFull(Object);
@@ -537,7 +537,9 @@ void PrepareDiskPath(string &strPath, bool CheckFullPath)
 		return;
 
 	// elevation not required during cosmetic operation
+#ifdef _WIN32
 	SCOPED_ACTION(elevation::suppress);
+#endif
 
 	path::inplace::normalize_separators(strPath);
 	const auto DoubleSlash = strPath[1] == L'\\';

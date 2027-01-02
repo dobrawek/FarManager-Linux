@@ -41,6 +41,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "message.hpp"
 #include "stddlg.hpp"
 #include "pathmix.hpp"
+#include "cvtname.hpp"
 #include "strmix.hpp"
 
 // Platform:
@@ -57,8 +58,6 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // External:
 
 //----------------------------------------------------------------------------
-
-// TODO: Only ExtractComputerName is ported, so using anything else is a linker error.
 
 #ifdef _WIN32
 static auto registry_path(wchar_t const DriveLetter)
@@ -236,11 +235,83 @@ bool DriveLocalToRemoteName(bool const DetectNetworkDrive, string_view const Loc
 	strDest = strRemoteName;
 	return true;
 }
+#else
+// Mount sources can be opaque strings, including URLs with credentials.
+// Only expose the familiar host:/export and //host/share forms.
+static bool remote_name(os::fs::mount const& Mount, string& Dest)
+{
+	const string_view Source = Mount.Source;
+	if (Source.find_first_of(L"@?#=%;,\\\r\n\t") != Source.npos)
+		return false;
+
+	string_view Host, Share;
+	if (any_of(Mount.FileSystem, L"cifs"sv, L"smb3"sv, L"smbfs"sv) && Source.starts_with(L"//"sv))
+	{
+		const auto Slash = Source.find(L'/', 2);
+		if (Slash == Source.npos || Slash + 1 == Source.size())
+			return false;
+		Host = Source.substr(2, Slash - 2);
+		Share = Source.substr(Slash + 1);
+	}
+	else if (any_of(Mount.FileSystem, L"nfs"sv, L"nfs4"sv))
+	{
+		const auto Separator = Source.find(L":/"sv);
+		if (Separator == Source.npos)
+			return false;
+		Host = Source.substr(0, Separator);
+		Share = Source.substr(Separator + 2);
+	}
+	else
+		return false;
+
+	if (Host.empty() || Host.find_first_of(L":/ ") != Host.npos || Share.contains(L':') || Share.starts_with(L'/') ||
+		std::ranges::any_of(Source, [](wchar_t Char){ return Char < L' ' || Char == 0x7f; }))
+		return false;
+
+	Dest = Source;
+	return true;
+}
+
+bool DriveLocalToRemoteName(bool const DetectNetworkDrive, string_view const LocalPath, string& Dest)
+{
+	std::vector<os::fs::mount> Mounts;
+	if (!os::fs::get_mounts(Mounts))
+		return false;
+
+	const auto Mount = os::fs::find_mount(Mounts, ConvertNameToReal(LocalPath));
+	return Mount && (!DetectNetworkDrive || os::fs::drive::get_type(*Mount) == DRIVE_REMOTE) && remote_name(*Mount, Dest);
+}
 #endif
 
 #ifdef ENABLE_TESTS
 
 #include "testing.hpp"
+
+#ifndef _WIN32
+TEST_CASE("network.posix.remote_name")
+{
+	os::fs::mount Mount;
+	Mount.FileSystem = L"nfs4";
+	Mount.Source = L"server:/export";
+	string Name;
+	REQUIRE(remote_name(Mount, Name));
+	REQUIRE(Name == Mount.Source);
+	Mount.FileSystem = L"cifs";
+	Mount.Source = L"//server/share";
+	REQUIRE(remote_name(Mount, Name));
+	REQUIRE(Name == Mount.Source);
+
+	for (const auto Source: { L"//user:password@server/share", L"//server/share?password=value", L"//server/share,pass=secret", L"//server:password/share" })
+	{
+		Mount.Source = Source;
+		REQUIRE_FALSE(remote_name(Mount, Name));
+		REQUIRE(Name == L"//server/share");
+	}
+	Mount.FileSystem = L"fuse.sshfs";
+	Mount.Source = L"user@host:/path";
+	REQUIRE_FALSE(remote_name(Mount, Name));
+}
+#endif
 
 TEST_CASE("network.ExtractComputerName")
 {

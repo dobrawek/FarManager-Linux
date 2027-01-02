@@ -50,7 +50,13 @@ void OpenFolderInShell(string_view Folder);
 
 void Execute(struct execute_info& Info, function_ref<void(bool NoWait)> ConsoleActivator = [](bool){});
 
+#ifdef _WIN32
 bool ExpandOSAliases(string& FullCommand);
+#else
+// Returns the shell status (128 + signal), 0 after a background launch, or -1 with errno.
+int execute_posix(execute_info const& Info, string_view Shell, string_view ShellArguments = L"-c {0}");
+string quote_for_shell(string_view Name);
+#endif
 
 bool ExtractIfExistCommand(string& strCommandText);
 

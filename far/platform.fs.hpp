@@ -789,12 +789,12 @@ namespace os::fs
 	[[nodiscard]]
 	bool get_file_owner(string_view Object, string const& Computer, string& Owner);
 
+	[[nodiscard]]
+	bool set_file_owner(string_view Object, string const& Computer, string const& Owner);
+
 #ifdef _WIN32
 	[[nodiscard]]
 	bool set_file_security(string_view Object, SECURITY_INFORMATION RequestedInformation, const security::descriptor& SecurityDescriptor);
-
-	[[nodiscard]]
-	bool set_file_owner(string_view Object, string const& Computer, string const& Owner);
 
 	[[nodiscard]]
 	bool reset_file_security(string_view Object);

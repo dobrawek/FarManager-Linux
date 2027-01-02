@@ -100,12 +100,20 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // External:
 #include "format.hpp"
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#endif
 
 //----------------------------------------------------------------------------
 
 namespace
 {
+#ifdef _WIN32
 	constexpr string_view AllFilesMask{ L"*.*"sv };
+#else
+	constexpr string_view AllFilesMask{ L"*"sv };
+#endif
 
 	const auto DM_REFRESH = DM_USER + 1;
 
@@ -413,10 +421,17 @@ public:
 	void Resume() const { PauseEvent.set(); }
 	void Stop() const { PauseEvent.set(); StopEvent.set(); }
 	bool Stopped() const { return StopEvent.is_signaled(); }
+#ifdef _WIN32
 	bool Finished() const { return m_Finished || m_ExceptionPtr || m_SehException.is_signaled(); }
 
 	const auto& ExceptionPtr() const { return m_ExceptionPtr; }
 	auto& SehException() { return m_SehException; }
+#else
+	bool Finished() const { return m_Finished; }
+
+	// The worker publishes the exception before setting m_Finished.
+	std::exception_ptr ExceptionPtr() const { return Finished()? m_ExceptionPtr : nullptr; }
+#endif
 
 private:
 	void InitInFileSearch();
@@ -457,9 +472,15 @@ private:
 	os::event PauseEvent;
 	os::event StopEvent;
 	std::atomic_bool m_Finished{};
+#ifndef _WIN32
+	std::vector<os::fs::mount> m_Mounts;
+	unordered_string_set m_MountPaths;
+#endif
 
 	std::exception_ptr m_ExceptionPtr;
+#ifdef _WIN32
 	seh_exception m_SehException;
+#endif
 
 	searchers m_TextSearchers;
 	i_searcher const* m_TextSearcher;
@@ -486,7 +507,8 @@ struct background_searcher::CodePageInfo
 	void initialize()
 	{
 		MaxCharSize = IsUtf16CodePage(CodePage)?
-			2 :
+			// Two bytes per Windows wchar_t, up to four bytes per Linux wchar_t.
+			sizeof(wchar_t) :
 			GetCodePageMaxCharSize(CodePage);
 
 		LastSymbol = 0;
@@ -540,7 +562,7 @@ void background_searcher::InitInFileSearch()
 			m_CodePages.emplace_back(CodePage);
 			m_Autodetection = CodePage == CP_DEFAULT;
 			if (m_Autodetection)
-				m_MaxCharSize = 3;
+				m_MaxCharSize = GetCodePageMaxCharSize(CP_UTF8);
 		}
 
 		for (auto& i: m_CodePages)
@@ -625,7 +647,7 @@ void FindFiles::SetPluginDirectory(string_view const DirName, const plugin_panel
 			}
 
 			SCOPED_ACTION(std::scoped_lock)(PluginCS);
-			Global->CtrlObject->Plugins->SetDirectory(hPlugin, Dir.empty()? L"\\"s : string(Dir), OPM_SILENT, Dir.empty()? nullptr : UserData);
+			Global->CtrlObject->Plugins->SetDirectory(hPlugin, Dir.empty()? string(1, path::separator) : string(Dir), OPM_SILENT, Dir.empty()? nullptr : UserData);
 		}
 
 		// Отрисуем панель при необходимости.
@@ -969,7 +991,7 @@ bool FindFiles::GetPluginFile(ArcListItem const* const ArcItem, const os::fs::fi
 	Global->CtrlObject->Plugins->GetOpenPanelInfo(ArcItem->hPlugin,&Info);
 	string strSaveDir = NullToEmpty(Info.CurDir);
 	AddEndSlash(strSaveDir);
-	Global->CtrlObject->Plugins->SetDirectory(ArcItem->hPlugin, L"\\"s, OPM_SILENT);
+	Global->CtrlObject->Plugins->SetDirectory(ArcItem->hPlugin, string(1, path::separator), OPM_SILENT);
 	SetPluginDirectory(FindData.FileName,ArcItem->hPlugin,false,UserData);
 	const auto FileNameToFind = PointToName(FindData.FileName);
 	const auto FileNameToFindShort = FindData.HasAlternateFileName()? PointToName(FindData.AlternateFileName()) : string_view{};
@@ -991,7 +1013,7 @@ bool FindFiles::GetPluginFile(ArcListItem const* const ArcItem, const os::fs::fi
 		Global->CtrlObject->Plugins->FreeFindData(ArcItem->hPlugin, Items, true);
 	}
 
-	Global->CtrlObject->Plugins->SetDirectory(ArcItem->hPlugin, L"\\"s, OPM_SILENT);
+	Global->CtrlObject->Plugins->SetDirectory(ArcItem->hPlugin, string(1, path::separator), OPM_SILENT);
 	SetPluginDirectory(strSaveDir, ArcItem->hPlugin, false, nullptr);
 	return nResult;
 }
@@ -1007,20 +1029,27 @@ static bool search_utf16(
 	auto IsDivider
 )
 {
+#ifdef _WIN32
 	static_assert(sizeof(wchar_t) == 2 && std::endian::native == std::endian::little);
+#endif
 
 	for (size_t Alignment = 0; Alignment != 2 && Alignment < Data.size(); ++Alignment)
 	{
-		const auto ByteCount = (Data.size() - Alignment) / sizeof(wchar_t) * sizeof(wchar_t);
+		const auto ByteCount = (Data.size() - Alignment) / sizeof(char16_t) * sizeof(char16_t);
 		if (!ByteCount)
 			continue;
 
+#ifdef _WIN32
 		if (BigEndian)
 			swap_bytes(Data.data() + Alignment, Buffer.data(), ByteCount, sizeof(wchar_t));
 		else
 			std::memcpy(Buffer.data(), Data.data() + Alignment, ByteCount);
 
 		string_view const Text(Buffer.data(), ByteCount / sizeof(wchar_t));
+#else
+		const auto Count = encoding::get_chars(BigEndian? CP_UTF16BE : CP_UTF16LE, Data.substr(Alignment, ByteCount), Buffer);
+		string_view const Text(Buffer.data(), Count);
+#endif
 		auto Where = Text;
 
 		while (!Where.empty())
@@ -1047,6 +1076,28 @@ static bool search_utf16(
 
 	return false;
 }
+
+#ifndef _WIN32
+static bool search_path_allowed(string_view const Path)
+{
+	return !PathStartsWith(Path, L"/dev"sv) && !PathStartsWith(Path, L"/proc"sv) && !PathStartsWith(Path, L"/sys"sv);
+}
+
+// Pin the object without opening a device or waiting for the writer of a FIFO.
+// Opening the original name after stat could block if the name was replaced.
+static os::fs::detail::file_descriptor search_file(string_view const Name)
+{
+	const auto Path = ConvertNameToReal(Name);
+	if (!search_path_allowed(Path))
+		return {};
+
+	os::fs::detail::file_descriptor File(open(os::fs::to_native(Path).c_str(), O_PATH | O_CLOEXEC));
+	struct stat Status;
+	if (!File || fstat(File.native_handle(), &Status) || !S_ISREG(Status.st_mode))
+		return {};
+	return File;
+}
+#endif
 
 bool background_searcher::LookForString(string_view const FileName)
 {
@@ -1370,7 +1421,14 @@ bool background_searcher::IsFileIncluded(PluginPanelItem* FileItem, string_view 
 		}
 	}
 
+#ifndef _WIN32
+	const auto File = search_file(strSearchFileName);
+	if (!File)
+		return false;
+	return LookForString(far::format(L"/proc/self/fd/{}"sv, File.native_handle())) ^ m_Options.NotContaining;
+#else
 	return LookForString(strSearchFileName) ^ m_Options.NotContaining;
+#endif
 }
 
 static void clear_queue(std::queue<message>&& Messages)
@@ -1432,6 +1490,16 @@ void FindFiles::ClearFindList()
 	m_FindList.clear();
 }
 
+static bool search_input_pending()
+{
+#ifdef _WIN32
+	return os::handle::is_signaled(console.GetInputHandle());
+#else
+	size_t Count;
+	return console.GetNumberOfInputEvents(Count) && Count;
+#endif
+}
+
 intptr_t FindFiles::FindDlgProc(Dialog* Dlg, intptr_t Msg, intptr_t Param1, void* Param2)
 {
 	if (!m_ExceptionPtr)
@@ -1453,7 +1521,7 @@ intptr_t FindFiles::FindDlgProc(Dialog* Dlg, intptr_t Msg, intptr_t Param1, void
 			if (Finalized)
 				break;
 
-			if (os::handle::is_signaled(console.GetInputHandle()))
+			if (search_input_pending())
 				break;
 
 			const auto refresh_status = [&]
@@ -1510,7 +1578,7 @@ intptr_t FindFiles::FindDlgProc(Dialog* Dlg, intptr_t Msg, intptr_t Param1, void
 
 			for (; !m_ExtractedMessages.empty(); m_ExtractedMessages.pop())
 			{
-				if (os::handle::is_signaled(console.GetInputHandle()))
+				if (search_input_pending())
 					break;
 
 				ProcessMessage(m_ExtractedMessages.front());
@@ -2075,6 +2143,9 @@ void FindFiles::AddMenuRecord(Dialog* const Dlg, string_view const FullName, con
 			}
 			case column_type::streams_number:
 			case column_type::streams_size:
+#ifndef _WIN32
+				break;
+#endif
 			case column_type::size:
 			case column_type::size_compressed:
 			case column_type::links_number:
@@ -2084,9 +2155,12 @@ void FindFiles::AddMenuRecord(Dialog* const Dlg, string_view const FullName, con
 
 				if (Arc)
 				{
+#ifdef _WIN32
 					if (i.type == column_type::streams_number || i.type == column_type::streams_size)
 						EnumStreams(FindData.FileName, Size, Count);
-					else if (i.type == column_type::links_number)
+					else
+#endif
+					if (i.type == column_type::links_number)
 					{
 						const auto Hardlinks = GetNumberOfLinks(FindData.FileName);
 						Count = Hardlinks? *Hardlinks : 1;
@@ -2177,7 +2251,7 @@ void FindFiles::AddMenuRecord(Dialog* const Dlg, string_view const FullName, con
 	}
 	AddEndSlash(strPathName);
 
-	if (!equal_icase(strPathName, m_LastDirName))
+	if (!equal_paths(strPathName, m_LastDirName))
 	{
 		if (!ListBox->empty())
 		{
@@ -2195,7 +2269,7 @@ void FindFiles::AddMenuRecord(Dialog* const Dlg, string_view const FullName, con
 				if (!path::is_separator(strPathName.front()))
 					AddEndSlash(strArcPathName);
 
-				strArcPathName += strPathName == L".\\"sv? L"\\"s : strPathName;
+				strArcPathName += strPathName == concat(L"."sv, path::separator)? string(1, path::separator) : strPathName;
 				strPathName = std::move(strArcPathName);
 			}
 		}
@@ -2255,6 +2329,10 @@ void background_searcher::AddMenuRecord(string_view const FullName, PluginPanelI
 
 void background_searcher::ArchiveSearch(string_view const ArcName)
 {
+#ifndef _WIN32
+	if (!search_file(ArcName))
+		return;
+#endif
 	std::unique_ptr<plugin_panel> hArc;
 
 	{
@@ -2341,6 +2419,26 @@ void background_searcher::DoScanTree(string_view const strRoot)
 			strCurRoot = strRoot;
 		}
 
+#ifndef _WIN32
+		const auto RealRoot = ConvertNameToReal(strCurRoot);
+		if (!search_path_allowed(RealRoot))
+		{
+			if (SearchMode == FINDAREA_SELECTED)
+				continue;
+			break;
+		}
+
+		const auto RootMount = os::fs::find_mount(m_Mounts, RealRoot);
+		ScTree.SetDirectoryFilter([this, RootMount](string_view const Path, bool const IsLink)
+		{
+			if (!search_path_allowed(Path))
+				return false;
+			if (m_Mounts.empty())
+				return true;
+			// A symlink can lead directly into a subdirectory of another mount.
+			return IsLink? os::fs::find_mount(m_Mounts, Path) == RootMount : !m_MountPaths.contains(Path);
+		});
+#endif
 		ScTree.SetFindPath(strCurRoot, L"*"sv);
 		m_Owner->m_Messages.emplace(messages::status{ strCurRoot });
 
@@ -2393,6 +2491,7 @@ void background_searcher::DoScanTree(string_view const strRoot)
 			if (!ProcessStream(strFullName))
 				break;
 
+#ifdef _WIN32
 			// now the rest:
 			if (Global->Opt->FindOpt.FindAlternateStreams)
 			{
@@ -2415,6 +2514,7 @@ void background_searcher::DoScanTree(string_view const strRoot)
 						break;
 				}
 			}
+#endif
 		}
 
 		if (SearchMode!=FINDAREA_SELECTED)
@@ -2544,12 +2644,43 @@ void background_searcher::ScanPluginTree(plugin_panel* hPlugin, unsigned long lo
 	RecurseLevel--;
 }
 
+#ifndef _WIN32
+static std::vector<string> search_path_locations(string_view Path, string_view const Current)
+{
+	std::vector<string> Locations;
+	for (;;)
+	{
+		const auto End = Path.find(L':');
+		const auto Part = Path.substr(0, End);
+		auto Directory = Part.empty()? string(Current) : Part.starts_with(L'/')? string(Part) : path::join(Current, Part);
+		if (!std::ranges::contains(Locations, Directory))
+			Locations.emplace_back(std::move(Directory));
+		if (End == Path.npos)
+			return Locations;
+		Path.remove_prefix(End + 1);
+	}
+}
+#endif
+
 void background_searcher::DoPrepareFileList()
 {
 	std::vector<string> Locations;
+#ifndef _WIN32
+	if (any_of(SearchMode, FINDAREA_ALL, FINDAREA_ALL_BUTNETWORK, FINDAREA_ROOT))
+	{
+		if (!os::fs::get_mounts(m_Mounts))
+		{
+			LOGWARNING(L"get_mounts(): {}"sv, os::last_error());
+			return;
+		}
+		for (const auto& i: m_Mounts)
+			m_MountPaths.emplace(i.Path);
+	}
+#endif
 
 	if (SearchMode==FINDAREA_INPATH)
 	{
+#ifdef _WIN32
 		for (const auto& i: enum_tokens_with_quotes(os::env::get(L"PATH"sv), L";"sv))
 		{
 			if (i.empty())
@@ -2557,6 +2688,11 @@ void background_searcher::DoPrepareFileList()
 
 			Locations.emplace_back(i);
 		}
+#else
+		string Path;
+		if (os::env::get(L"PATH"sv, Path))
+			Locations = search_path_locations(Path, os::fs::get_current_directory());
+#endif
 	}
 	else if (SearchMode==FINDAREA_ROOT)
 	{
@@ -2564,6 +2700,7 @@ void background_searcher::DoPrepareFileList()
 	}
 	else if (SearchMode==FINDAREA_ALL || SearchMode==FINDAREA_ALL_BUTNETWORK)
 	{
+#ifdef _WIN32
 		const auto Drives = os::fs::get_logical_drives() & allowed_drives_mask();
 
 		const auto is_acceptable_drive = [&](string_view const RootDirectory)
@@ -2591,6 +2728,16 @@ void background_searcher::DoPrepareFileList()
 
 			Locations.emplace_back(std::move(VolumeName));
 		}
+#else
+		for (auto& i: get_drive_locations(true))
+		{
+			if (!m_MountPaths.contains(i.Path) || !search_path_allowed(i.Path))
+				continue;
+
+			if (i.DriveType == DRIVE_FIXED || i.DriveType == DRIVE_RAMDISK || (SearchMode == FINDAREA_ALL && i.DriveType == DRIVE_REMOTE))
+				Locations.emplace_back(std::move(i.Path));
+		}
+#endif
 	}
 	else
 	{
@@ -2614,7 +2761,7 @@ void background_searcher::DoPreparePluginListImpl()
 		strSaveDir = NullToEmpty(Info.CurDir);
 		if (SearchMode==FINDAREA_ROOT || SearchMode==FINDAREA_ALL || SearchMode==FINDAREA_ALL_BUTNETWORK || SearchMode==FINDAREA_INPATH)
 		{
-			Global->CtrlObject->Plugins->SetDirectory(ArcItem->hPlugin, L"\\"s, OPM_FIND);
+			Global->CtrlObject->Plugins->SetDirectory(ArcItem->hPlugin, string(1, path::separator), OPM_FIND);
 			Global->CtrlObject->Plugins->GetOpenPanelInfo(ArcItem->hPlugin,&Info);
 		}
 	}
@@ -2643,8 +2790,10 @@ void background_searcher::Search()
 {
 	os::debug::set_thread_name(L"Find file");
 
+#ifdef _WIN32
 	seh_try_thread(m_SehException, [this]
 	{
+#endif
 		cpp_try(
 		[&]
 		{
@@ -2652,12 +2801,17 @@ void background_searcher::Search()
 			InitInFileSearch();
 			m_PluginMode? DoPreparePluginList() : DoPrepareFileList();
 			ReleaseInFileSearch();
+#ifndef _WIN32
+			m_Owner->m_Messages.emplace(messages::percent{});
+#endif
 		},
 		save_exception_to(m_ExceptionPtr)
 		);
+#ifdef _WIN32
 	});
 
 	m_Owner->m_Messages.emplace(messages::percent{});
+#endif
 	m_TaskbarProgress.reset();
 	m_Finished = true;
 }
@@ -2791,6 +2945,9 @@ WARNING_POP()
 
 			Dlg->Process();
 
+#ifndef _WIN32
+			stop_and_discard(Dlg.get());
+#endif
 			if (!m_ExceptionPtr)
 			{
 				m_ExceptionPtr = BC.ExceptionPtr();
@@ -2798,10 +2955,12 @@ WARNING_POP()
 
 			rethrow_if(m_ExceptionPtr);
 
+#ifdef _WIN32
 			if (auto& SehException = BC.SehException(); SehException.is_signaled())
 			{
 				SehException.raise();
 			}
+#endif
 
 		}
 
@@ -2901,7 +3060,7 @@ WARNING_POP()
 								SearchMode == FINDAREA_ALL ||
 								SearchMode == FINDAREA_ALL_BUTNETWORK ||
 								SearchMode == FINDAREA_INPATH)
-								Global->CtrlObject->Plugins->SetDirectory(FindExitItem->Arc->hPlugin, L"\\"s, OPM_NONE);
+								Global->CtrlObject->Plugins->SetDirectory(FindExitItem->Arc->hPlugin, string(1, path::separator), OPM_NONE);
 						}
 						SetPluginDirectory(strFileName, FindExitItem->Arc->hPlugin, true, &FindExitItem->UserData);
 					}
@@ -2919,12 +3078,17 @@ WARNING_POP()
 
 					remove_trailing_slash_if_not_root(strFileName);
 
+#ifdef _WIN32
 					if (!os::fs::exists(strFileName) && (GetLastError() != ERROR_ACCESS_DENIED))
+#else
+					if (!os::fs::exists(strFileName) && errno != EACCES)
+#endif
 						break;
 
 					const auto NamePtr = PointToName(strFileName);
 					string strSetName(NamePtr);
 
+#ifdef _WIN32
 					if (Global->Opt->FindOpt.FindAlternateStreams)
 					{
 						size_t Pos = strSetName.find(L':');
@@ -2932,6 +3096,7 @@ WARNING_POP()
 						if (Pos != string::npos)
 							strSetName.resize(Pos);
 					}
+#endif
 
 					strFileName.resize(strFileName.size() - NamePtr.size());
 
@@ -2960,7 +3125,7 @@ WARNING_POP()
 
 					remove_trailing_slash_if_not_root(strDirTmp);
 
-					if (!equal_icase(strFileName, strDirTmp))
+					if (!equal_paths(strFileName, strDirTmp))
 						FindPanel->SetCurDir(strFileName,true);
 
 					if (!strSetName.empty())
@@ -3159,7 +3324,12 @@ FindFiles::FindFiles():
 		else
 		{
 			FindAskDlg[FAD_CHECKBOX_LINKS].Selected = Global->Opt->FindOpt.FindSymLinks;
+#ifdef _WIN32
 			FindAskDlg[FAD_CHECKBOX_STREAMS].Selected = Global->Opt->FindOpt.FindAlternateStreams;
+#else
+			FindAskDlg[FAD_CHECKBOX_STREAMS].Selected = 0;
+			FindAskDlg[FAD_CHECKBOX_STREAMS].Flags |= DIF_DISABLE;
+#endif
 		}
 		if (!(FindAskDlg[FAD_CHECKBOX_ARC].Flags & DIF_DISABLE))
 			FindAskDlg[FAD_CHECKBOX_ARC].Selected = m_Options.SearchInArchives;
@@ -3200,7 +3370,9 @@ FindFiles::FindFiles():
 		if (!PluginMode)
 		{
 			Global->Opt->FindOpt.FindSymLinks=(FindAskDlg[FAD_CHECKBOX_LINKS].Selected==BSTATE_CHECKED);
+#ifdef _WIN32
 			Global->Opt->FindOpt.FindAlternateStreams = (FindAskDlg[FAD_CHECKBOX_STREAMS].Selected == BSTATE_CHECKED);
+#endif
 		}
 
 		UseFilter=(FindAskDlg[FAD_CHECKBOX_FILTER].Selected==BSTATE_CHECKED);
@@ -3276,6 +3448,82 @@ void find_files()
 
 #include "testing.hpp"
 
+#ifndef _WIN32
+#include <filesystem>
+#include <unistd.h>
+
+TEST_CASE("findfile.posix.paths")
+{
+	const auto Locations = search_path_locations(L":/bin:my files:/bin:a\\b:"sv, L"/home"sv);
+	const std::vector<string> Expected{ L"/home", L"/bin", L"/home/my files", L"/home/a\\b" };
+	REQUIRE(Locations == Expected);
+	REQUIRE(search_path_allowed(L"/procurement"sv));
+	REQUIRE_FALSE(search_path_allowed(L"/proc/self"sv));
+	REQUIRE_FALSE(search_path_allowed(L"/dev"sv));
+	REQUIRE_FALSE(search_path_allowed(L"/sys/"sv));
+}
+
+TEST_CASE("findfile.posix.tree")
+{
+	string Temp;
+	REQUIRE(os::fs::GetTempPath(Temp));
+	auto Dir = os::fs::to_native(Temp + L"far_find_test_XXXXXX"sv);
+	REQUIRE(mkdtemp(Dir.data()));
+	SCOPE_EXIT
+	{
+		std::error_code Error;
+		std::filesystem::remove_all(Dir, Error);
+	};
+
+	REQUIRE(!mkdir((Dir + "/sub").c_str(), 0700));
+	REQUIRE(!mkdir((Dir + "/skip").c_str(), 0700));
+	REQUIRE(!symlink("skip", (Dir + "/link").c_str()));
+	REQUIRE(!mkfifo((Dir + "/pipe").c_str(), 0600));
+	const auto Root = os::fs::from_native(Dir);
+	const auto File = Root + L"/sub/ź:abc"sv;
+	REQUIRE(os::fs::file(File, GENERIC_WRITE, os::fs::file_share_all, nullptr, CREATE_NEW));
+	REQUIRE(os::fs::file(Root + L"/skip/hidden"sv, GENERIC_WRITE, os::fs::file_share_all, nullptr, CREATE_NEW));
+	REQUIRE(search_file(File));
+	REQUIRE_FALSE(search_file(Root + L"/pipe"sv));
+
+	ScanTree Tree(false, true, 1, true);
+	Tree.SetDirectoryFilter([](string_view const Path, bool){ return !Path.ends_with(L"/skip"sv); });
+	Tree.SetFindPath(Root, AllFilesMask);
+	os::fs::find_data Data;
+	string Name;
+	unordered_string_set Names;
+	while (Tree.GetNextName(Data, Name))
+	{
+		Names.emplace(Data.FileName);
+		if (Data.FileName == L"skip"sv)
+			Tree.SkipDir();
+	}
+	REQUIRE(Names.contains(L"ź:abc"sv));
+	REQUIRE(Names.contains(L"skip"sv));
+	REQUIRE(Names.contains(L"link"sv));
+	REQUIRE_FALSE(Names.contains(L"hidden"sv));
+}
+
+TEST_CASE("findfile.posix.utf16_surrogate_boundary")
+{
+	const auto IsDivider = [](wchar_t const Char){ return Char == L' '; };
+	exact_searcher const Searcher(L"ż😀ł"sv, false);
+	for (const auto BigEndian: { false, true })
+	{
+		const auto Data = encoding::get_bytes(BigEndian? CP_UTF16BE : CP_UTF16LE, L" ż😀ł "sv);
+		REQUIRE(Data.size() == 12);
+		const auto Bytes = bytes_view(reinterpret_cast<std::byte const*>(Data.data()), Data.size());
+		std::array<wchar_t, 12> Buffer{};
+		// 4 bytes precede the surrogate pair. Split the read at every byte within it.
+		for (const auto Cut: { 5uz, 6uz, 7uz })
+		{
+			REQUIRE_FALSE(search_utf16(Bytes.substr(0, Cut), Buffer, BigEndian, Searcher, false, true, false, IsDivider));
+			REQUIRE(search_utf16(Bytes, Buffer, BigEndian, Searcher, true, true, true, IsDivider));
+		}
+	}
+}
+#endif
+
 TEST_CASE("findfile.utf16_search")
 {
 	const auto IsDivider = [](wchar_t const Char) { return Char == L' '; };
@@ -3288,7 +3536,7 @@ TEST_CASE("findfile.utf16_search")
 			{
 				bytes Result(Prefix, std::byte{ 0x7f });
 
-				for (auto Char: Text)
+				for (char16_t Char: Text)
 				{
 					if (BigEndian)
 						Char = std::byteswap(Char);
@@ -3365,7 +3613,7 @@ TEST_CASE("findfile.utf16_search_block_boundary")
 				std::vector Data(BlockSize + 10, std::byte{ 0x7f });
 				size_t Offset = WordOffset - 2;
 
-				for (auto Char: L" ですか "sv)
+				for (char16_t Char: u" ですか "sv)
 				{
 					if (BigEndian)
 						Char = std::byteswap(Char);

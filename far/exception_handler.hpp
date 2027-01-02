@@ -78,8 +78,10 @@ public:
 private:
 #ifdef _WIN32
 	PTOP_LEVEL_EXCEPTION_FILTER m_PreviousFilter;
+#else
+	// Unhandled C++ exceptions. It also handles hardware faults, but these are signals, so that state is global.
+	std::terminate_handler m_PreviousHandler;
 #endif
-	// The implementation is not ported yet, so there is no state for other platforms here
 };
 
 class signal_handler
@@ -90,9 +92,11 @@ public:
 	signal_handler();
 	~signal_handler();
 
+#ifdef _WIN32
 private:
 	using signal_handler_t = void(*)(int);
 	signal_handler_t m_PreviousHandler;
+#endif
 };
 
 #ifdef _WIN32

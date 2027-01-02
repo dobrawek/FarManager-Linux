@@ -55,6 +55,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 //----------------------------------------------------------------------------
 
+#ifdef _WIN32
 static auto without_ro(string_view const Name, os::fs::attributes const Attributes, function_ref<bool()> const Action)
 {
 	// FILE_ATTRIBUTE_SYSTEM prevents encryption
@@ -78,6 +79,7 @@ static auto without_ro(string_view const Name, os::fs::attributes const Attribut
 		return Action();
 	};
 }
+#endif
 
 void ESetFileAttributes(string_view const Name, os::fs::attributes Attributes, bool& SkipErrors)
 {
@@ -87,6 +89,7 @@ void ESetFileAttributes(string_view const Name, os::fs::attributes Attributes, b
 	retryable_ui_operation([&]{ return os::fs::set_file_attributes(Name, Attributes); }, Name, lng::MSetAttrCannotFor, SkipErrors);
 }
 
+#ifdef _WIN32
 static bool set_file_compression(string_view const Name, bool const State)
 {
 	const os::fs::file File(Name, FILE_READ_DATA | FILE_WRITE_DATA, os::fs::file_share_all, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN);
@@ -129,7 +132,13 @@ void ESetFileEncryption(string_view const Name, bool const State, os::fs::attrib
 		without_ro(Name, CurrentAttributes, Implementation),
 		Name, lng::MSetAttrEncryptedCannotFor, SkipErrors);
 }
+#endif
 
+static bool set_file_time(string_view Name, os::chrono::time_point CreationTime, os::chrono::time_point LastAccessTime, os::chrono::time_point LastWriteTime, os::chrono::time_point ChangeTime)
+{
+	const os::fs::file File(Name, FILE_WRITE_ATTRIBUTES, os::fs::file_share_all, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT);
+	return File && File.SetTime(CreationTime, LastAccessTime, LastWriteTime, ChangeTime);
+}
 
 void ESetFileTime(
 	string_view const Name,
@@ -147,20 +156,12 @@ void ESetFileTime(
 	)
 		return;
 
-	const auto Implementation = [&]
-	{
-		const os::fs::file File(Name, FILE_WRITE_ATTRIBUTES, os::fs::file_share_all, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT);
-		if (!File)
-			return false;
-
-		return File.SetTime(CreationTime, LastAccessTime, LastWriteTime, ChangeTime);
-	};
-
 	retryable_ui_operation(
-		Implementation,
+		[&]{ return set_file_time(Name, CreationTime, LastAccessTime, LastWriteTime, ChangeTime); },
 		Name, lng::MSetAttrTimeCannotFor, SkipErrors);
 }
 
+#ifdef _WIN32
 static bool set_file_sparse(string_view const Name, bool const State)
 {
 	const os::fs::file File(Name, FILE_WRITE_DATA, os::fs::file_share_all, nullptr, OPEN_EXISTING);
@@ -185,12 +186,14 @@ void ESetFileSparse(string_view const Name, bool const State, os::fs::attributes
 		without_ro(Name, CurrentAttributes, Implementation),
 		Name, lng::MSetAttrSparseCannotFor, SkipErrors);
 }
+#endif
 
 void ESetFileOwner(const string& Computer, string_view const Name, const string& Owner, bool& SkipErrors)
 {
 	retryable_ui_operation([&]{ return os::fs::set_file_owner(Name, Computer, Owner); }, Name, lng::MSetAttrOwnerCannotFor, SkipErrors);
 }
 
+#ifdef _WIN32
 void EDeleteReparsePoint(string_view const Name, os::fs::attributes const CurrentAttributes, bool& SkipErrors)
 {
 	if (!(CurrentAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
@@ -198,6 +201,7 @@ void EDeleteReparsePoint(string_view const Name, os::fs::attributes const Curren
 
 	retryable_ui_operation([&]{ return DeleteReparsePoint(Name); }, Name, lng::MSetAttrReparsePointCannotFor, SkipErrors);
 }
+#endif
 
 void enum_attributes(function_ref<bool(os::fs::attributes, wchar_t)> const Pred)
 {
@@ -246,3 +250,40 @@ void enum_attributes(function_ref<bool(os::fs::attributes, wchar_t)> const Pred)
 			break;
 	}
 }
+
+#if defined(ENABLE_TESTS) && !defined(_WIN32)
+#include "testing.hpp"
+#include <filesystem>
+#include <unistd.h>
+
+TEST_CASE("fileattr.posix.attributes")
+{
+	string Letters;
+	enum_attributes([&](os::fs::attributes Attribute, wchar_t Letter)
+	{
+		if (Attribute & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+			Letters += Letter;
+		return true;
+	});
+	REQUIRE(Letters == L"RHDL");
+}
+
+TEST_CASE("fileattr.posix.time")
+{
+	string Temp;
+	REQUIRE(os::fs::GetTempPath(Temp));
+	auto Path = os::fs::to_native(Temp + L"far-fileattr-XXXXXX");
+	REQUIRE(mkdtemp(Path.data()));
+	SCOPE_EXIT{ std::filesystem::remove_all(Path); };
+
+	const auto Name = os::fs::from_native(Path) + L"/link";
+	REQUIRE(symlink("missing", os::fs::to_native(Name).c_str()) == 0);
+	const auto Time = os::chrono::nt_clock::from_time_t(1700000000);
+	REQUIRE(set_file_time(Name, {}, {}, Time, {}));
+	os::fs::find_data Data;
+	REQUIRE(os::fs::get_find_data(Name, Data));
+	REQUIRE(Data.LastWriteTime == Time);
+	REQUIRE_FALSE(set_file_time(Name, Time, {}, {}, {}));
+	REQUIRE(errno == ENOTSUP);
+}
+#endif

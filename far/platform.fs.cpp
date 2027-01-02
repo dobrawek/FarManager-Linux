@@ -4872,6 +4872,59 @@ WARNING_POP()
 			return true;
 		}
 	}
+	bool set_file_owner(string_view const Object, string const& Computer, string const& Owner)
+	{
+		if (!Computer.empty())
+		{
+			errno = ENOTSUP;
+			return false;
+		}
+
+		const auto Name = to_native(Owner);
+		if (Name.empty())
+		{
+			errno = EINVAL;
+			return false;
+		}
+
+		uid_t Uid{};
+		for (std::vector<char> Buffer(1024);; Buffer.resize(Buffer.size() * 2))
+		{
+			passwd Data, *User{};
+			const auto Result = getpwnam_r(Name.c_str(), &Data, Buffer.data(), Buffer.size(), &User);
+			if (Result == ERANGE)
+				continue;
+
+			if (Result)
+			{
+				errno = Result;
+				return false;
+			}
+
+			if (User)
+				Uid = User->pw_uid;
+			else
+			{
+				// get_file_owner returns the decimal UID for an unknown account.
+				const auto End = Name.data() + Name.size();
+				const auto Parsed = std::from_chars(Name.data(), End, Uid);
+				if (Parsed.ec != std::errc{} || Parsed.ptr != End || Uid == static_cast<uid_t>(-1))
+				{
+					errno = EINVAL;
+					return false;
+				}
+			}
+			break;
+		}
+
+		const auto Path = native_path(Object);
+		struct statx Status;
+		if (!get_link_status(Path, Status))
+			return false;
+
+		// Avoid clearing set-ID bits or capabilities on a no-op chown.
+		return Status.stx_uid == Uid || lchown(Path.c_str(), Uid, static_cast<gid_t>(-1)) == 0;
+	}
 #endif
 
 	bool GetFileTimeSimple(const string_view FileName, chrono::time_point* const CreationTime, chrono::time_point* const LastAccessTime, chrono::time_point* const LastWriteTime, chrono::time_point* const ChangeTime)
@@ -5843,6 +5896,9 @@ TEST_CASE("fs.posix.create_file")
 	REQUIRE(File);
 	const auto Descriptor = os::terminal::to_descriptor(File.native_handle());
 	REQUIRE(write(Descriptor, "x", 1) == 1);
+	REQUIRE_FALSE(os::fs::create_file(Name, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr, true));
+	REQUIRE(errno == ENOTSUP);
+	REQUIRE(lseek(Descriptor, 0, SEEK_END) == 1);
 	REQUIRE_FALSE(os::fs::create_file(Name, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, File.native_handle()));
 	REQUIRE(errno == ENOTSUP);
 	File.close();
@@ -6895,6 +6951,14 @@ TEST_CASE("fs.posix.owner")
 	REQUIRE(symlink("missing", os::fs::to_native(Dir / L"link"sv).c_str()) == 0);
 	REQUIRE(os::fs::get_file_owner(Dir / L"link"sv, {}, LinkOwner));
 	REQUIRE(LinkOwner == Owner);
+	REQUIRE(os::fs::set_file_owner(Dir / L"link"sv, {}, LinkOwner));
+	REQUIRE(os::fs::set_file_owner(Dir.path(), {}, std::to_wstring(geteuid())));
+	REQUIRE_FALSE(os::fs::set_file_owner(Dir.path(), {}, L""s));
+	REQUIRE(errno == EINVAL);
+	REQUIRE_FALSE(os::fs::set_file_owner(Dir.path(), L"computer"s, Owner));
+	REQUIRE(errno == ENOTSUP);
+	REQUIRE_FALSE(os::fs::set_file_owner(Dir / L"missing"sv, {}, Owner));
+	REQUIRE(errno == ENOENT);
 
 	REQUIRE(!os::fs::get_file_owner(Dir / L"missing"sv, {}, Owner));
 	REQUIRE(errno == ENOENT);

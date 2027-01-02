@@ -165,6 +165,7 @@ READY_SRCS = \
 	codepage_selection.cpp \
 	color_picker.cpp \
 	color_picker_256.cpp \
+	color_picker_rgb.cpp \
 	colormix.cpp \
 	common.tests.cpp \
 	components.cpp \
@@ -191,11 +192,15 @@ READY_SRCS = \
 	editor.cpp \
 	encoding.cpp \
 	exception.cpp \
+	exception_handler.cpp \
+	exception_handler_test.cpp \
+	execute.cpp \
 	eol.cpp \
 	FarDlgBuilder.cpp \
 	farversion.cpp \
 	fastfind.cpp \
 	file_io.cpp \
+	fileattr.cpp \
 	fileedit.cpp \
 	filefilter.cpp \
 	filefilterparams.cpp \
@@ -204,6 +209,7 @@ READY_SRCS = \
 	filepanels.cpp \
 	filestr.cpp \
 	filesystemwatcher.cpp \
+	findfile.cpp \
 	filetype.cpp \
 	fileview.cpp \
 	flink.cpp \
@@ -225,6 +231,7 @@ READY_SRCS = \
 	log.cpp \
 	lockscrn.cpp \
 	macro.cpp \
+	macroapi.cpp \
 	main.cpp \
 	manager.cpp \
 	map_file.cpp \
@@ -305,6 +312,7 @@ check: $(patsubst %.cpp,$(OBJDIR)%.o,$(READY_SRCS))
 TEST_SRCS = \
 	clipboard.cpp \
 	codepage.cpp \
+	color_picker_rgb.cpp \
 	components.cpp \
 	console.cpp \
 	cvtname.cpp \
@@ -314,16 +322,21 @@ TEST_SRCS = \
 	edit.cpp \
 	encoding.cpp \
 	exception.cpp \
+	exception_handler.cpp \
+	execute.cpp \
 	farversion.cpp \
 	eol.cpp \
+	fileattr.cpp \
 	filepanels.cpp \
 	filestr.cpp \
 	filesystemwatcher.cpp \
+	findfile.cpp \
 	flink.cpp \
 	format.cpp \
 	keyboard.cpp \
 	locale.cpp \
 	log.cpp \
+	macroapi.cpp \
 	network.cpp \
 	new_handler.cpp \
 	notification.cpp \
@@ -336,10 +349,12 @@ TEST_SRCS = \
 	platform.env.cpp \
 	platform.fs.cpp \
 	platform.memory.cpp \
+	platform.security.cpp \
 	platform.terminal.cpp \
 	platform.version.cpp \
 	plugapi.cpp \
 	RegExp.cpp \
+	scantree.cpp \
 	string_sort.cpp \
 	string_utils.cpp \
 	taskbar.cpp \

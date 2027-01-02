@@ -1959,6 +1959,11 @@ namespace os::terminal
 		}
 	}
 
+	void leave_on_crash()
+	{
+		leave_session();
+	}
+
 	device::device()
 	{
 		// There is nobody to report the error to. Whoever needs it will try again.

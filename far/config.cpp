@@ -181,10 +181,12 @@ void Options::SystemSettings()
 	Builder.AddCheckbox(lng::MConfigSaveViewHistory, SaveViewHistory);
 	Builder.AddCheckbox(lng::MConfigRegisteredTypes, UseRegisteredTypes);
 	Builder.AddCheckbox(lng::MConfigUpdateEnvironment, UpdateEnvironment);
+#ifdef _WIN32
 	Builder.AddText(lng::MConfigElevation);
 	Builder.AddCheckbox(lng::MConfigElevationModify, StoredElevationMode, ELEVATION_MODIFY_REQUEST).Indent(4);
 	Builder.AddCheckbox(lng::MConfigElevationRead, StoredElevationMode, ELEVATION_READ_REQUEST).Indent(4);
 	Builder.AddCheckbox(lng::MConfigElevationUsePrivileges, StoredElevationMode, ELEVATION_USE_PRIVILEGES).Indent(4);
+#endif
 
 	static const DialogBuilderListItem SortingMethods[] =
 	{
@@ -717,7 +719,7 @@ void Options::SetConfirmations()
 void Options::PluginsManagerSettings()
 {
 	DialogBuilder Builder(lng::MPluginsManagerSettingsTitle, L"PluginsManagerSettings"sv);
-#ifndef NO_WRAPPER
+#if defined(_WIN32) && !defined(NO_WRAPPER)
 	Builder.AddCheckbox(lng::MPluginsManagerOEMPluginsSupport, LoadPlug.OEMPluginsSupport);
 #endif // NO_WRAPPER
 	Builder.AddCheckbox(lng::MPluginsManagerScanSymlinks, LoadPlug.ScanSymlinks);
@@ -2163,7 +2165,7 @@ void Options::InitConfigsData()
 		{FSSF_PRIVATE,           NKeySystem,                 L"MsWheelThreshold"sv,              MsWheelThreshold, 0},
 		{FSSF_PRIVATE,           NKeySystem,                 L"MultiCopy"sv,                     CMOpt.MultiCopy, false},
 		{FSSF_PRIVATE,           NKeySystem,                 L"MultiMakeDir"sv,                  MultiMakeDir, false},
-#ifndef NO_WRAPPER
+#if defined(_WIN32) && !defined(NO_WRAPPER)
 		{FSSF_PRIVATE,           NKeySystem,                 L"OEMPluginsSupport"sv,             LoadPlug.OEMPluginsSupport, true},
 #endif // NO_WRAPPER
 		{FSSF_SYSTEM,            NKeySystem,                 L"PluginMaxReadData"sv,             PluginMaxReadData, 0x20000},

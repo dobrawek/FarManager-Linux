@@ -1105,7 +1105,12 @@ string Panel::CreateFullPathName(string_view const Name, bool const Directory, b
 	/* $ 29.01.2001 VVM
 	  + По CTRL+ALT+F в командную строку сбрасывается UNC-имя текущего файла. */
 	if (UNC)
+#ifdef _WIN32
 		FullName = ConvertNameToUNC(FullName);
+#else
+		// Network mounts are local paths. Their source is not necessarily a UNC name.
+		FullName = ConvertNameToReal(FullName);
+#endif
 
 	// $ 20.10.2000 SVS Сделаем фичу Ctrl-F опциональной!
 	if (Global->Opt->PanelCtrlFRule)

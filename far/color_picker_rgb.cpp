@@ -55,6 +55,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 //----------------------------------------------------------------------------
 
+#ifdef _WIN32
 static bool pick_color_rgb_gui(COLORREF& Color, std::array<COLORREF, 16>& CustomColors)
 {
 	if (!os::is_interactive_user_session())
@@ -86,6 +87,7 @@ static bool pick_color_rgb_gui(COLORREF& Color, std::array<COLORREF, 16>& Custom
 
 	return true;
 }
+#endif
 
 
 using namespace color_picker_common;
@@ -160,7 +162,9 @@ enum color_rgb_dialog_items
 	cd_separator,
 
 	cd_button_ok,
+#ifdef _WIN32
 	cd_button_system,
+#endif
 	cd_button_cancel,
 
 	cd_count
@@ -171,7 +175,7 @@ using rgb_context = rgb_context_t<rgb, color_rgb_dialog_items>;
 struct color_rgb_state
 {
 	using items = color_rgb_dialog_items;
-	using rgb_context = rgb_context;
+	using rgb_context = ::rgb_context;
 	static constexpr size_t Depth = 256;
 
 	COLORREF CurColor{};
@@ -513,6 +517,7 @@ intptr_t color_rgb_state::GetColorDlgProc(Dialog* Dlg, intptr_t Msg, intptr_t Pa
 				zoom(Dlg, *this);
 				return true;
 
+#ifdef _WIN32
 			case cd_button_system:
 				{
 					const auto SavedColor = CurColor;
@@ -539,6 +544,7 @@ intptr_t color_rgb_state::GetColorDlgProc(Dialog* Dlg, intptr_t Msg, intptr_t Pa
 					}
 				}
 				return true;
+#endif
 
 			case cd_button_save:
 				{
@@ -698,14 +704,18 @@ static bool pick_color_rgb_tui(COLORREF& Color, [[maybe_unused]] std::array<COLO
 		{ DI_TEXT,        {{-1, ButtonY-1}, {0, ButtonY-1}}, DIF_SEPARATOR, },
 
 		{ DI_BUTTON,      {{0, ButtonY}, {0, ButtonY}}, DIF_CENTERGROUP | DIF_DEFAULTBUTTON, msg(lng::MOk), },
+#ifdef _WIN32
 		{ DI_BUTTON,      {{0, ButtonY}, {0, ButtonY}}, DIF_CENTERGROUP, msg(lng::MSetColorSystemDialog), },
+#endif
 		{ DI_BUTTON,      {{0, ButtonY}, {0, ButtonY}}, DIF_CENTERGROUP, msg(lng::MCancel), },
 	});
 
 	ColorDlg[cd_cube_first].Flags |= DIF_GROUP;
 
+#ifdef _WIN32
 	if (!os::is_interactive_user_session())
 		ColorDlg[cd_button_system].Flags |= DIF_DISABLE;
+#endif
 
 	color_rgb_state ColorState
 	{
@@ -759,3 +769,29 @@ bool pick_color_rgb(COLORREF& Color, std::array<COLORREF, 16>& CustomColors)
 {
 	return pick_color_rgb_tui(Color, CustomColors);
 }
+
+#ifdef ENABLE_TESTS
+#include "testing.hpp"
+
+TEST_CASE("color_picker.rgb.cube")
+{
+	color_rgb_state State{};
+	State.CurColor = RGB(0x12, 0x34, 0x56);
+	init_cube(State);
+	REQUIRE(State.Cube.Slice == 1);
+
+	State.Cube.Index = cube_rc_mapping[0x35];
+	const auto Coarse = cube_rgb(State, State.Cube.Index);
+	REQUIRE(colors::to_color(Coarse) == RGB(0x10, 0x30, 0x50));
+	REQUIRE(match_rgb(Coarse, State.as_rgb(), false));
+	REQUIRE_FALSE(match_rgb(Coarse, State.as_rgb(), true));
+
+	State.OuterCube = State.Cube;
+	State.IsZoomed = true;
+	State.Cube.Slice = 2;
+	State.Cube.Index = cube_rc_mapping[0x46];
+	const auto Fine = cube_rgb(State, State.Cube.Index);
+	REQUIRE(match_rgb(Fine, State.as_rgb(), true));
+	REQUIRE(colors::to_color(Fine) == State.CurColor);
+}
+#endif

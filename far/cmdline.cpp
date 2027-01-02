@@ -1197,7 +1197,9 @@ void CommandLine::ExecString(execute_info& Info)
 			Info.Command.erase(0, Info.Command.find_first_not_of(L"@"sv));
 		}
 
+#ifdef _WIN32
 		ExpandOSAliases(Info.Command);
+#endif
 
 		if (!ExtractIfExistCommand(Info.Command))
 		{

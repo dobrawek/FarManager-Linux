@@ -53,7 +53,9 @@ string ConvertNameToShort(string_view Object);
 
 string ConvertNameToLong(string_view Object);
 
+#ifdef _WIN32
 string ConvertNameToUNC(string_view Object);
+#endif
 
 void PrepareDiskPath(string &strPath, bool CheckFullPath=true);
 

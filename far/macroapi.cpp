@@ -83,6 +83,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // External:
 #include "format.hpp"
+#ifndef _WIN32
+#include <charconv>
+#endif
 
 //----------------------------------------------------------------------------
 static bool ToDouble(long long v, double& d)
@@ -426,7 +429,7 @@ void KeyMacro::CallFar(intptr_t CheckCode, FarMacroCall* Data)
 		return api.PushValue(console.GetTitle());
 
 	case MCODE_V_FAR_PID:
-		return api.PushValue(GetCurrentProcessId());
+		return api.PushValue(os::get_current_process_id());
 
 	case MCODE_V_FAR_UPTIME:
 		return api.PushValue(Global->FarUpTime() / 1ms);
@@ -1411,7 +1414,11 @@ static void SplitPath(string_view const FullPath, string& Dest, int Flags)
 {
 	size_t DirOffset = 0;
 	const auto RootType = ParsePath(FullPath, &DirOffset);
+#ifdef _WIN32
 	const auto Root = DeleteEndSlash(FullPath.substr(0, RootType == root_type::unknown? 0 : DirOffset));
+#else
+	const auto Root = FullPath.substr(0, RootType == root_type::unknown? 0 : DirOffset);
+#endif
 	auto Path = FullPath.substr(Root.size());
 	const auto FileName = PointToName(Path);
 	Path.remove_suffix(FileName.size());
@@ -1461,6 +1468,7 @@ void FarMacroApi::atoiFunc() const
 // N=Window.Scroll(Lines[,Axis])
 void FarMacroApi::windowscrollFunc() const
 {
+#ifdef _WIN32
 	if (!Global->Opt->WindowMode)
 		return PushBoolean(false);
 
@@ -1475,7 +1483,23 @@ void FarMacroApi::windowscrollFunc() const
 	}
 
 	PushBoolean(console.ScrollWindow(Lines, Columns));
+#else
+	// The scrollback belongs to the terminal, outside the VT screen.
+	PushBoolean(false);
+#endif
 }
+
+#ifndef _WIN32
+static string integer_string(long long Value, int Radix)
+{
+	// Like the plugin API, only decimal uses a sign. Other bases use all 64 bits.
+	char Buffer[std::numeric_limits<unsigned long long>::digits];
+	const auto End = Radix == 10?
+		std::to_chars(std::begin(Buffer), std::end(Buffer), Value) :
+		std::to_chars(std::begin(Buffer), std::end(Buffer), static_cast<unsigned long long>(Value), Radix);
+	return string(Buffer, End.ptr);
+}
+#endif
 
 // S=itoa(N[,radix])
 void FarMacroApi::itowFunc() const
@@ -1484,13 +1508,17 @@ void FarMacroApi::itowFunc() const
 
 	if (Params[0].isNumber())
 	{
-		wchar_t value[65];
 		auto Radix = static_cast<int>(Params[1].toInteger());
 
 		if (Radix < 2 || Radix > 36)
 			Radix = 10;
 
+#ifdef _WIN32
+		wchar_t value[65];
 		Params[0] = TVar(_i64tow(Params[0].toInteger(), value, Radix));
+#else
+		Params[0] = integer_string(Params[0].toInteger(), Radix);
+#endif
 	}
 
 	PushValue(Params[0]);
@@ -1720,8 +1748,13 @@ void FarMacroApi::xlatFunc() const
 // N=beep([N])
 void FarMacroApi::beepFunc() const
 {
+#ifdef _WIN32
 	const auto Params = parseParams(1);
 	PushBoolean(MessageBeep(static_cast<unsigned>(Params[0].asInteger())) != FALSE);
+#else
+	// VT has one bell and no different notification sounds.
+	PushBoolean(console.Write(L"\a"sv));
+#endif
 }
 
 /*
@@ -1738,6 +1771,7 @@ Res=kbdLayout([N])
 // N=kbdLayout([N])
 void FarMacroApi::kbdLayoutFunc() const
 {
+#ifdef _WIN32
 	const auto Params = parseParams(1);
 	const auto dwLayout = static_cast<DWORD>(Params[0].asInteger());
 
@@ -1771,6 +1805,10 @@ void FarMacroApi::kbdLayoutFunc() const
 	}
 
 	PushValue(Ret? std::bit_cast<intptr_t>(RetLayout) : 0);
+#else
+	// Zero is the failure result: the terminal cannot report or switch layouts.
+	PushValue(0);
+#endif
 }
 
 // S=prompt(["Title"[,"Prompt"[,flags[, "Src"[, "History"]]]]])
@@ -2113,9 +2151,6 @@ void FarMacroApi::menushowFunc() const
 		return KeyProcessed;
 	});
 
-	// ReSharper disable once CppTooWideScope
-	wchar_t temp[65];
-
 	if (Menu->GetExitCode() >= 0)
 	{
 		const auto GetItemName = [&](size_t const Index)
@@ -2154,8 +2189,7 @@ void FarMacroApi::menushowFunc() const
 			{
 				if (bResultAsIndex)
 				{
-					_i64tow(SelectedPos+1,temp,10);
-					Result=temp;
+					Result = str(SelectedPos + 1);
 				}
 				else
 					Result = GetItemName(SelectedPos);
@@ -2338,6 +2372,7 @@ void FarMacroApi::panelfexistFunc() const
 */
 void FarMacroApi::flockFunc() const
 {
+#ifdef _WIN32
 	const auto Params = parseParams(2);
 	int Ret = -1;
 	const auto stateFLock = static_cast<int>(Params[1].asInteger());
@@ -2363,6 +2398,10 @@ void FarMacroApi::flockFunc() const
 		Ret=SetFLockState(vkKey,stateFLock);
 
 	PushValue(Ret);
+#else
+	// A terminal cannot query or change the keyboard LEDs.
+	PushValue(-1);
+#endif
 }
 
 // N=Dlg->SetFocus([ID])
@@ -2525,16 +2564,16 @@ void FarMacroApi::dlggetvalueFunc() const
 				switch (InfoID)
 				{
 					case 1: Ret=ItemType;   break;
-					case 2: Ret=Item.X1;    break;
-					case 3: Ret=Item.Y1;    break;
-					case 4: Ret=Item.X2;    break;
-					case 5: Ret=Item.Y2;    break;
+					case 2: Ret = static_cast<long long>(Item.X1);    break;
+					case 3: Ret = static_cast<long long>(Item.Y1);    break;
+					case 4: Ret = static_cast<long long>(Item.X2);    break;
+					case 5: Ret = static_cast<long long>(Item.Y2);    break;
 					case 6: Ret=(Item.Flags&DIF_FOCUS)!=0; break;
 					case 7:
 					{
 						if (ItemType == DI_CHECKBOX || ItemType == DI_RADIOBUTTON)
 						{
-							Ret=Item.Selected;
+							Ret = static_cast<long long>(Item.Selected);
 						}
 						else if (ItemType == DI_COMBOBOX || ItemType == DI_LISTBOX)
 						{
@@ -2679,27 +2718,27 @@ void FarMacroApi::editorposFunc() const
 		switch (What)
 		{
 		case 1: // CurLine
-			Ret=ei.CurLine+1;
+			Ret = static_cast<long long>(ei.CurLine) + 1;
 			break;
 
 		case 2: // CurPos
-			Ret=ei.CurPos+1;
+			Ret = static_cast<long long>(ei.CurPos) + 1;
 			break;
 
 		case 3: // CurTabPos
-			Ret=ei.CurTabPos+1;
+			Ret = static_cast<long long>(ei.CurTabPos) + 1;
 			break;
 
 		case 4: // TopScreenLine
-			Ret=ei.TopScreenLine+1;
+			Ret = static_cast<long long>(ei.TopScreenLine) + 1;
 			break;
 
 		case 5: // LeftPos
-			Ret=ei.LeftPos+1;
+			Ret = static_cast<long long>(ei.LeftPos) + 1;
 			break;
 
 		case 6: // Overtype
-			Ret=ei.Overtype;
+			Ret = static_cast<long long>(ei.Overtype);
 			break;
 		}
 		break;
@@ -2760,7 +2799,7 @@ void FarMacroApi::editorposFunc() const
 			if (Result)
 				CurrentEditor->EditorControl(ECTL_REDRAW, 0, nullptr);
 
-			Ret = Result;
+			Ret = static_cast<long long>(Result);
 			break;
 		}
 	}
@@ -3706,7 +3745,7 @@ void FarMacroApi::pluginloadFunc() const
 	const auto Params = parseParams(2);
 	const auto& ForceLoad = Params[1];
 	const auto& DllPath = Params[0].asString();
-	const TVar Ret(pluginapi::apiPluginsControl(nullptr, !ForceLoad.asInteger()?PCTL_LOADPLUGIN:PCTL_FORCEDLOADPLUGIN, 0, UNSAFE_CSTR(DllPath)));
+	const TVar Ret(static_cast<long long>(pluginapi::apiPluginsControl(nullptr, !ForceLoad.asInteger()?PCTL_LOADPLUGIN:PCTL_FORCEDLOADPLUGIN, 0, UNSAFE_CSTR(DllPath))));
 	PushValue(Ret);
 }
 
@@ -3742,7 +3781,9 @@ void FarMacroApi::testfolderFunc() const
 
 	if (tmpVar.isString())
 	{
+#ifdef _WIN32
 		SCOPED_ACTION(elevation::suppress);
+#endif
 		Ret = static_cast<long long>(TestFolder(tmpVar.asString()));
 	}
 
@@ -3752,6 +3793,16 @@ void FarMacroApi::testfolderFunc() const
 #ifdef ENABLE_TESTS
 
 #include "testing.hpp"
+
+#ifndef _WIN32
+TEST_CASE("macro.posix.itoa")
+{
+	REQUIRE(integer_string(-1, 16) == L"ffffffffffffffff");
+	REQUIRE(integer_string(std::numeric_limits<long long>::min(), 10) == L"-9223372036854775808");
+	REQUIRE(integer_string(35, 36) == L"z");
+	REQUIRE(integer_string(-1, 2) == string(64, L'1'));
+}
+#endif
 
 TEST_CASE("macro.ToDouble")
 {
@@ -3819,6 +3870,7 @@ TEST_CASE("macro.splitpath")
 	}
 	Tests[]
 	{
+#ifdef _WIN32
 		{ L"C:"sv,                                L"C:"sv,                {},            {},        {},        },
 		{ L"C:\\"sv,                              L"C:"sv,                L"\\"sv,       {},        {},        },
 		{ L"C:\\path"sv,                          L"C:"sv,                L"\\"sv,       L"path"sv, {},        },
@@ -3836,6 +3888,13 @@ TEST_CASE("macro.splitpath")
 		{ L"\\\\server\\share\\path\\file"sv,     L"\\\\server\\share"sv, L"\\path\\"sv, L"file"sv, {},        },
 		{ L"\\\\server\\share\\path\\.ext"sv,     L"\\\\server\\share"sv, L"\\path\\"sv, {},        L".ext"sv, },
 		{ L"\\\\server\\share\\path\\file.ext"sv, L"\\\\server\\share"sv, L"\\path\\"sv, L"file"sv, L".ext"sv, },
+#else
+		{ L"/"sv, L"/"sv, {}, {}, {} },
+		{ L"/tmp/name.ext"sv, L"/"sv, L"tmp/"sv, L"name"sv, L".ext"sv },
+		{ L"//tmp/"sv, L"//"sv, L"tmp/"sv, {}, {} },
+		{ L"dir/name\\part"sv, {}, L"dir/"sv, L"name\\part"sv, {} },
+		{ L".profile"sv, {}, {}, {}, L".profile"sv },
+#endif
 	};
 
 	for (const auto& i: Tests)

@@ -404,7 +404,7 @@ Plugin* PluginManager::FindPlugin(const string_view ModuleName) const
 void PluginManager::LoadFactories()
 {
 	PluginFactories.emplace_back(std::make_unique<native_plugin_factory>(this));
-#ifndef NO_WRAPPER
+#if defined(_WIN32) && !defined(NO_WRAPPER)
 	if (Global->Opt->LoadPlug.OEMPluginsSupport)
 		PluginFactories.emplace_back(CreateOemPluginFactory(this));
 #endif // NO_WRAPPER

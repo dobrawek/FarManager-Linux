@@ -231,7 +231,11 @@ bool ScanTree::GetNextName(os::fs::find_data& fdata,string &strFullName)
 				RealPath = nt_path(ConvertNameToReal(RealPath));
 
 			//recursive symlinks guard
-			if (!ScanItems.back().ActiveDirectories.contains(RealPath))
+			if (!ScanItems.back().ActiveDirectories.contains(RealPath)
+#ifndef _WIN32
+				&& (!m_Filter || m_Filter(RealPath, is_link))
+#endif
+			)
 			{
 				CutToSlash(strFindPath);
 				path::append(strFindPath, fdata.FileName, strFindMask);
@@ -275,6 +279,11 @@ void ScanTree::SkipDir()
 
 	{
 		const auto& Current = ScanItems.back();
+#ifndef _WIN32
+		// If we did not push a child, SkipDir must not pop its parent.
+		if (m_Filter && Current.Find)
+			return;
+#endif
 		if (!Flags.Check(TREE_SCANSYMLINK) &&
 			Current.Find &&
 			Current.Iterator != Current.Find->end() &&

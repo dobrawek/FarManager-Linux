@@ -645,7 +645,9 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 
 		DiskMenuWidths Widths;
 
+#ifdef _WIN32
 		std::optional<elevation::suppress> DE(std::in_place);
+#endif
 		auto& DriveMode = Global->Opt->ChangeDriveMode;
 
 #ifdef _WIN32
@@ -790,7 +792,10 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 					break;
 				}
 #else
-				NewItem.AssociatedPath = Location.Source;
+				if (NewItem.DriveType == DRIVE_REMOTE)
+					DriveLocalToRemoteName(true, RootDirectory, NewItem.AssociatedPath);
+				else if (Location.Source.starts_with(L"/dev/"sv))
+					NewItem.AssociatedPath = Location.Source;
 #endif
 			}
 
@@ -876,7 +881,9 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 			AddPluginItems(*ChDisk, Pos, static_cast<int>(Items.size()), SetSelected);
 		}
 
+#ifdef _WIN32
 		DE.reset();
+#endif
 
 		int X = PanelRect.left + 5;
 
@@ -1239,8 +1246,12 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 			if (os::fs::drive::get_type(CurDir) == DRIVE_NO_ROOT_DIR)
 			{
 				// get_type can return DRIVE_NO_ROOT_DIR when we can't access the path
+#ifdef _WIN32
 				if (!ElevationRequired(ELEVATION_READ_REQUEST))
 					return ChDisk->GetSelectPos();
+#else
+				return ChDisk->GetSelectPos();
+#endif
 			}
 
 			return -1;

@@ -177,6 +177,10 @@ namespace os::terminal
 		m_LastClick;
 	};
 
+	// Restores the terminal when the process is about to die. Async-signal-safe.
+	// For those who handle fatal signals on their own: the existing handlers are not replaced, so nobody else will do it.
+	void leave_on_crash();
+
 	// The terminal behind the standard descriptors. The errors are in errno.
 	class device
 	{

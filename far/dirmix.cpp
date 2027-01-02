@@ -207,7 +207,9 @@ int TestFolder(string_view const Path)
 	}
 
 	{
+#ifdef _WIN32
 		SCOPED_ACTION(elevation::suppress);
+#endif
 		if (os::fs::is_file(Path))
 			return TSTFLD_ERROR;
 	}

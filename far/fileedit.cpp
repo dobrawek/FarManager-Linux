@@ -976,7 +976,9 @@ long long FileEditor::VMProcess(int OpCode, void* vParam, long long iParam)
 
 bool FileEditor::ProcessKey(const Manager::Key& Key)
 {
+#ifdef _WIN32
 	elevation::instance().ResetApprove();
+#endif
 
 	return ReProcessKey(Key, false);
 }
@@ -2077,7 +2079,9 @@ bool FileEditor::SaveAction(bool const SaveAsIntention)
 
 bool FileEditor::ProcessMouse(const MOUSE_EVENT_RECORD *MouseEvent)
 {
+#ifdef _WIN32
 	elevation::instance().ResetApprove();
+#endif
 
 	if (!m_windowKeyBar->ProcessMouse(MouseEvent))
 	{

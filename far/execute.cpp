@@ -41,7 +41,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "keyboard.hpp"
 #include "ctrlobj.hpp"
 #include "cmdline.hpp"
+#ifdef _WIN32
 #include "elevation.hpp"
+#endif
 #include "encoding.hpp"
 #include "interf.hpp"
 #include "message.hpp"
@@ -66,7 +68,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "platform.hpp"
 #include "platform.env.hpp"
 #include "platform.fs.hpp"
+#ifdef _WIN32
 #include "platform.process.hpp"
+#endif
 
 // Common:
 #include "common.hpp"
@@ -75,9 +79,20 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // External:
 #include "format.hpp"
+#ifndef _WIN32
+#include "common/enum_substrings.hpp"
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <unistd.h>
+#include <thread>
+#endif
 
 //----------------------------------------------------------------------------
 
+#ifdef _WIN32
 static bool FindObject(string_view const Command, string& strDest)
 {
 	const auto Module = unquote(Command);
@@ -350,6 +365,7 @@ static bool PartCmdLine(string_view const FullCommand, string& Command, string& 
 	return true;
 }
 
+#endif
 static auto full_command(string_view const Command, string_view const Parameters)
 {
 	return Parameters.empty()? string(Command) : concat(Command, L' ', Parameters);
@@ -368,6 +384,7 @@ void OpenFolderInShell(string_view const Folder)
 	Execute(Info);
 }
 
+#ifdef _WIN32
 [[nodiscard]]
 static bool wait_for_process(os::handle const& Process, int const ConsoleDetachKey)
 {
@@ -669,6 +686,7 @@ static bool execute_shell(string const& Command, string const& Parameters, strin
 	return true;
 }
 
+#endif
 class external_execution_context
 {
 public:
@@ -718,6 +736,7 @@ private:
 	uintptr_t ConsoleOutputCP = console.GetOutputCodepage();
 };
 
+#ifdef _WIN32
 static bool execute_impl(
 	const execute_info& Info,
 	function_ref<void(bool NoWait)> const ConsoleActivator,
@@ -836,8 +855,229 @@ static bool execute_impl(
 	return execute_process() || execute_shell();
 }
 
+#else
+string quote_for_shell(string_view const Name)
+{
+	string Result{ L"'" };
+	for (const auto i: Name)
+	{
+		if (i == L'\'')
+			Result += L"'\\''"sv;
+		else
+			Result += i;
+	}
+	Result += L'\'';
+	return Result;
+}
+
+static int wait_for_child(pid_t const Pid, bool const Foreground)
+{
+	for (;;)
+	{
+		int Status;
+		if (waitpid(Pid, &Status, Foreground? WUNTRACED : 0) < 0)
+		{
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+
+		// Far has no job table. Do not leave a stopped foreground job
+		// holding the terminal with Far waiting for it forever.
+		if (WIFSTOPPED(Status))
+		{
+			kill(-Pid, SIGCONT);
+			continue;
+		}
+		return WIFSIGNALED(Status)? 128 + WTERMSIG(Status) : WEXITSTATUS(Status);
+	}
+}
+
+int execute_posix(execute_info const& Info, string_view const Shell, string_view const ShellArguments)
+{
+	const auto fail = [](int const Error)
+	{
+		errno = Error;
+		return -1;
+	};
+
+	if (Info.RunAs)
+		return fail(ENOTSUP);
+
+	const auto Directory = os::fs::to_native(Info.Directory.empty()? os::fs::get_current_directory() : Info.Directory);
+	auto Command = os::fs::to_native(Info.Command);
+	if (Directory.empty() || Command.empty())
+		return fail(EINVAL);
+
+	// Only command lines go through the shell. Panel names and URLs must
+	// remain one literal argument even if they contain shell syntax.
+	std::vector<std::string> Args;
+	switch (Info.SourceMode)
+	{
+	case execute_info::source_mode::unknown:
+	{
+		Args.emplace_back(os::fs::to_native(Shell));
+		if (Args.front().empty())
+			return fail(EINVAL);
+
+		bool Inserted = false;
+		for (const auto Arg: enum_tokens_with_quotes(ShellArguments, L" \t"sv))
+		{
+			if (Arg.empty())
+				continue;
+			if (Arg == L"{0}"sv)
+			{
+				if (Inserted)
+					return fail(EINVAL);
+				// A leading '-' must not become a shell option.
+				if (Command.starts_with('-'))
+					Command.insert(0, " ");
+				Args.emplace_back(std::move(Command));
+				Inserted = true;
+			}
+			else
+			{
+				if (auto Value = os::fs::to_native(Arg); !Value.empty())
+					Args.emplace_back(std::move(Value));
+				else
+					return fail(EINVAL);
+			}
+		}
+		if (!Inserted)
+			return fail(EINVAL);
+		break;
+	}
+
+	case execute_info::source_mode::known_executable:
+		if (!Command.contains('/'))
+			Command.insert(0, "./");
+		Args.emplace_back(std::move(Command));
+		break;
+
+	default:
+		if (Command.starts_with('-'))
+			Command.insert(0, "./");
+		Args = { "xdg-open", std::move(Command) };
+		break;
+	}
+
+	const auto pointers = [](std::vector<std::string>& Strings)
+	{
+		std::vector<char*> Result;
+		for (auto& i: Strings)
+			Result.emplace_back(i.data());
+		Result.emplace_back(nullptr);
+		return Result;
+	};
+
+	os::env::provider::strings const Environment;
+	std::vector<std::string> Variables;
+	for (const auto i: enum_substrings(Environment.data()))
+		if (!i.starts_with(L"PWD="sv))
+			Variables.emplace_back(os::fs::to_native(i));
+	if (Directory.starts_with('/'))
+		Variables.emplace_back("PWD=" + Directory);
+
+	auto const Argv = pointers(Args);
+	auto const Envp = pointers(Variables);
+
+	posix_spawn_file_actions_t Actions;
+	if (const auto Error = posix_spawn_file_actions_init(&Actions))
+		return fail(Error);
+	SCOPE_EXIT{ posix_spawn_file_actions_destroy(&Actions); };
+
+	posix_spawnattr_t Attributes;
+	if (const auto Error = posix_spawnattr_init(&Attributes))
+		return fail(Error);
+	SCOPE_EXIT{ posix_spawnattr_destroy(&Attributes); };
+
+	if (const auto Error = posix_spawn_file_actions_addchdir_np(&Actions, Directory.c_str()))
+		return fail(Error);
+	if (const auto Error = posix_spawn_file_actions_addclosefrom_np(&Actions, 3))
+		return fail(Error);
+
+	sigset_t Empty, Defaults;
+	sigemptyset(&Empty);
+	sigfillset(&Defaults);
+	if (const auto Error = posix_spawnattr_setsigmask(&Attributes, &Empty))
+		return fail(Error);
+	if (const auto Error = posix_spawnattr_setsigdefault(&Attributes, &Defaults))
+		return fail(Error);
+
+	const auto Background = Info.WaitMode == execute_info::wait_mode::no_wait;
+	const auto Foreground = !Background && tcgetpgrp(STDIN_FILENO) == getpgrp();
+	short Flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+	termios Saved{};
+	std::array<int, 3> FileFlags{};
+	if (Background)
+	{
+		Flags |= POSIX_SPAWN_SETSID;
+		for (int Fd = 0; Fd != 3; ++Fd)
+			if (const auto Error = posix_spawn_file_actions_addopen(&Actions, Fd, "/dev/null", Fd? O_WRONLY : O_RDONLY, 0))
+				return fail(Error);
+	}
+	else if (Foreground)
+	{
+		if (tcgetattr(STDIN_FILENO, &Saved))
+			return -1;
+
+		// Status flags (e.g. O_NONBLOCK) are shared with the child.
+		for (int Fd = 0; Fd != 3; ++Fd)
+			FileFlags[Fd] = isatty(Fd)? fcntl(Fd, F_GETFL) : -1;
+
+		// Transfer the terminal before exec, so even the first read is safe.
+		Flags |= POSIX_SPAWN_SETPGROUP;
+		if (const auto Error = posix_spawnattr_setpgroup(&Attributes, 0))
+			return fail(Error);
+		if (const auto Error = posix_spawn_file_actions_addtcsetpgrp_np(&Actions, STDIN_FILENO))
+			return fail(Error);
+	}
+	if (const auto Error = posix_spawnattr_setflags(&Attributes, Flags))
+		return fail(Error);
+
+	// The child may already have acquired the terminal when exec fails.
+	SCOPE_EXIT
+	{
+		if (!Foreground)
+			return;
+
+		const auto Error = errno;
+		sigset_t Block, Previous;
+		sigemptyset(&Block);
+		sigaddset(&Block, SIGTTOU);
+		pthread_sigmask(SIG_BLOCK, &Block, &Previous);
+		while (tcsetpgrp(STDIN_FILENO, getpgrp()) == -1 && errno == EINTR) {}
+		while (tcsetattr(STDIN_FILENO, TCSANOW, &Saved) == -1 && errno == EINTR) {}
+		for (int Fd = 0; Fd != 3; ++Fd)
+			if (FileFlags[Fd] >= 0)
+				fcntl(Fd, F_SETFL, FileFlags[Fd]);
+		pthread_sigmask(SIG_SETMASK, &Previous, nullptr);
+		errno = Error;
+	};
+
+	pid_t Pid;
+	if (const auto Error = posix_spawnp(&Pid, Argv.front(), &Actions, &Attributes, Argv.data(), Envp.data()))
+		return fail(Error);
+
+	if (!Background)
+		return wait_for_child(Pid, Foreground);
+
+	try
+	{
+		std::thread(wait_for_child, Pid, false).detach();
+	}
+	catch (std::system_error const&)
+	{
+		// The child is running already. Do not lose its exit status.
+		return wait_for_child(Pid, Foreground);
+	}
+	return 0;
+}
+#endif
+
 void Execute(execute_info& Info, function_ref<void(bool NoWait)> const ConsoleActivator)
 {
+#ifdef _WIN32
 	auto CurrentDirectory = Info.Directory.empty()? os::fs::get_current_directory() : Info.Directory;
 	// For funny names that end with spaces
 	// We do this for SetCurrentDirectory already
@@ -888,6 +1128,20 @@ void Execute(execute_info& Info, function_ref<void(bool NoWait)> const ConsoleAc
 		}
 	}
 
+#else
+	// Only plain file names can go through Far associations. Leave shell
+	// quoting, redirections and compound commands to the shell.
+	string Command, Parameters;
+	const auto UsingComspec = Info.Command.starts_with(L' ') || Info.Command.starts_with(L'\t') || Info.Command.find_first_of(L"\\\"'&|;()<>$*?[]{}~#`\n\r"sv) != string::npos;
+	if (!UsingComspec)
+	{
+		const auto Separator = Info.Command.find_first_of(L" \t"sv);
+		Command = Info.Command.substr(0, Separator);
+		if (Separator != string::npos)
+			Parameters = Info.Command.substr(Separator + 1);
+	}
+#endif
+
 	const auto IgnoreInternalAssociations =
 		!Info.UseAssociations ||
 		Info.SourceMode != execute_info::source_mode::unknown ||
@@ -922,6 +1176,7 @@ void Execute(execute_info& Info, function_ref<void(bool NoWait)> const ConsoleAc
 		GotoXY(LastX, LastY);
 	}
 
+#ifdef _WIN32
 	if (execute_impl(Info, ConsoleActivator, FullCommand, Command, Parameters, CurrentDirectory, UsingComspec))
 		return;
 
@@ -941,6 +1196,35 @@ void Execute(execute_info& Info, function_ref<void(bool NoWait)> const ConsoleAc
 	else
 		Strings = { msg(lng::MCannotExecute), Command };
 
+#else
+	auto Shell = os::env::expand(Global->Opt->Exec.Comspec);
+	if (Shell.empty() || Shell == L"%SHELL%"sv)
+		Shell = L"/bin/sh"sv;
+
+	const auto NoWait = Info.WaitMode == execute_info::wait_mode::no_wait;
+	if (Info.SourceMode != execute_info::source_mode::known_external_folder)
+		ConsoleActivator(NoWait);
+
+	std::optional<external_execution_context> Context;
+	if (!NoWait && InitialConsoleMode)
+		Context.emplace();
+
+	const auto Status = execute_posix(Info, Shell, os::env::expand(Global->Opt->Exec.ComspecArguments));
+	const auto ErrorState = os::last_error();
+	Context.reset();
+	if (Status >= 0)
+	{
+		if (NoWait)
+			console.command_finished();
+		else
+			console.command_finished(Status);
+		return;
+	}
+
+	console.command_finished(ErrorState.Win32Error);
+	Command = Info.Command;
+	std::vector<string> Strings{ msg(lng::MCannotExecute), Command };
+#endif
 	Message(MSG_WARNING, ErrorState,
 		msg(lng::MError),
 		std::move(Strings),
@@ -1078,6 +1362,7 @@ bool ExtractIfExistCommand(string& strCommandText)
 	return true;
 }
 
+#ifdef _WIN32
 bool ExpandOSAliases(string& FullCommand)
 {
 	string Command, Parameters;
@@ -1099,9 +1384,100 @@ bool ExpandOSAliases(string& FullCommand)
 	return true;
 }
 
+#endif
 #ifdef ENABLE_TESTS
 
 #include "testing.hpp"
+
+#ifndef _WIN32
+#include <pty.h>
+
+TEST_CASE("execute.posix.conditions")
+{
+	string Command = L"@if exist /bin/sh if not exist /dev/null/missing echo ok";
+	REQUIRE(ExtractIfExistCommand(Command));
+	REQUIRE(Command == L"@echo ok"sv);
+	Command = L"if not exist /bin/sh false";
+	REQUIRE_FALSE(ExtractIfExistCommand(Command));
+
+	REQUIRE(quote_for_shell(L""sv) == L"''"sv);
+	REQUIRE(quote_for_shell(L"a'b $x"sv) == L"'a'\\''b $x'"sv);
+}
+
+TEST_CASE("execute.posix.terminal")
+{
+	// Never change the foreground group or the attributes of the user's tty.
+	int Master;
+	const auto Child = forkpty(&Master, nullptr, nullptr, nullptr);
+	if (!Child)
+	{
+		alarm(10);
+		execute_info Info;
+		Info.Directory = L"/";
+		termios Initial{};
+		if (tcgetattr(STDIN_FILENO, &Initial))
+			_exit(1);
+
+		const auto check = [&](string const& Command, int const Expected)
+		{
+			Info.Command = Command;
+			if (execute_posix(Info, L"/bin/sh"sv) != Expected)
+				return false;
+			termios Current{};
+			return tcgetpgrp(STDIN_FILENO) == getpgrp() &&
+				!tcgetattr(STDIN_FILENO, &Current) &&
+				Current.c_lflag == Initial.c_lflag && Current.c_iflag == Initial.c_iflag;
+		};
+
+		if (!check(L"test -t 0 && test \"$PWD\" = / && stty -echo", 0))
+			_exit(2);
+		if (!check(L"stty -icanon; exit 23", 23))
+			_exit(3);
+		if (!check(L"stty -echo; kill -TERM $$", 128 + SIGTERM))
+			_exit(4);
+		if (!check(L"kill -STOP $$; exit 17", 17))
+			_exit(5);
+		if (!check(concat(L"test "sv, quote_for_shell(L"ą'$(exit 1) \xDCFF"sv), L" = \"ą'\\$(exit 1) \xDCFF\""sv), 0))
+			_exit(6);
+
+		Info.SourceMode = execute_info::source_mode::known_executable;
+		if (!check(L"/bin/true", 0) || !check(L"/dev/null/missing", -1))
+			_exit(7);
+
+		Info.SourceMode = execute_info::source_mode::unknown;
+		Info.Directory = L"/dev/null/missing";
+		if (!check(L"exit 0", -1))
+			_exit(8);
+
+		Info.Directory = L"/";
+		Info.Command = L"exit 31";
+		if (execute_posix(Info, L"/bin/sh"sv, L"-c"sv) != -1 || errno != EINVAL)
+			_exit(9);
+		Info.RunAs = true;
+		if (execute_posix(Info, L"/bin/sh"sv) != -1 || errno != ENOTSUP)
+			_exit(10);
+
+		Info.RunAs = false;
+		Info.WaitMode = execute_info::wait_mode::no_wait;
+		if (!check(L"exit 31", 0))
+			_exit(11);
+		_exit(0);
+	}
+
+	REQUIRE(Child > 0);
+	SCOPE_EXIT{ close(Master); };
+	int Status{};
+	pid_t Result;
+	do
+	{
+		Result = waitpid(Child, &Status, 0);
+	}
+	while (Result < 0 && errno == EINTR);
+	REQUIRE(Result == Child);
+	REQUIRE(WIFEXITED(Status));
+	REQUIRE(WEXITSTATUS(Status) == 0);
+}
+#endif
 
 TEST_CASE("execute.exist.defined")
 {

@@ -109,7 +109,11 @@ public:
 
 				switch (os::fs::drive::get_type(PathRoot))
 				{
+#ifdef _WIN32
 				case DRIVE_REMOVABLE: return is_removable_usb(PathRoot)? 1s : 0s;
+#else
+				case DRIVE_REMOVABLE: return 1s;
+#endif
 				case DRIVE_FIXED:     return 1s;
 				case DRIVE_REMOTE:    return 1s;
 				case DRIVE_CDROM:     return 0s;

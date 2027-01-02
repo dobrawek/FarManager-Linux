@@ -47,6 +47,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "common/noncopyable.hpp"
 
 // External:
+#ifndef _WIN32
+#include <functional>
+#endif
 
 //----------------------------------------------------------------------------
 
@@ -60,12 +63,20 @@ public:
 	void SetFindPath(string_view Path, string_view Mask);
 	bool GetNextName(os::fs::find_data& fdata, string &strFullName);
 	void SkipDir();
+#ifndef _WIN32
+	// A rejected directory is still returned, but not entered.
+	using directory_filter = std::function<bool(string_view RealPath, bool IsLink)>;
+	void SetDirectoryFilter(directory_filter Filter) { m_Filter = std::move(Filter); }
+#endif
 	bool IsDirSearchDone() const;
 	bool InsideReparsePoint() const;
 
 	class scantree_item;
 
 private:
+#ifndef _WIN32
+	directory_filter m_Filter;
+#endif
 	BitFlags Flags;
 	std::list<scantree_item> ScanItems;
 	// path in full NT format, used internally to get correct results

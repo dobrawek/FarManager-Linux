@@ -477,7 +477,9 @@ void highlight::configuration::UpdateCurrentTime()
 
 const highlight::element* highlight::configuration::GetHiColor(const FileListItem& Item, const FileList* Owner, bool UseAttrHighlighting)
 {
+#ifdef _WIN32
 	SCOPED_ACTION(elevation::suppress);
+#endif
 
 	element item;
 

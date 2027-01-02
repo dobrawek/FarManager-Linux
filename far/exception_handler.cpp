@@ -55,17 +55,27 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "eol.hpp"
 #include "log.hpp"
 #include "datetime.hpp"
+#include "exception.hpp"
+#ifdef _WIN32
 #include "execute.hpp"
+#endif
 #include "FarDlgBuilder.hpp"
 
 // Platform:
 #include "platform.hpp"
+#ifdef _WIN32
 #include "platform.com.hpp"
+#endif
 #include "platform.debug.hpp"
 #include "platform.env.hpp"
 #include "platform.fs.hpp"
+#ifdef _WIN32
 #include "platform.imports.hpp"
 #include "platform.process.hpp"
+#else
+#include "platform.security.hpp"
+#include "platform.terminal.hpp"
+#endif
 #include "platform.version.hpp"
 
 // Common:
@@ -76,7 +86,22 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // External:
 #include "format.hpp"
 
+#ifdef _WIN32
 #include <crtdbg.h>
+#else
+#include <cfenv>
+#include <csignal>
+#include <filesystem>
+#include <fstream>
+
+#include <fcntl.h>
+#include <link.h>
+#include <poll.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <ucontext.h>
+#include <unistd.h>
+#endif
 
 #if !LIBRARY(MSVC)
 #include <cxxabi.h>
@@ -88,6 +113,41 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #define MINIDUMP_NAME    "far.mdmp"
 #define FULLDUMP_NAME    "far_full.mdmp"
 
+#ifndef _WIN32
+static constexpr auto CppExceptionName = L"C++ exception"sv;
+
+class exception_context
+{
+public:
+	NONCOPYABLE(exception_context);
+
+	explicit exception_context(string_view const Name):
+		m_Name(Name),
+		m_ThreadId(os::get_current_thread_id()),
+		m_ThreadName(os::debug::get_thread_name())
+	{
+	}
+
+	// The exit code
+	DWORD code() const noexcept { return EXIT_FAILURE; }
+	string_view name() const noexcept { return m_Name; }
+	auto thread_id() const noexcept { return m_ThreadId; }
+	const auto& thread_name() const noexcept { return m_ThreadName; }
+
+private:
+	string_view m_Name;
+	DWORD m_ThreadId;
+	string m_ThreadName;
+};
+
+// For the exceptions that are caught in one place and thrown again in another, see far_wrapper_exception
+struct exception_origin
+{
+	DWORD ThreadId;
+	string ThreadName;
+	std::vector<os::debug::stack_frame> Stack;
+};
+#else
 class exception_context
 {
 public:
@@ -126,12 +186,16 @@ public:
 		ResumeThread(thread_handle());
 	}
 };
+#endif
 
 static bool HandleCppExceptions = true;
-static bool HandleSehExceptions = true;
+// Atomic: signal handlers read it
+static std::atomic_bool HandleSehExceptions = true;
 static bool ForceStderrExceptionUI = false;
 
-static bool s_ReportToStdErr = false;
+// Atomic: signal handlers read it
+static std::atomic_bool s_ReportToStdErr = false;
+static_assert(std::atomic_bool::is_always_lock_free);
 
 // On CI we can't access the filesystem, so just drop everything to stderr.
 void report_to_stderr()
@@ -139,16 +203,355 @@ void report_to_stderr()
 	s_ReportToStdErr = true;
 }
 
+[[noreturn]]
+static void terminate_process(int const ExitCode)
+{
+#ifdef _WIN32
+	os::process::terminate(ExitCode);
+#else
+	// The same idea as in os::process::terminate: no destructors, no atexit.
+	// The only thing that will not be cleaned up by the system is the terminal.
+	sigset_t Signals;
+	sigfillset(&Signals);
+	pthread_sigmask(SIG_BLOCK, &Signals, {});
+	os::terminal::leave_on_crash();
+	_exit(ExitCode);
+#endif
+}
+
+#ifndef _WIN32
+// Hardware faults and abort().
+// A signal can interrupt anything, e.g. malloc(), so everything here must be async-signal-safe:
+// no allocations, locks, stdio, logs and dialogs. Hence only a short report. C++ exceptions are not handled here.
+namespace crash
+{
+	static std::array<char, PATH_MAX> s_Location;
+	// The handler must not see a half-written location
+	static std::atomic_bool s_IsLocationSet;
+
+	// Only informational, so it can be truncated
+	static std::array<char, 256> s_Version;
+
+	// A part of the path is a different path, so it is all or nothing. Without the location the report goes to stderr.
+	static bool set_location(std::string_view const Location)
+	{
+		s_IsLocationSet = false;
+
+		if (Location.empty() || Location.size() >= s_Location.size())
+			return false;
+
+		*std::ranges::copy(Location, s_Location.begin()).out = '\0';
+		s_IsLocationSet = true;
+		return true;
+	}
+
+	static void set_version(std::string_view const Version)
+	{
+		*std::ranges::copy(Version.substr(0, s_Version.size() - 1), s_Version.begin()).out = '\0';
+	}
+
+	class text
+	{
+	public:
+		text& operator<<(std::string_view const Str)
+		{
+			const auto Size = std::min(Str.size(), m_Data.size() - 1 - m_Size);
+			m_IsTruncated = m_IsTruncated || Size != Str.size();
+			std::ranges::copy(Str.substr(0, Size), m_Data.begin() + m_Size);
+			m_Size += Size;
+			m_Data[m_Size] = '\0';
+			return *this;
+		}
+
+		text& number(unsigned long long Value, unsigned const Base = 10)
+		{
+			char Buffer[std::numeric_limits<unsigned long long>::digits10 + 1];
+			auto Begin = std::end(Buffer);
+
+			do
+			{
+				*--Begin = "0123456789ABCDEF"[Value % Base];
+				Value /= Base;
+			}
+			while (Value);
+
+			return *this << std::string_view(Begin, std::end(Buffer));
+		}
+
+		text& hex(unsigned long long const Value)
+		{
+			return (*this << "0x"sv).number(Value, 16);
+		}
+
+		const char* c_str() const { return m_Data.data(); }
+		size_t size() const { return m_Size; }
+		bool is_truncated() const { return m_IsTruncated; }
+
+		bool write(int const Descriptor) const
+		{
+			for (std::string_view Tail(m_Data.data(), m_Size); !Tail.empty(); )
+			{
+				const auto Written = ::write(Descriptor, Tail.data(), Tail.size());
+				if (Written > 0)
+				{
+					Tail.remove_prefix(Written);
+					continue;
+				}
+
+				if (!Written)
+					return false;
+
+				if (errno == EINTR)
+					continue;
+
+				// Another process that uses the same terminal can make it non-blocking. Do not wait forever.
+				if (pollfd Poll{ Descriptor, POLLOUT, 0 }; errno != EAGAIN || poll(&Poll, 1, 1000) <= 0)
+					return false;
+			}
+
+			return true;
+		}
+
+	private:
+		std::array<char, PATH_MAX + 1024> m_Data{};
+		size_t m_Size{};
+		bool m_IsTruncated{};
+	};
+
+	static std::string_view signal_name(int const Signal)
+	{
+		switch (Signal)
+		{
+		case SIGABRT: return "SIGABRT"sv;
+		case SIGBUS:  return "SIGBUS"sv;
+		case SIGFPE:  return "SIGFPE"sv;
+		case SIGILL:  return "SIGILL"sv;
+		case SIGSEGV: return "SIGSEGV"sv;
+		default:      return "signal"sv;
+		}
+	}
+
+	static int open_report(text& Path)
+	{
+		if (!s_IsLocationSet)
+			return -1;
+
+		timespec Time{};
+		clock_gettime(CLOCK_REALTIME, &Time);
+
+		Path << s_Location.data() << "/CrashLogs"sv;
+		// Most likely it already exists. If there is any other reason, open will fail too.
+		mkdir(Path.c_str(), S_IRWXU);
+
+		(Path << "/crash_"sv).number(Time.tv_sec);
+		(Path << "_"sv).number(getpid()) << ".txt"sv;
+
+		// If it is longer than PATH_MAX, open will fail
+		if (Path.is_truncated())
+			return -1;
+
+		return open(Path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR);
+	}
+
+	// Only what the kernel has given to us.
+	// No stack: backtrace() and backtrace_symbols_fd() are not async-signal-safe, they can take the locks of the loader.
+	static void write_report(int const Signal, siginfo_t const& Info, [[maybe_unused]] ucontext_t const& Context)
+	{
+		text Report;
+		((Report << "Far:     "sv << s_Version.data() << "\nSignal:  "sv << signal_name(Signal) << " ("sv).number(Signal) << "), code "sv);
+
+		if (Info.si_code < 0)
+			(Report << "-"sv).number(-static_cast<long long>(Info.si_code));
+		else
+			Report.number(Info.si_code);
+
+		// A positive code means that it comes from the kernel. Otherwise someone has sent it, and there is no address.
+		if (Info.si_code == SI_KERNEL)
+			Report << "\nAddress: unknown"sv;
+		else if (Info.si_code > 0)
+			(Report << "\nAddress: "sv).hex(std::bit_cast<uintptr_t>(Info.si_addr));
+		else if (Info.si_code == SI_USER || Info.si_code == SI_TKILL || Info.si_code == SI_QUEUE)
+			(Report << "\nSender:  process "sv).number(Info.si_pid);
+
+		(Report << "\nThread:  "sv).number(gettid());
+		(Report << " of process "sv).number(getpid());
+
+#ifdef __x86_64__
+		// The general purpose registers can hold pieces of user data, e.g. of a password, so only those that cannot
+		(Report << "\nRIP:     "sv).hex(Context.uc_mcontext.gregs[REG_RIP]);
+		(Report << "\nRSP:     "sv).hex(Context.uc_mcontext.gregs[REG_RSP]);
+		(Report << "\nEFLAGS:  "sv).hex(Context.uc_mcontext.gregs[REG_EFL]);
+#endif
+		Report << "\n"sv;
+
+		text Path;
+		const auto File = s_ReportToStdErr? -1 : open_report(Path);
+		auto IsOnDisk = File >= 0 && Report.write(File);
+
+		if (File >= 0 && close(File))
+			IsOnDisk = false;
+
+		text Message;
+		Message << "\nFar Manager: fatal signal "sv << signal_name(Signal);
+		if (IsOnDisk)
+			Message << ", see "sv << Path.c_str();
+		(Message << "\n"sv).write(STDERR_FILENO);
+
+		// There is no file or it is incomplete, e.g. the disk is full
+		if (!IsOnDisk)
+			Report.write(STDERR_FILENO);
+	}
+
+	static std::atomic<pid_t> s_Thread;
+	static_assert(std::atomic<pid_t>::is_always_lock_free);
+
+	static void handler(int const Signal, siginfo_t* const Info, void* const Context)
+	{
+		if (pid_t Thread{}; s_Thread.compare_exchange_strong(Thread, gettid()))
+		{
+			// If nobody reads our stderr or the file is too large, these would be pending until we return,
+			// and then the process could be killed by them rather than by the original signal.
+			struct sigaction Ignore{};
+			Ignore.sa_handler = SIG_IGN;
+			sigaction(SIGPIPE, &Ignore, {});
+			sigaction(SIGXFSZ, &Ignore, {});
+
+			// The terminal leaves the fatal signals to us
+			os::terminal::leave_on_crash();
+
+			if (HandleSehExceptions)
+				write_report(Signal, *Info, *static_cast<ucontext_t const*>(Context));
+		}
+		else if (Thread != gettid())
+		{
+			// Another thread is already on it, and the whole process is about to end
+			for (;;)
+				pause();
+		}
+
+		// The exit status and the core dump, if it is enabled, must be the same as without us
+		struct sigaction Default{};
+		Default.sa_handler = SIG_DFL;
+		sigaction(Signal, &Default, {});
+
+		// A real fault will happen again as soon as we return
+		if (Info->si_code <= 0 || Signal == SIGABRT)
+			raise(Signal);
+	}
+
+	struct signal_state
+	{
+		bool Installed;
+		struct sigaction Previous;
+	};
+
+	static std::array<signal_state, NSIG> s_Signals;
+
+	// Without a separate stack a stack overflow cannot be handled at all. It is set only for the current, i.e. main thread.
+	alignas(16) static std::array<std::byte, 64 * 1024> s_Stack;
+
+	static bool is_ours(struct sigaction const& Action)
+	{
+		return Action.sa_flags & SA_SIGINFO && Action.sa_sigaction == handler;
+	}
+
+	static void install(std::span<int const> const Signals)
+	{
+		set_version(encoding::utf8::get_bytes(build::version_string()));
+
+		if (stack_t Stack; !sigaltstack({}, &Stack) && Stack.ss_flags & SS_DISABLE)
+		{
+			Stack = {};
+			Stack.ss_sp = s_Stack.data();
+			Stack.ss_size = s_Stack.size();
+			if (sigaltstack(&Stack, {}))
+				LOGWARNING(L"sigaltstack(): {}"sv, os::last_error());
+		}
+
+		for (const auto i: Signals)
+		{
+			auto& State = s_Signals[i];
+
+			if (State.Installed || sigaction(i, {}, &State.Previous))
+				continue;
+
+			// A sanitizer, a test framework, or the terminal if it is already active
+			if (State.Previous.sa_flags & SA_SIGINFO || State.Previous.sa_handler != SIG_DFL)
+				continue;
+
+			struct sigaction Action{};
+			Action.sa_sigaction = handler;
+			Action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+			sigfillset(&Action.sa_mask);
+
+			State.Installed = !sigaction(i, &Action, {});
+		}
+	}
+
+	static void uninstall(std::span<int const> const Signals)
+	{
+		for (const auto i: Signals)
+		{
+			auto& State = s_Signals[i];
+
+			if (!State.Installed)
+				continue;
+
+			// Someone could have replaced it since then
+			if (struct sigaction Current; !sigaction(i, {}, &Current) && is_ours(Current))
+				sigaction(i, &State.Previous, {});
+
+			State.Installed = false;
+		}
+
+		// The alternative stack is static and harmless, other handlers can still be using it
+	}
+}
+#endif
+
+#ifdef _WIN32
 static wchar_t s_ReportLocation[MAX_PATH];
+#else
+// A character takes at least one byte, so everything that fits in the native buffer fits here too
+static wchar_t s_ReportLocation[PATH_MAX];
+static std::atomic_bool s_IsReportLocationTooLong;
+#endif
 
 // We can crash in the cleanup phase when profile paths are already destroyed.
 // Keeping the location in a static buffer increases the chance of using the proper path.
 void set_report_location(string_view Directory)
 {
+#ifndef _WIN32
+	// The handler of fatal signals cannot convert it
+	if (!crash::set_location(os::fs::to_native(Directory)))
+	{
+		// Not the previous one and not a part of this one: all the reports go to stderr
+		*s_ReportLocation = L'\0';
+		s_IsReportLocationTooLong = !Directory.empty();
+
+		if (s_IsReportLocationTooLong)
+			LOGWARNING(L"The path is too long, crash reports will be written to stderr: {}"sv, Directory);
+
+		return;
+	}
+
+	s_IsReportLocationTooLong = false;
+#endif
+
 	if (Directory.size() < std::size(s_ReportLocation))
 	{
 		*std::ranges::copy(Directory, s_ReportLocation).out = L'\0';
 	}
+}
+
+static bool is_report_to_stderr()
+{
+#ifndef _WIN32
+	if (s_IsReportLocationTooLong)
+		return true;
+#endif
+
+	return s_ReportToStdErr;
 }
 
 void disable_exception_handling()
@@ -178,6 +581,7 @@ void force_stderr_exception_ui(bool const Force)
 	ForceStderrExceptionUI = Force;
 }
 
+#ifdef _WIN32
 static constexpr NTSTATUS make_far_ntstatus(uint16_t const Number)
 {
 	// https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/87fba13e-bf06-450e-83b1-9241dc81e781
@@ -221,6 +625,7 @@ static constexpr NTSTATUS
 	// Far-specific codes
 	STATUS_FAR_ABORT              = make_far_ntstatus(0),
 	STATUS_FAR_THREAD_RETHROW     = make_far_ntstatus(1);
+#endif
 
 static const auto DoubleSeparator = L"======================================================================"sv;
 static const auto Separator       = L"----------------------------------------------------------------------"sv;
@@ -275,6 +680,62 @@ static string get_report_location()
 	return L"."s;
 }
 
+#ifndef _WIN32
+// The report contains paths, so it is only for the user, regardless of umask and where it is.
+// Never overwrites anything and does not follow links: it can be in /tmp.
+static bool write_private_file(string_view const FullPath, std::string_view const Data)
+{
+	const auto Descriptor = open(os::fs::to_native(FullPath).c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR);
+	if (Descriptor < 0)
+	{
+		const auto LastError = os::last_error();
+		LOGERROR(L"Error opening {}: {}"sv, FullPath, LastError);
+		return false;
+	}
+
+	SCOPE_EXIT{ close(Descriptor); };
+
+	for (auto Tail = Data; !Tail.empty(); )
+	{
+		const auto Written = ::write(Descriptor, Tail.data(), Tail.size());
+		if (Written > 0)
+		{
+			Tail.remove_prefix(Written);
+			continue;
+		}
+
+		if (Written < 0 && errno == EINTR)
+			continue;
+
+		const auto LastError = os::last_error();
+		LOGERROR(L"Error writing to {}: {}"sv, FullPath, LastError);
+		return false;
+	}
+
+	return true;
+}
+
+static bool write_readme(string_view const FullPath)
+{
+	return write_private_file(FullPath,
+		"Please send " BUGREPORT_NAME " to the developers:\n"
+		"\n"
+		"  https://github.com/FarGroup/FarManager/issues\n"
+		"  https://bugs.farmanager.com\n"
+		"  https://forum.farmanager.com/viewforum.php?f=37\n"
+		"  https://forum.farmanager.com/viewforum.php?f=9\n"
+		"\n"
+		"Please include the steps needed to reproduce the problem\n"
+		"and any other potentially useful information.\n"
+		"\n"
+		"It contains file paths, please check it before sending.\n"sv);
+}
+
+static bool write_report(string_view const Data, string_view const FullPath)
+{
+	return write_private_file(FullPath, encoding::utf8::get_bytes(Data));
+}
+#else
 static bool write_readme(string_view const FullPath)
 {
 	os::fs::file const File(FullPath, GENERIC_WRITE, os::fs::file_share_read, nullptr, CREATE_ALWAYS);
@@ -332,7 +793,9 @@ static bool write_report(string_view const Data, string_view const FullPath)
 	LOGERROR(L"Error writing to {}: {}"sv, FullPath, LastError);
 	return false;
 }
+#endif
 
+#ifdef _WIN32
 static bool write_minidump(const exception_context& Context, string_view const FullPath, MINIDUMP_TYPE const Type)
 {
 #ifdef _DEBUG
@@ -490,6 +953,7 @@ static void read_env(string& To, string_view const Eol)
 		}
 	}
 }
+#endif
 
 static string self_version()
 {
@@ -527,6 +991,7 @@ static string local_timestamp()
 	return far::format(L"{} {}"sv, timestamp(LocalTime), MkStrFTime(L"%z, %Z"sv));
 }
 
+#ifdef _WIN32
 static void read_registers(string& To, CONTEXT const& Context, string_view const Eol)
 {
 	const auto r = [&](string_view const Name, auto const Value)
@@ -817,6 +1282,7 @@ private:
 	os::com::ptr<IDebugClient> m_DebugClient;
 	os::com::ptr<IDebugControl> m_DebugControl;
 };
+#endif
 
 enum class handler_result
 {
@@ -870,7 +1336,7 @@ static handler_result ExcDialog(DWORD const ExceptionCode, bool const CanContinu
 	const auto Result = Builder.ShowDialogEx();
 
 	if (Result == TerminateId)
-		os::process::terminate(ExceptionCode);
+		terminate_process(ExceptionCode);
 
 	if (Result == UnloadId)
 		return handler_result::execute_handler;
@@ -881,9 +1347,40 @@ static handler_result ExcDialog(DWORD const ExceptionCode, bool const CanContinu
 	return handler_result::continue_search;
 }
 
+#ifndef _WIN32
+// Dialogs and localised messages need almost the whole Far, and there are none until it has started.
+// unhandled_exception_filter sets these, until then it is only the console in English.
+// The tests do not have the UI, so everything else can be tested without it.
+static decltype(&ExcDialog) s_ExcDialog;
+static string(*s_GetMessage)(lng Id, string_view Default);
+#endif
+
 static void print_exception_message(string const& ReportLocation, string const& PluginInformation)
 {
 	const auto Eol = eol::std.str();
+
+#ifndef _WIN32
+	const auto message = [](lng const Id, string_view const Default)
+	{
+		return s_GetMessage? s_GetMessage(Id, Default) : string(Default);
+	};
+
+	// Not std::wcerr: it depends on the locale and does not work if someone has already written bytes to stderr, e.g. assert()
+	string Message = concat(Eol, Eol, DoubleSeparator, Eol, message(lng::MExceptionDialogTitle, L"Oops"sv), Eol, Separator, Eol);
+
+	if (!PluginInformation.empty())
+		append(Message, PluginInformation, Eol, Separator, Eol);
+
+	append(Message,
+		message(lng::MExceptionDialogMessage1, L"Something went wrong."sv), Eol,
+		message(lng::MExceptionDialogMessage2, L"Please send the bug report to the developers."sv), Eol,
+		Separator, Eol,
+		ReportLocation, Eol,
+		Separator, Eol
+	);
+
+	os::terminal::write(STDERR_FILENO, Message);
+#else
 
 	std::array LngMsgs
 	{
@@ -922,7 +1419,52 @@ static void print_exception_message(string const& ReportLocation, string const& 
 		Separator << Eol <<
 		ReportLocation << Eol <<
 		Separator << Eol;
+#endif
 }
+
+#ifndef _WIN32
+// ConsoleChoice ignores errors, so it would ask forever if the terminal is closed.
+// Nothing here means that nobody can answer.
+static std::optional<size_t> ask_user(string_view const Message, string_view const Choices)
+{
+	// In the background an attempt to read would only stop the process
+	if (s_ReportToStdErr || !isatty(STDIN_FILENO) || !isatty(STDERR_FILENO) || tcgetpgrp(STDIN_FILENO) != getpgrp())
+		return {};
+
+	for (;;)
+	{
+		if (!os::terminal::write(STDERR_FILENO, far::format(L"\n{} ({})? "sv, Message, join(L"/"sv, Choices))))
+			return {};
+
+		// The first character of the line is the answer
+		std::optional<char> Answer;
+
+		for (;;)
+		{
+			char Char;
+			const auto Read = ::read(STDIN_FILENO, &Char, 1);
+
+			if (Read < 0 && errno == EINTR)
+				continue;
+
+			if (Read <= 0)
+				return {};
+
+			if (Char == '\n' || Char == '\r')
+				break;
+
+			if (!Answer)
+				Answer = Char;
+		}
+
+		if (!Answer)
+			continue;
+
+		if (const auto Index = Choices.find(upper(static_cast<wchar_t>(static_cast<unsigned char>(*Answer)))); Index != Choices.npos)
+			return Index;
+	}
+}
+#endif
 
 static handler_result ExcConsole(DWORD const ExceptionCode, bool const CanContinue, string const& ReportLocation, string const& PluginInformation)
 {
@@ -953,10 +1495,17 @@ static handler_result ExcConsole(DWORD const ExceptionCode, bool const CanContin
 
 	Message += L"\nChoose one"sv;
 
+#ifndef _WIN32
+	os::terminal::leave_on_crash();
+	print_exception_message(ReportLocation, PluginInformation);
+
+	intptr_t const Result = ask_user(Message, Keys).value_or(TerminateId);
+#else
 	intptr_t const Result = ConsoleChoice(Message, Keys, TerminateId, [&]{ print_exception_message(ReportLocation, PluginInformation); });
+#endif
 
 	if (Result == TerminateId)
-		os::process::terminate(ExceptionCode);
+		terminate_process(ExceptionCode);
 
 	if (Result == UnloadId)
 		return handler_result::execute_handler;
@@ -967,6 +1516,7 @@ static handler_result ExcConsole(DWORD const ExceptionCode, bool const CanContin
 	return handler_result::continue_search;
 }
 
+#ifdef _WIN32
 static string get_locale()
 {
 	string LocaleName;
@@ -1348,6 +1898,53 @@ static auto extract_object_value(string_view const TypeName, void const* Data, s
 		L""s;
 }
 
+#else
+// Only for the exception that is being handled: without it "throw;" is std::terminate()
+static string extract_current_object_value()
+{
+	// There is no portable way to get the object other than to catch it again.
+	// Unlike std::rethrow_exception, this does not allocate memory.
+	try
+	{
+		throw;
+	}
+	catch (bool const Value)               { return far::format(L"{}"sv, Value); }
+	catch (int const Value)                { return far::format(L"{}"sv, Value); }
+	catch (unsigned const Value)           { return far::format(L"{}"sv, Value); }
+	catch (long const Value)               { return far::format(L"{}"sv, Value); }
+	catch (unsigned long const Value)      { return far::format(L"{}"sv, Value); }
+	catch (long long const Value)          { return far::format(L"{}"sv, Value); }
+	catch (unsigned long long const Value) { return far::format(L"{}"sv, Value); }
+	catch (float const Value)              { return far::format(L"{}"sv, Value); }
+	catch (double const Value)             { return far::format(L"{}"sv, Value); }
+	catch (std::string const& Value)       { return encoding::utf8_or_ansi::get_chars(Value); }
+	catch (std::wstring const& Value)      { return Value; }
+	catch (...)
+	{
+		// Including char const* and wchar_t const*: these can point anywhere, e.g. to a destroyed buffer or to something that is not a string at all.
+		// An attempt to read it could crash us in the middle of the report, so only the type is reported.
+		return {};
+	}
+}
+
+// For the exception that is being handled
+static std::pair<string, string> extract_object_type_and_value()
+{
+	const auto TypeInfo = abi::__cxa_current_exception_type();
+	if (!TypeInfo)
+		return {};
+
+	auto Type = os::debug::demangle(TypeInfo->name());
+
+	// Foreign exceptions, e.g. cancellation of a thread, must not be touched
+	if (!std::current_exception())
+		return { std::move(Type), {} };
+
+	return { std::move(Type), extract_current_object_value() };
+}
+#endif
+
+#ifdef _WIN32
 static std::pair<string, string> extract_object_type_and_value(EXCEPTION_RECORD const& xr)
 {
 	enum_catchable_objects const CatchableTypesEnumerator(xr);
@@ -1861,6 +2458,197 @@ static string collect_information(
 
 	return Strings;
 }
+#else
+static string get_locale()
+{
+	const auto Name = setlocale(LC_CTYPE, {});
+	return Name? encoding::utf8::get_chars(Name) : L"Unknown"s;
+}
+
+static string get_terminal()
+{
+	const auto Term = os::env::get(L"TERM"sv);
+	return concat(Term.empty()? L"Unknown"sv : Term, isatty(STDOUT_FILENO)? L""sv : L" (redirected)"sv);
+}
+
+static string memory_status()
+{
+	rusage Usage;
+	if (getrusage(RUSAGE_SELF, &Usage))
+		return os::last_error().to_string();
+
+	return far::format(L"{} KiB resident at most"sv, Usage.ru_maxrss);
+}
+
+static auto format_thread(DWORD const ThreadId, string_view const Name, string_view const Prefix)
+{
+	auto Result = far::format(L"{} {}"sv, Prefix, ThreadId);
+	if (!Name.empty())
+		far::format_to(Result, L" ({})"sv, Name);
+	return Result;
+}
+
+// Only the ids and the names: there is no safe way to get the stack of another thread
+static void read_threads(string& To, string_view const Eol)
+{
+	std::error_code Error;
+	for (std::filesystem::directory_iterator Iterator("/proc/self/task", Error), End; !Error && Iterator != End; Iterator.increment(Error))
+	{
+		std::string Name;
+		std::ifstream Stream(Iterator->path() / "comm");
+		std::getline(Stream, Name);
+
+		append(To, os::fs::from_native(Iterator->path().filename().native()), ColumnSeparator, os::fs::from_native(Name), Eol);
+	}
+
+	if (Error)
+		append(To, os::format_errno(Error.value()), Eol);
+}
+
+static void read_modules(string& To, string_view const Eol)
+{
+	struct module_info
+	{
+		uintptr_t Begin, End;
+		std::string Name;
+	};
+
+	std::vector<module_info> Modules;
+
+	// The loader is locked inside of the callback, so nothing complex there. Exceptions cannot cross C code.
+	dl_iterate_phdr([](dl_phdr_info* const Info, size_t, void* const Param) -> int
+	{
+		try
+		{
+			auto Begin = std::numeric_limits<uintptr_t>::max(), End = uintptr_t{};
+
+			for (const auto& i: std::span(Info->dlpi_phdr, Info->dlpi_phnum))
+			{
+				if (i.p_type != PT_LOAD)
+					continue;
+
+				Begin = std::min(Begin, static_cast<uintptr_t>(Info->dlpi_addr + i.p_vaddr));
+				End = std::max(End, static_cast<uintptr_t>(Info->dlpi_addr + i.p_vaddr + i.p_memsz));
+			}
+
+			if (End)
+				static_cast<std::vector<module_info>*>(Param)->emplace_back(Begin, End, Info->dlpi_name);
+
+			return 0;
+		}
+		catch (...)
+		{
+			return 1;
+		}
+	}, &Modules);
+
+	for (const auto& i: Modules)
+	{
+		// The name of the program itself is empty
+		far::format_to(To, L"{:016X} - {:016X}{}{}{}"sv,
+			i.Begin,
+			i.End,
+			ColumnSeparator,
+			i.Name.empty()? os::fs::get_current_process_file_name() : os::fs::from_native(i.Name),
+			Eol
+		);
+	}
+}
+
+static string collect_information(
+	exception_context const& Context,
+	source_location const& Location,
+	string_view const PluginInfo,
+	string_view const ModuleName,
+	string_view const Type,
+	string_view const Message,
+	error_state_ex const& ErrorState,
+	exception_origin const* const Origin
+)
+{
+	string Strings;
+	Strings.reserve(1024);
+
+	const auto Eol = eol::system.str();
+
+	const auto append_line = [&](string_view const Line = {})
+	{
+		append(Strings, Line, Eol);
+	};
+
+	string Exception(Context.name()), Details(Message);
+
+	if (!Type.empty())
+	{
+		append(Exception, L" ("sv, Type, L')');
+	}
+	else if (const auto [ObjectType, ObjectValue] = extract_object_type_and_value(); !ObjectType.empty())
+	{
+		append(Exception, L" ("sv, ObjectType, L')');
+		Details = ObjectValue;
+	}
+
+	// The command line and the environment can contain anything, e.g. passwords, so they are not here
+	std::pair<string_view, string> const ExceptionInfo[]
+	{
+		{ L"Exception:"sv, Exception },
+		{ L"Details:  "sv, Details },
+		{ L"errno:    "sv, ErrorState.system_error() },
+		{ L"Location: "sv, source_location_to_string(Location) },
+		{ L"Module:   "sv, string(ModuleName) },
+		{ L"Plugin:   "sv, PluginInfo.empty()? L"N/A"s : string(PluginInfo) },
+	},
+	SystemInfo[]
+	{
+		{ L"Far:      "sv, self_version() },
+		{ L"Compiler: "sv, build::compiler() },
+		{ L"Library:  "sv, build::library() },
+		{ L"File time:"sv, file_timestamp() },
+		{ L"Time:     "sv, system_timestamp() },
+		{ L"Local:    "sv, local_timestamp() },
+		{ L"OS:       "sv, os::version::os_version() },
+		{ L"Locale:   "sv, get_locale() },
+		{ L"Terminal: "sv, get_terminal() },
+		{ L"Root:     "sv, os::security::is_admin()? L"Yes"s : L"No"s },
+		{ L"Memory:   "sv, memory_status() },
+	};
+
+	const auto print_info_block = [&](string& To, std::span<std::pair<string_view, string> const> const Info)
+	{
+		for (const auto& [Label, Value]: Info)
+			append(To, Label, L' ', Value, Eol);
+	};
+
+	string LogMessage;
+	print_info_block(LogMessage, ExceptionInfo);
+	LOGERROR(L"\n{}\n"sv, LogMessage);
+
+	make_header(L"Summary"sv, append_line);
+	print_info_block(Strings, ExceptionInfo);
+
+	make_header(L"System information"sv, append_line);
+	print_info_block(Strings, SystemInfo);
+
+	if (Origin)
+	{
+		make_header(format_thread(Origin->ThreadId, Origin->ThreadName, L"Exception in thread"sv), append_line);
+		make_subheader(L"Stack (where the exception was caught)"sv, append_line);
+		tracer.get_symbols(ModuleName, Origin->Stack, append_line);
+	}
+
+	make_header(format_thread(Context.thread_id(), Context.thread_name(), Origin? L"Rethrow in thread"sv : L"Exception in thread"sv), append_line);
+	make_subheader(L"Stack (exception handler)"sv, append_line);
+	tracer.current_stacktrace(ModuleName, append_line);
+
+	make_header(L"Threads"sv, append_line);
+	read_threads(Strings, Eol);
+
+	make_header(L"Modules"sv, append_line);
+	read_modules(Strings, Eol);
+
+	return Strings;
+}
+#endif
 
 static auto plugin_info(Plugin const* const PluginModule)
 {
@@ -1886,9 +2674,13 @@ static handler_result handle_generic_exception(
 	string_view const Type,
 	string_view const Message,
 	error_state_ex const& ErrorState,
+#ifdef _WIN32
 	HANDLE const ExceptionThread = {},
 	DWORD const ExceptionThreadId = {},
 	std::span<os::debug::stack_frame const> const NestedStack = {}
+#else
+	exception_origin const* const Origin = {}
+#endif
 )
 {
 	static bool ExceptionHandlingIgnored = false;
@@ -1896,7 +2688,14 @@ static handler_result handle_generic_exception(
 		return handler_result::continue_search;
 
 	if (s_ExceptionHandlingInprogress)
-		os::process::terminate(Context.code());
+	{
+#ifndef _WIN32
+		os::terminal::leave_on_crash();
+		crash::text Text;
+		(Text << "\nFar Manager: another exception while the previous one is being handled\n"sv).write(STDERR_FILENO);
+#endif
+		terminate_process(Context.code());
+	}
 
 	s_ExceptionHandlingInprogress = true;
 	SCOPE_EXIT{ s_ExceptionHandlingInprogress = false; };
@@ -1907,14 +2706,18 @@ static handler_result handle_generic_exception(
 			Global->g_strFarModuleName :
 			os::fs::get_current_process_file_name();
 
+#ifdef _WIN32
 	SCOPED_ACTION(tracer_detail::tracer::with_symbols)(PluginModule? ModuleName : L""sv);
+#endif
 
-	const auto ReportLocation = s_ReportToStdErr? L"below"s : get_report_location();
+	const auto ReportToStdErr = is_report_to_stderr();
+	const auto ReportLocation = ReportToStdErr? L"below"s : get_report_location();
 
 	LOGERROR(L"Unhandled exception, see {} for details"sv, ReportLocation);
 
 	const auto PluginInfo = plugin_info(PluginModule);
 
+#ifdef _WIN32
 	constexpr auto MinidumpFlags = static_cast<MINIDUMP_TYPE>(
 		MiniDumpNormal |
 		MiniDumpWithHandleData |
@@ -1933,15 +2736,22 @@ static handler_result handle_generic_exception(
 	const auto MinidumpNormal = !s_ReportToStdErr && write_minidump(Context, path::join(ReportLocation, WIDE_SV(MINIDUMP_NAME)), MinidumpFlags);
 	const auto MinidumpFull = !s_ReportToStdErr && write_minidump(Context, path::join(ReportLocation, WIDE_SV(FULLDUMP_NAME)), FulldumpFlags);
 	const auto BugReport = collect_information(Context, Location, PluginInfo, ModuleName, Type, Message, ErrorState, ExceptionThread, ExceptionThreadId, NestedStack);
-	const auto ReportOnDisk = !s_ReportToStdErr && write_report(BugReport, path::join(ReportLocation, WIDE_SV(BUGREPORT_NAME)));
-	const auto ReportInClipboard = !s_ReportToStdErr && !ReportOnDisk && SetClipboardText(BugReport);
-	const auto ReadmeOnDisk = !s_ReportToStdErr && write_readme(path::join(ReportLocation, L"README.txt"sv));
+#else
+	// We never dump the memory: it is full of other people's secrets. Core dumps are up to the system and its settings.
+	const auto BugReport = collect_information(Context, Location, PluginInfo, ModuleName, Type, Message, ErrorState, Origin);
+#endif
+	const auto ReportOnDisk = !ReportToStdErr && write_report(BugReport, path::join(ReportLocation, WIDE_SV(BUGREPORT_NAME)));
+#ifdef _WIN32
+	const auto ReportInClipboard = !ReportToStdErr && !ReportOnDisk && SetClipboardText(BugReport);
+#endif
+	const auto ReadmeOnDisk = !ReportToStdErr && write_readme(path::join(ReportLocation, L"README.txt"sv));
+#ifdef _WIN32
 	const auto AnythingOnDisk = ReportOnDisk || MinidumpNormal || MinidumpFull || ReadmeOnDisk;
 
 	if (AnythingOnDisk && os::is_interactive_user_session())
 		OpenFolderInShell(ReportLocation);
 
-	const auto UseDialog = !s_ReportToStdErr && !ForceStderrExceptionUI && Global && Global->WindowManager && !Global->WindowManager->ManagerIsDown();
+	const auto UseDialog = !ReportToStdErr && !ForceStderrExceptionUI && Global && Global->WindowManager && !Global->WindowManager->ManagerIsDown();
 	const auto CanContinue = !(Context.exception_record().ExceptionFlags & EXCEPTION_NONCONTINUABLE);
 
 	const auto Result =
@@ -1951,6 +2761,25 @@ static handler_result handle_generic_exception(
 			AnythingOnDisk? ReportLocation : ReportInClipboard? msg(lng::MExceptionDialogClipboard) : BugReport,
 			PluginInfo
 		);
+#else
+	// The readme is useless without the report
+	(void)ReadmeOnDisk;
+
+	// Only the main thread can use the window manager.
+	// If the report could not be saved, it goes to stderr, where it can be seen and redirected.
+	// Not to the clipboard: in X11 its contents belong to the process, which is probably about to end.
+	const auto UseDialog = s_ExcDialog && ReportOnDisk && !ForceStderrExceptionUI && Global && Global->IsMainThread() && Global->WindowManager && !Global->WindowManager->ManagerIsDown();
+	// C++ exceptions are never continuable
+	const auto CanContinue = false;
+
+	const auto Result =
+		(UseDialog? s_ExcDialog : ExcConsole)(
+			Context.code(),
+			CanContinue,
+			ReportOnDisk? ReportLocation : BugReport,
+			PluginInfo
+		);
+#endif
 
 	switch (Result)
 	{
@@ -1971,7 +2800,10 @@ static handler_result handle_generic_exception(
 void restore_system_exception_handler()
 {
 	disable_exception_handling();
+#ifdef _WIN32
 	os::unset_error_mode(SEM_NOGPFAULTERRORBOX);
+#endif
+	// In POSIX the system handler is the default action of the signal, and our handlers always end with it
 }
 
 class far_wrapper_exception final: public far_exception, public std::nested_exception
@@ -1982,6 +2814,7 @@ public:
 	{
 	}
 
+#ifdef _WIN32
 	std::span<os::debug::stack_frame const> get_stack() const noexcept { return m_Stack; }
 	auto get_thread_handle() const noexcept { return m_ThreadHandle->native_handle(); }
 	auto get_thread_id() const noexcept { return m_ThreadId; }
@@ -1990,6 +2823,19 @@ private:
 	std::shared_ptr<os::handle> m_ThreadHandle{ std::make_shared<os::handle>(os::OpenCurrentThread()) };
 	DWORD m_ThreadId{ GetCurrentThreadId() };
 	std::vector<os::debug::stack_frame> m_Stack{ tracer.exception_stacktrace({}) };
+#else
+	exception_origin const& origin() const noexcept { return m_Origin; }
+
+private:
+	// The stack of the exception itself is not available, see os::debug::exception_stacktrace.
+	// The place where it was caught is the next best thing, and the report says what it is.
+	exception_origin m_Origin
+	{
+		os::get_current_thread_id(),
+		os::debug::get_thread_name(),
+		tracer.current_stacktrace({})
+	};
+#endif
 };
 
 static_assert(std::derived_from<far_wrapper_exception, std::nested_exception>);
@@ -2012,9 +2858,16 @@ void rethrow_if(std::exception_ptr& Ptr)
 		std::rethrow_exception(std::exchange(Ptr, {}));
 }
 
+#ifdef _WIN32
 static std::pair<string, string> extract_nested_exceptions(EXCEPTION_RECORD const& Record, const std::exception& Exception, bool Top = true)
 {
 	auto Result = extract_object_type_and_value(Record);
+#else
+// The Exception must be the one that is being handled
+static std::pair<string, string> extract_nested_exceptions(const std::exception& Exception, bool Top = true)
+{
+	auto Result = extract_object_type_and_value();
+#endif
 	auto& [ObjectType, What] = Result;
 
 	// far_exception.what() returns additional information (function, file and line).
@@ -2038,13 +2891,21 @@ static std::pair<string, string> extract_nested_exceptions(EXCEPTION_RECORD cons
 	}
 	catch (std::exception const& e)
 	{
+#ifdef _WIN32
 		const auto& [NestedObjectType, NestedWhat] = extract_nested_exceptions(*os::debug::exception_information().ExceptionRecord, e, false);
+#else
+		const auto& [NestedObjectType, NestedWhat] = extract_nested_exceptions(e, false);
+#endif
 		ObjectType = concat(NestedObjectType, L" -> "sv, ObjectType);
 		What = concat(NestedWhat, L" -> "sv, What);
 	}
 	catch (...)
 	{
+#ifdef _WIN32
 		auto [NestedObjectType, NestedObjectValue] = extract_object_type_and_value(*os::debug::exception_information().ExceptionRecord);
+#else
+		auto [NestedObjectType, NestedObjectValue] = extract_object_type_and_value();
+#endif
 
 		if (NestedObjectType.empty())
 			NestedObjectType = L"Unknown"sv;
@@ -2067,14 +2928,22 @@ static bool handle_std_exception(
 )
 {
 	error_state_ex const LastError{ os::last_error(), {}, errno };
+#ifdef _WIN32
 	const auto& [Type, What] = extract_nested_exceptions(Context.exception_record(), e);
+#else
+	const auto& [Type, What] = extract_nested_exceptions(e);
+#endif
 
 	if (const auto FarException = dynamic_cast<const detail::far_base_exception*>(&e))
 	{
 		const auto Wrapper = dynamic_cast<const far_wrapper_exception*>(&e);
+#ifndef _WIN32
+		return handle_generic_exception(Context, FarException->location(), Module, Type, What, *FarException, Wrapper? &Wrapper->origin() : nullptr) == handler_result::execute_handler;
+#else
 		const auto [ExceptionThread, ExceptionThreadId, NestedStack] = Wrapper? std::tuple{ Wrapper->get_thread_handle(), Wrapper->get_thread_id(), Wrapper->get_stack() } : std::tuple<HANDLE, DWORD, std::span<os::debug::stack_frame const>>{};
 
 		return handle_generic_exception(Context, FarException->location(), Module, Type, What, *FarException, ExceptionThread, ExceptionThreadId, NestedStack) == handler_result::execute_handler;
+#endif
 	}
 
 	return handle_generic_exception(Context, Location, Module, Type, What, LastError) == handler_result::execute_handler;
@@ -2082,7 +2951,11 @@ static bool handle_std_exception(
 
 void handle_std_exception(const std::exception& e, const Plugin* const Module, source_location const& Location)
 {
+#ifdef _WIN32
 	if (!handle_std_exception(exception_context(os::debug::exception_information()), e, Module, Location))
+#else
+	if (!handle_std_exception(exception_context(CppExceptionName), e, Module, Location))
+#endif
 		throw;
 }
 
@@ -2092,6 +2965,7 @@ void handle_std_exception(const std::exception& e, source_location const& Locati
 	std::unreachable();
 }
 
+#ifdef _WIN32
 class seh_exception::seh_exception_impl
 {
 public:
@@ -2170,10 +3044,19 @@ static handler_result handle_seh_exception(
 	return handle_generic_exception(Context, Location, PluginModule, {}, {}, LastError);
 }
 
+#endif
+
 void handle_unknown_exception(const Plugin* const Module, source_location const& Location)
 {
+#ifdef _WIN32
 	if (handle_seh_exception(exception_context(os::debug::exception_information()), Module, Location) != handler_result::execute_handler)
 		throw;
+#else
+	error_state_ex const LastError{ os::last_error(), {}, errno };
+
+	if (handle_generic_exception(exception_context(CppExceptionName), Location, Module, {}, {}, LastError) != handler_result::execute_handler)
+		throw;
+#endif
 }
 
 void handle_unknown_exception(source_location const& Location)
@@ -2182,6 +3065,7 @@ void handle_unknown_exception(source_location const& Location)
 	std::unreachable();
 }
 
+#ifdef _WIN32
 static handler_result abort_handler_impl()
 {
 	if (!HandleCppExceptions)
@@ -2282,6 +3166,130 @@ signal_handler::~signal_handler()
 	if (m_PreviousHandler != SIG_ERR)
 		std::signal(SIGABRT, m_PreviousHandler);
 }
+#else
+static handler_result terminate_handler_report()
+{
+
+	error_state_ex const LastError{ os::last_error(), {}, errno };
+	constexpr auto Location = source_location::current();
+	exception_context const Context(L"std::terminate"sv);
+
+	if (const auto CurrentException = std::current_exception())
+	{
+		// Nothing can leave this function, so unlike the public handlers these do not rethrow
+		try
+		{
+			std::rethrow_exception(CurrentException);
+		}
+		catch (std::exception const& e)
+		{
+			return handle_std_exception(Context, e, {}, Location)?
+				handler_result::execute_handler :
+				handler_result::continue_search;
+		}
+		catch (...)
+		{
+			return handle_generic_exception(Context, Location, {}, {}, {}, LastError);
+		}
+	}
+
+	return handle_generic_exception(Context, Location, {}, {}, L"Abnormal termination"sv, LastError);
+}
+
+static std::terminate_handler s_DefaultTerminateHandler;
+
+// Unlike SIGABRT, this is a regular function call, so it is fine to allocate memory, write files and show dialogs here.
+// If nobody is going to catch the exception, the stack is usually still intact.
+[[noreturn]]
+static void terminate_handler_impl()
+{
+	if (HandleCppExceptions)
+	{
+		static std::atomic<DWORD> s_Thread;
+		const auto ThisThread = os::get_current_thread_id();
+
+		if (DWORD Thread{}; !s_Thread.compare_exchange_strong(Thread, ThisThread))
+		{
+			// The report itself has failed. At least there will be a short one from the signal handler.
+			if (Thread == ThisThread)
+				std::abort();
+
+			// Another thread is already on it, and the whole process is about to end. Do not interrupt its report.
+			for (;;)
+				pause();
+		}
+
+		// The name is static, it will survive anything
+		const auto TypeInfo = abi::__cxa_current_exception_type();
+
+		try
+		{
+			(void)terminate_handler_report();
+
+			// It is not possible to continue from here, regardless of the choice.
+			// Everything has been reported already, the signal handler will only restore the terminal.
+			restore_system_exception_handler();
+		}
+		catch (...)
+		{
+			// E.g. there is no memory. The signal handler is still enabled and will add a short report.
+			os::terminal::leave_on_crash();
+
+			crash::text Text;
+			Text << "\nFar Manager: unhandled exception"sv;
+			if (TypeInfo)
+				Text << " "sv << TypeInfo->name();
+			(Text << ", failed to create a report\n"sv).write(STDERR_FILENO);
+		}
+	}
+	else
+	{
+		// The default handler prints the exception, and it should be visible
+		os::terminal::leave_on_crash();
+
+		if (s_DefaultTerminateHandler)
+			s_DefaultTerminateHandler();
+	}
+
+	std::abort();
+}
+
+static constexpr int HardwareSignals[]{ SIGSEGV, SIGBUS, SIGFPE, SIGILL };
+
+unhandled_exception_filter::unhandled_exception_filter():
+	m_PreviousHandler(std::set_terminate(terminate_handler_impl))
+{
+	s_DefaultTerminateHandler = m_PreviousHandler;
+	s_ExcDialog = ExcDialog;
+	s_GetMessage = [](lng const Id, string_view const Default)
+	{
+		return far_language::instance().is_loaded()? msg(Id) : string(Default);
+	};
+
+	crash::install(HardwareSignals);
+}
+
+unhandled_exception_filter::~unhandled_exception_filter()
+{
+	crash::uninstall(HardwareSignals);
+	std::set_terminate(m_PreviousHandler);
+}
+
+// Direct calls of abort(): failed assertions, heap corruption detected by glibc, other libraries.
+static constexpr int AbortSignals[]{ SIGABRT };
+
+signal_handler::signal_handler()
+{
+	crash::install(AbortSignals);
+}
+
+signal_handler::~signal_handler()
+{
+	crash::uninstall(AbortSignals);
+}
+#endif
+
+#ifdef _WIN32
 
 static handler_result invalid_parameter_handler_impl(const wchar_t* const Expression, const wchar_t* const Function, const wchar_t* const File, unsigned int const Line)
 {
@@ -2461,6 +3469,7 @@ vectored_exception_handler::~vectored_exception_handler()
 	if (m_Handler && os::imports.RemoveVectoredExceptionHandler)
 		os::imports.RemoveVectoredExceptionHandler(m_Handler);
 }
+#endif
 
 namespace detail
 {
@@ -2502,6 +3511,7 @@ namespace detail
 		}
 	}
 
+#ifdef _WIN32
 	static thread_local bool StackOverflowHappened;
 
 	void seh_try(function_ref<void()> const Callable, function_ref<DWORD(EXCEPTION_POINTERS*)> const Filter, function_ref<void(DWORD)> const Handler)
@@ -2607,10 +3617,798 @@ namespace detail
 	void seh_thread_handler(DWORD)
 	{
 	}
+#endif
 
 	void set_fp_exceptions(bool const Enable)
 	{
+#ifdef _WIN32
 		_clearfp();
 		_controlfp(Enable? 0 : _MCW_EM, _MCW_EM);
+#else
+		std::feclearexcept(FE_ALL_EXCEPT);
+
+		if (Enable)
+			feenableexcept(FE_ALL_EXCEPT);
+		else
+			fedisableexcept(FE_ALL_EXCEPT);
+#endif
 	}
 }
+
+#if defined ENABLE_TESTS && !defined _WIN32
+
+#include "testing.hpp"
+
+#include <pty.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+
+namespace
+{
+	class report_directory
+	{
+	public:
+		NONCOPYABLE(report_directory);
+
+		report_directory():
+			m_Path((std::filesystem::temp_directory_path() / "far_crash_XXXXXX").native())
+		{
+			REQUIRE(mkdtemp(m_Path.data()));
+		}
+
+		~report_directory()
+		{
+			std::error_code Error;
+			std::filesystem::remove_all(m_Path, Error);
+		}
+
+		const auto& path() const { return m_Path; }
+
+		// The contents of all the reports
+		std::vector<std::string> reports(std::string_view const Name) const
+		{
+			std::vector<std::string> Result;
+			for (const auto& i: std::filesystem::recursive_directory_iterator(m_Path))
+			{
+				if (!i.is_regular_file() || !i.path().filename().native().starts_with(Name))
+					continue;
+
+				// Only for the user
+				struct stat Info;
+				REQUIRE(!stat(i.path().c_str(), &Info));
+				REQUIRE((Info.st_mode & 07777) == (S_IRUSR | S_IWUSR));
+
+				std::ifstream Stream(i.path());
+				Result.emplace_back(std::istreambuf_iterator(Stream), std::istreambuf_iterator<char>());
+			}
+
+			return Result;
+		}
+
+	private:
+		std::string m_Path;
+	};
+
+	struct child_result
+	{
+		int Status;
+		std::string Output;
+	};
+
+	// Everything dangerous happens only in a child process
+	child_result run_child(function_ref<void()> const Callable, bool const Terminal = false, std::string_view const Keys = {})
+	{
+		int Input, Pipe[2]{ -1, -1 };
+		winsize const Size{ 25, 80, 0, 0 };
+
+		if (!Terminal)
+			REQUIRE(!pipe2(Pipe, O_CLOEXEC));
+
+		const auto Pid = Terminal? forkpty(&Input, {}, {}, &Size) : fork();
+
+		if (!Pid)
+		{
+			// The test framework has its own handlers
+			for (int i = 1; i != NSIG; ++i)
+				signal(i, SIG_DFL);
+
+			stack_t Stack{};
+			Stack.ss_flags = SS_DISABLE;
+			sigaltstack(&Stack, {});
+
+			// No core dumps, regardless of the system settings
+			prctl(PR_SET_DUMPABLE, 0);
+			alarm(30);
+
+			if (Terminal)
+			{
+				setenv("TERM", "xterm-256color", 1);
+			}
+			else
+			{
+				const auto Null = open("/dev/null", O_RDONLY | O_CLOEXEC);
+				dup2(Null, STDIN_FILENO);
+				dup2(Pipe[1], STDOUT_FILENO);
+				dup2(Pipe[1], STDERR_FILENO);
+			}
+
+			Callable();
+			_exit(EXIT_SUCCESS);
+		}
+
+		REQUIRE(Pid > 0);
+
+		if (!Terminal)
+		{
+			Input = Pipe[0];
+			close(Pipe[1]);
+		}
+
+		if (!Keys.empty())
+			REQUIRE(::write(Input, Keys.data(), Keys.size()) == static_cast<ssize_t>(Keys.size()));
+
+		child_result Result{};
+		char Buffer[4096];
+
+		// The terminal returns EIO at the end
+		for (ssize_t Read; (Read = ::read(Input, Buffer, std::size(Buffer))) > 0 || (Read < 0 && errno == EINTR); )
+		{
+			if (Read > 0)
+				Result.Output.append(Buffer, Read);
+		}
+
+		close(Input);
+		REQUIRE(waitpid(Pid, &Result.Status, 0) == Pid);
+		return Result;
+	}
+
+	[[gnu::noinline]]
+	int overflow_stack(int const Value)
+	{
+		volatile char Buffer[10240];
+		Buffer[Value % 42] = 1;
+
+		// Prevent the compiler from detecting recursion on all control paths
+		if ([[maybe_unused]] volatile const auto Condition = false)
+			return 0;
+
+		// Not a tail call, and the result depends on the buffer
+		return overflow_stack(Value + 1) + Buffer[0];
+	}
+
+	[[noreturn, gnu::noinline]]
+	void throw_error()
+	{
+		throw std::runtime_error("Za\xC5\xBC");
+	}
+
+	void read_null()
+	{
+		int const* volatile Ptr{};
+		[[maybe_unused]] volatile auto Value = *Ptr;
+	}
+}
+
+TEST_CASE("exception_handler.posix.cpp_try")
+{
+	REQUIRE(cpp_try([]{ return 1; }, [](source_location const&){ return 2; }) == 1);
+	REQUIRE(cpp_try([]() -> int { throw 1; }, [](source_location const&){ return 2; }) == 2);
+
+	// Without the second handler everything is unknown
+	REQUIRE(cpp_try([]() -> int { throw std::runtime_error("1"); }, [](source_location const&){ return 2; }) == 2);
+
+	const auto Location = source_location::current();
+	const auto run = [&](function_ref<void()> const Callable)
+	{
+		return cpp_try(
+			[&]{ Callable(); return L"none"s; },
+			[&](source_location const& ActualLocation)
+			{
+				REQUIRE(ActualLocation.line() == Location.line());
+				return L"unknown"s;
+			},
+			[&](std::exception const& e, source_location const& ActualLocation)
+			{
+				REQUIRE(ActualLocation.line() == Location.line());
+				return encoding::utf8::get_chars(e.what());
+			},
+			Location
+		);
+	};
+
+	REQUIRE(run([]{}) == L"none"sv);
+	REQUIRE(run([]{ throw 1; }) == L"unknown"sv);
+	REQUIRE(run([]{ throw std::runtime_error("std"); }) == L"std"sv);
+	REQUIRE(run([]{ throw far_exception(L"Za\u017C\u00F3\u0142\u0107"sv); }) == L"Za\u017C\u00F3\u0142\u0107"sv);
+
+	// -x
+	HandleCppExceptions = false;
+	SCOPE_EXIT{ HandleCppExceptions = true; };
+	REQUIRE(!is_exception_handling_enabled());
+	REQUIRE_THROWS_AS(run([]{ throw 1; }), int);
+	REQUIRE_THROWS_AS(run([]{ throw std::runtime_error("std"); }), std::runtime_error);
+}
+
+TEST_CASE("exception_handler.posix.exception_ptr")
+{
+	std::exception_ptr Ptr;
+	REQUIRE_NOTHROW(rethrow_if(Ptr));
+
+	DWORD ThreadId{};
+
+	os::thread([&]
+	{
+		ThreadId = os::get_current_thread_id();
+		os::debug::set_thread_name(L"thrower");
+
+		cpp_try([]{ throw std::runtime_error("inner"); }, save_exception_to(Ptr));
+	});
+
+	REQUIRE(Ptr);
+
+	auto IsCaught = false;
+
+	try
+	{
+		rethrow_if(Ptr);
+	}
+	catch (far_wrapper_exception const& e)
+	{
+		IsCaught = true;
+
+		REQUIRE(e.origin().ThreadId == ThreadId);
+		REQUIRE(e.origin().ThreadId != os::get_current_thread_id());
+		REQUIRE(e.origin().ThreadName == L"thrower"sv);
+		REQUIRE(!e.origin().Stack.empty());
+
+		const auto [Type, What] = extract_nested_exceptions(e);
+		REQUIRE(Type == L"std::runtime_error -> far_wrapper_exception"sv);
+		REQUIRE(What == L"inner -> exception_ptr"sv);
+
+		const auto Report = collect_information(exception_context(CppExceptionName), e.location(), {}, {}, Type, What, e, &e.origin());
+		REQUIRE(Report.contains(far::format(L"Exception in thread {} (thrower)"sv, ThreadId)));
+		REQUIRE(Report.contains(far::format(L"Rethrow in thread {}"sv, os::get_current_thread_id())));
+		REQUIRE(Report.contains(L"where the exception was caught"sv));
+	}
+
+	REQUIRE(IsCaught);
+	REQUIRE(!Ptr);
+
+	const auto Result = cpp_try([]() -> int { throw 1; }, save_exception_and_return<42>(Ptr));
+	REQUIRE(Result == 42);
+	REQUIRE(Ptr);
+}
+
+TEST_CASE("exception_handler.posix.types")
+{
+	const auto check = [](auto const& Value, string_view const Type, string_view const Result)
+	{
+		auto IsCaught = false;
+
+		try
+		{
+			throw Value;
+		}
+		catch (...)
+		{
+			IsCaught = true;
+			const auto [ActualType, ActualResult] = extract_object_type_and_value();
+			REQUIRE(ActualType == Type);
+			REQUIRE(ActualResult == Result);
+		}
+
+		REQUIRE(IsCaught);
+	};
+
+	check(-42, L"int"sv, L"-42"sv);
+	check(42u, L"unsigned int"sv, L"42"sv);
+	check(std::numeric_limits<long>::min(), L"long"sv, L"-9223372036854775808"sv);
+	check(std::numeric_limits<unsigned long>::max(), L"unsigned long"sv, L"18446744073709551615"sv);
+	check(-42ll, L"long long"sv, L"-42"sv);
+	check(42ull, L"unsigned long long"sv, L"42"sv);
+	check(true, L"bool"sv, L"true"sv);
+	check(1.5, L"double"sv, L"1.5"sv);
+	check(1.5f, L"float"sv, L"1.5"sv);
+
+	const auto check_value = [](auto const& Value, string_view const Result)
+	{
+		auto IsCaught = false;
+
+		try
+		{
+			throw Value;
+		}
+		catch (...)
+		{
+			IsCaught = true;
+			const auto [ActualType, ActualResult] = extract_object_type_and_value();
+			REQUIRE(!ActualType.empty());
+			REQUIRE(ActualResult == Result);
+
+			// It must remain the current one
+			REQUIRE_THROWS_AS(std::rethrow_exception(std::current_exception()), std::remove_cvref_t<decltype(Value)>);
+		}
+
+		REQUIRE(IsCaught);
+	};
+
+	check_value("Za\xC5\xBC"s, L"Za\u017C"sv);
+	check_value(L"Za\u017C"s, L"Za\u017C"sv);
+
+	// Pointers must not be dereferenced, whatever they are
+	const auto InvalidAddress = uintptr_t{ 1 };
+
+	check("literal", L"char const*"sv, {});
+	check(static_cast<char const*>(nullptr), L"char const*"sv, {});
+	check(std::bit_cast<char const*>(InvalidAddress), L"char const*"sv, {});
+	check(std::bit_cast<char*>(InvalidAddress), L"char*"sv, {});
+	check(std::bit_cast<wchar_t const*>(InvalidAddress), L"wchar_t const*"sv, {});
+	check(std::bit_cast<wchar_t*>(InvalidAddress), L"wchar_t*"sv, {});
+	check(std::bit_cast<void const*>(InvalidAddress), L"void const*"sv, {});
+
+	// Anything else
+	enum class some_enum { value };
+	check_value(some_enum::value, {});
+
+	// No exception
+	REQUIRE(extract_object_type_and_value() == std::pair<string, string>{});
+}
+
+TEST_CASE("exception_handler.posix.report")
+{
+	REQUIRE(!setenv("FAR_TEST_PASSWORD", "far_test_secret", 1));
+	SCOPE_EXIT{ unsetenv("FAR_TEST_PASSWORD"); };
+
+	const auto Report = collect_information(
+		exception_context(CppExceptionName),
+		source_location("file.cpp", "function", 42),
+		L"Some plugin"sv,
+		L"/module.so"sv,
+		L"some_type"sv,
+		L"Some message"sv,
+		error_state_ex{ {}, {}, ENOENT }
+	, {});
+
+	for (const auto& i:
+	{
+		L"C++ exception (some_type)"sv,
+		L"Some message"sv,
+		L"function, file.cpp(42)"sv,
+		L"/module.so"sv,
+		L"Some plugin"sv,
+		L"libc.so"sv,
+	})
+	{
+		REQUIRE(Report.contains(i));
+	}
+
+	REQUIRE(Report.contains(os::format_errno(ENOENT)));
+	REQUIRE(Report.contains(os::fs::get_current_process_file_name()));
+
+	// Whatever is in the environment is not our business
+	REQUIRE(!Report.contains(L"far_test_secret"sv));
+	REQUIRE(!Report.contains(L"FAR_TEST_PASSWORD"sv));
+
+	report_directory const Directory;
+	const auto Path = path::join(os::fs::from_native(Directory.path()), L"report.txt"sv);
+	REQUIRE(write_report(L"Za\u017C"sv, Path));
+	REQUIRE(Directory.reports("report.txt"sv) == std::vector{ "Za\xC5\xBC"s });
+
+	// Existing files and links must survive
+	REQUIRE(!write_report(L"other"sv, Path));
+	REQUIRE(!symlink("target", (Directory.path() + "/link.txt").c_str()));
+	REQUIRE(!write_report(L"other"sv, path::join(os::fs::from_native(Directory.path()), L"link.txt"sv)));
+	REQUIRE(Directory.reports({}) == std::vector{ "Za\xC5\xBC"s });
+}
+
+TEST_CASE("exception_handler.posix.signals")
+{
+	static const struct
+	{
+		int Signal;
+		void(*Callable)();
+		std::string_view Text;
+	}
+	Tests[]
+	{
+		{ SIGSEGV, read_null,                       "Address: 0x0\n"sv },
+		{ SIGSEGV, []{ (void)overflow_stack(0); },  "Address: 0x"sv    },
+		{ SIGSEGV, []{ raise(SIGSEGV); },           "Sender:  "sv      },
+		{ SIGBUS,  []{ raise(SIGBUS); },            "Sender:  "sv      },
+		{ SIGFPE,  []{ raise(SIGFPE); },            "Sender:  "sv      },
+		{ SIGILL,  []{ __builtin_trap(); },         "Address: 0x"sv    },
+		{ SIGABRT, []{ std::abort(); },             "Sender:  "sv      },
+	};
+
+	for (const auto& i: Tests)
+	{
+		for (const auto IsEnabled: { true, false })
+		{
+			CAPTURE(i.Signal, i.Text, IsEnabled);
+
+			report_directory const Directory;
+
+			const auto Result = run_child([&]
+			{
+				set_report_location(os::fs::from_native(Directory.path()));
+				crash::install(HardwareSignals);
+				crash::install(AbortSignals);
+				HandleSehExceptions = IsEnabled;
+				i.Callable();
+			});
+
+			// The same as without the handler
+			REQUIRE(WIFSIGNALED(Result.Status));
+			REQUIRE(WTERMSIG(Result.Status) == i.Signal);
+
+			const auto Reports = Directory.reports("crash_"sv);
+
+			if (!IsEnabled)
+			{
+				REQUIRE(Reports.empty());
+				REQUIRE(Result.Output.empty());
+				continue;
+			}
+
+			REQUIRE(Reports.size() == 1);
+			REQUIRE(Reports[0].contains(crash::signal_name(i.Signal)));
+			REQUIRE(Reports[0].contains(i.Text));
+			REQUIRE(Reports[0].contains("\nThread:  "sv));
+			REQUIRE(Reports[0].ends_with('\n'));
+
+#ifdef __x86_64__
+			const auto field = [&](std::string_view const Name)
+			{
+				const auto Begin = Reports[0].find(Name);
+				REQUIRE(Begin != std::string::npos);
+				const auto Value = std::string_view(Reports[0]).substr(Begin + Name.size());
+				return Value.substr(0, Value.find('\n'));
+			};
+
+			REQUIRE(field("\nRIP:     "sv) != "0x0"sv);
+			REQUIRE(field("\nRSP:     "sv) != "0x0"sv);
+			REQUIRE(field("\nEFLAGS:  "sv).starts_with("0x"sv));
+
+			// The address of an illegal instruction is the address of the instruction
+			if (i.Signal == SIGILL)
+				REQUIRE(field("\nRIP:     "sv) == field("\nAddress: "sv));
+#endif
+			REQUIRE(Result.Output.contains(crash::signal_name(i.Signal)));
+			REQUIRE(Result.Output.contains(Directory.path()));
+		}
+	}
+}
+
+TEST_CASE("exception_handler.posix.signals.thread")
+{
+	report_directory const Directory;
+
+	const auto Result = run_child([&]
+	{
+		set_report_location(os::fs::from_native(Directory.path()));
+		crash::install(HardwareSignals);
+
+		// All at once, but only one is the first
+		std::vector<std::thread> Threads;
+		for (int i = 0; i != 8; ++i)
+			Threads.emplace_back(read_null);
+
+		for (auto& i: Threads)
+			i.join();
+	});
+
+	REQUIRE(WIFSIGNALED(Result.Status));
+	REQUIRE(WTERMSIG(Result.Status) == SIGSEGV);
+	REQUIRE(Directory.reports("crash_"sv).size() == 1);
+}
+
+TEST_CASE("exception_handler.posix.signals.stderr")
+{
+	report_directory const Directory;
+	const auto Root = os::fs::from_native(Directory.path());
+
+	// There is nowhere to write
+	for (const auto& Location:
+	{
+		L""s,
+		path::join(Root, L"missing"sv, L"directory"sv),
+		// Too long on its own
+		Root + string(PATH_MAX, L'/'),
+		// It fits, but the name of the report does not
+		Root + string(PATH_MAX - 1 - Root.size(), L'/'),
+	})
+	{
+		CAPTURE(Location.size());
+
+		const auto Result = run_child([&]
+		{
+			// It must not be used instead of the new one
+			set_report_location(Root);
+			set_report_location(Location);
+			crash::install(HardwareSignals);
+			read_null();
+		});
+
+		REQUIRE(WIFSIGNALED(Result.Status));
+		REQUIRE(WTERMSIG(Result.Status) == SIGSEGV);
+		REQUIRE(Result.Output.contains("Signal:  SIGSEGV"sv));
+		REQUIRE(Result.Output.contains("Address: 0x0\n"sv));
+		REQUIRE(!Result.Output.contains(", see "sv));
+		REQUIRE(Directory.reports({}).empty());
+	}
+}
+
+TEST_CASE("exception_handler.posix.signals.broken_output")
+{
+	// Nobody reads stderr and the file cannot be written. It must be still the original signal.
+	for (const auto Signal: { SIGSEGV, SIGABRT })
+	{
+		CAPTURE(Signal);
+
+		report_directory const Directory;
+
+		const auto Result = run_child([&]
+		{
+			int Pipe[2];
+			if (pipe2(Pipe, O_CLOEXEC))
+				_exit(2);
+
+			dup2(Pipe[1], STDERR_FILENO);
+			close(Pipe[0]);
+			close(Pipe[1]);
+
+			rlimit const Limit{ 1, 1 };
+			if (setrlimit(RLIMIT_FSIZE, &Limit))
+				_exit(3);
+
+			set_report_location(os::fs::from_native(Directory.path()));
+			crash::install(HardwareSignals);
+			crash::install(AbortSignals);
+
+			if (Signal == SIGABRT)
+				std::abort();
+
+			read_null();
+		});
+
+		REQUIRE(WIFSIGNALED(Result.Status));
+		REQUIRE(WTERMSIG(Result.Status) == Signal);
+	}
+}
+
+TEST_CASE("exception_handler.posix.signals.install")
+{
+	const auto Result = run_child([]
+	{
+		const auto check = [](bool const Condition, int const Code)
+		{
+			if (!Condition)
+				_exit(Code);
+		};
+
+		const auto current = [](int const Signal)
+		{
+			struct sigaction Action;
+			sigaction(Signal, {}, &Action);
+			return Action;
+		};
+
+		// Somebody else's handlers stay
+		signal(SIGBUS, SIG_IGN);
+
+		crash::install(HardwareSignals);
+		check(crash::is_ours(current(SIGSEGV)), 2);
+		check(current(SIGBUS).sa_handler == SIG_IGN, 3);
+		check(current(SIGABRT).sa_handler == SIG_DFL, 4);
+
+		// This one is newer
+		signal(SIGILL, SIG_IGN);
+
+		crash::uninstall(HardwareSignals);
+		check(current(SIGSEGV).sa_handler == SIG_DFL, 5);
+		check(current(SIGBUS).sa_handler == SIG_IGN, 6);
+		check(current(SIGILL).sa_handler == SIG_IGN, 7);
+	});
+
+	REQUIRE(WIFEXITED(Result.Status));
+	REQUIRE(WEXITSTATUS(Result.Status) == EXIT_SUCCESS);
+}
+
+TEST_CASE("exception_handler.posix.signals.terminal")
+{
+	// In this order, as in main(): the terminal sees the existing handlers and does not install its own
+	for (const auto Signal: { SIGSEGV, SIGABRT })
+	{
+		for (const auto IsEnabled: { true, false })
+		{
+			CAPTURE(Signal, IsEnabled);
+
+			report_directory const Directory;
+
+			const auto Result = run_child([&]
+			{
+				set_report_location(os::fs::from_native(Directory.path()));
+				crash::install(HardwareSignals);
+				crash::install(AbortSignals);
+				HandleSehExceptions = IsEnabled;
+
+				if (!console.SetMode(console.GetInputHandle(), ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS))
+					_exit(2);
+
+				if (Signal == SIGABRT)
+					std::abort();
+
+				read_null();
+			}, true);
+
+			REQUIRE(WIFSIGNALED(Result.Status));
+			REQUIRE(WTERMSIG(Result.Status) == Signal);
+
+			const auto Enter = Result.Output.find("\x1B[?1049h"sv);
+			const auto Leave = Result.Output.find("\x1B[?1049l"sv);
+			REQUIRE(Enter != std::string::npos);
+			REQUIRE(Leave != std::string::npos);
+			REQUIRE(Enter < Leave);
+			REQUIRE(Directory.reports("crash_"sv).size() == (IsEnabled? 1 : 0));
+
+			// The message must be on the normal screen
+			const auto Message = Result.Output.find("fatal signal"sv);
+			REQUIRE((Message != std::string::npos) == IsEnabled);
+			if (IsEnabled)
+				REQUIRE(Leave < Message);
+		}
+	}
+}
+
+TEST_CASE("exception_handler.posix.terminate_process")
+{
+	const auto Result = run_child([]
+	{
+		if (!console.SetMode(console.GetInputHandle(), ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS))
+			_exit(2);
+
+		terminate_process(42);
+	}, true);
+
+	REQUIRE(WIFEXITED(Result.Status));
+	REQUIRE(WEXITSTATUS(Result.Status) == 42);
+	REQUIRE(Result.Output.contains("\x1B[?1049l"sv));
+}
+
+TEST_CASE("exception_handler.posix.console")
+{
+	static const struct
+	{
+		std::string_view Keys;
+		bool Plugin;
+		int ExitCode;
+	}
+	Tests[]
+	{
+		{ "t\n"sv,      true,  42 },
+		{ "U\n"sv,      true,  10 },
+		{ "i\n"sv,      true,  11 },
+		{ "ignore\n"sv, false, 11 },
+		// There is no plugin, so nothing to unload
+		{ "u\n\ni\n"sv, false, 11 },
+		// End of file: nobody can answer
+		{ "\x04"sv,     true,  42 },
+		{ "x\n\x04"sv,  true,  42 },
+	};
+
+	const auto run = [](bool const Plugin)
+	{
+		switch (ExcConsole(42, false, L"Some report"s, Plugin? L"Some plugin"s : L""s))
+		{
+		case handler_result::execute_handler:    _exit(10);
+		case handler_result::continue_search:    _exit(11);
+		case handler_result::continue_execution: _exit(12);
+		}
+	};
+
+	for (const auto& i: Tests)
+	{
+		CAPTURE(i.Keys, i.Plugin);
+
+		const auto Result = run_child([&]{ run(i.Plugin); }, true, i.Keys);
+		REQUIRE(WIFEXITED(Result.Status));
+		REQUIRE(WEXITSTATUS(Result.Status) == i.ExitCode);
+		REQUIRE(Result.Output.contains("Some report"sv));
+		REQUIRE(Result.Output.contains("Some plugin"sv) == i.Plugin);
+		REQUIRE(Result.Output.contains("Choose one"sv));
+	}
+
+	// There is no terminal, so no questions
+	const auto Result = run_child([&]{ run(true); });
+	REQUIRE(WIFEXITED(Result.Status));
+	REQUIRE(WEXITSTATUS(Result.Status) == 42);
+	REQUIRE(Result.Output.contains("Some report"sv));
+	REQUIRE(!Result.Output.contains("Choose one"sv));
+}
+
+TEST_CASE("exception_handler.posix.terminate")
+{
+	static const struct
+	{
+		void(*Callable)();
+		std::string_view Type, Text;
+	}
+	Tests[]
+	{
+		{ []{ []() noexcept { throw_error(); }(); },  "std::runtime_error"sv, "Za\xC5\xBC"sv },
+		{ []{ std::thread([]{ throw 42; }).join(); }, "(int)"sv,              "42"sv },
+		{ []{ std::thread([]{ throw std::bit_cast<char const*>(uintptr_t{ 1 }); }).join(); }, "(char const*)"sv, "char const*"sv },
+		{ []{ std::terminate(); },                    "std::terminate"sv,     "Abnormal termination"sv },
+	};
+
+	// The same as unhandled_exception_filter, but without the UI, which cannot be linked here
+	const auto install = []
+	{
+		s_DefaultTerminateHandler = std::set_terminate(terminate_handler_impl);
+		crash::install(HardwareSignals);
+		crash::install(AbortSignals);
+	};
+
+	for (const auto& i: Tests)
+	{
+		CAPTURE(i.Type);
+
+		// Without a terminal it is always termination
+		{
+			report_directory const Directory;
+
+			const auto Result = run_child([&]
+			{
+				set_report_location(os::fs::from_native(Directory.path()));
+				install();
+				i.Callable();
+			});
+
+			REQUIRE(WIFEXITED(Result.Status));
+			REQUIRE(WEXITSTATUS(Result.Status) == EXIT_FAILURE);
+			REQUIRE(Result.Output.contains(Directory.path()));
+
+			const auto Reports = Directory.reports("bug_report.txt"sv);
+			REQUIRE(Reports.size() == 1);
+			REQUIRE(Reports[0].contains(i.Type));
+			REQUIRE(Reports[0].contains(i.Text));
+		}
+
+		// Ignore: as if there were no handler. The report is already there, so the signal handler must not write another one.
+		{
+			report_directory const Directory;
+
+			const auto Result = run_child([&]
+			{
+				set_report_location(os::fs::from_native(Directory.path()));
+				install();
+				i.Callable();
+			}, true, "i\n"sv);
+
+			REQUIRE(WIFSIGNALED(Result.Status));
+			REQUIRE(WTERMSIG(Result.Status) == SIGABRT);
+			REQUIRE(Directory.reports("bug_report.txt"sv).size() == 1);
+			REQUIRE(Directory.reports("crash_"sv).empty());
+		}
+
+		// The location is too long, so the whole report is in stderr
+		{
+			const auto Result = run_child([&]
+			{
+				set_report_location(string(PATH_MAX, L'/'));
+				install();
+				i.Callable();
+			});
+
+			REQUIRE(WIFEXITED(Result.Status));
+			REQUIRE(WEXITSTATUS(Result.Status) == EXIT_FAILURE);
+			REQUIRE(Result.Output.contains("System information"sv));
+			REQUIRE(Result.Output.contains(i.Type));
+			REQUIRE(Result.Output.contains(i.Text));
+		}
+	}
+}
+
+// The plugins are tested in exception_handler_test.cpp: the Plugin class needs the whole UI to link
+
+#endif

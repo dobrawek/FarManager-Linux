@@ -262,7 +262,9 @@ static bool EnumWithQuoutes(VMenu2& Menu, const string_view strStart, const stri
 
 static bool EnumFiles(VMenu2& Menu, const string_view strStart, const string_view Token, const bool StartQuote)
 {
+#ifdef _WIN32
 	SCOPED_ACTION(elevation::suppress);
+#endif
 
 	std::set<string, string_sort::less_t> ResultStrings;
 
@@ -297,7 +299,9 @@ static bool EnumFiles(VMenu2& Menu, const string_view strStart, const string_vie
 
 static bool EnumModules(VMenu2& Menu, const string_view strStart, const string_view Token, const bool StartQuote)
 {
+#ifdef _WIN32
 	SCOPED_ACTION(elevation::suppress);
+#endif
 
 	std::set<string, string_sort::less_t> ResultStrings;
 
@@ -366,7 +370,9 @@ static bool EnumModules(VMenu2& Menu, const string_view strStart, const string_v
 
 static bool EnumEnvironment(VMenu2& Menu, const string_view strStart, const string_view Token, const bool StartQuote)
 {
+#ifdef _WIN32
 	SCOPED_ACTION(elevation::suppress);
+#endif
 
 	std::set<string, string_sort::less_t> ResultStrings;
 

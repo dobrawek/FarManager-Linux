@@ -38,6 +38,7 @@ Rules:
 - A trailing slash is passed to the system: `name/` is a directory or the target of a link to it, never a file or the link itself. Neither `delete_file` nor `remove_directory` removes `link/`. `move_file` to `name/` moves into that directory.
 - Invalid UTF-8 bytes in names are mapped to U+DC80 - U+DCFF and back.
 - `FILE_ATTRIBUTE_READONLY` means no write permissions, `FILE_ATTRIBUTE_HIDDEN` - a leading dot, `FILE_ATTRIBUTE_REPARSE_POINT` - a symlink.
+- `fileattr` changes write permissions, ownership and access and modification times. The owner can be an account name or a numeric UID. Ownership and timestamp changes apply to the link itself and preserve its group. NTFS compression, encryption and sparse flags are Windows-only.
 - Creation time can be read, but not set.
 - `copy_file` copies the contents, permissions (subject to `umask`, new files only) and the access and modification times of regular files. Holes are written as zeros. Flags are not supported.
   - An existing file is replaced with a complete copy, never rewritten: after an error, cancellation or exception it is intact. Links to it stay links. Its other hard links keep the old contents. Only `PROGRESS_STOP` replaces it with an incomplete copy.
@@ -49,12 +50,13 @@ Paths (`pathmix`, `cvtname`) on Linux:
 - `/` is never cut to an empty string and is preserved by `path::join`.
 - A plugin prefix is everything before the first `:`, unless there is a `/` in it: `far:config` is a prefix, `/tmp/a:b`, `dir/a:b` and `./a:b` are paths. `a:b` is a prefix, use `./a:b` for a file.
 - `ConvertNameToFull` removes `dir/..` only if `dir` is a real directory and the system can look up `dir/..` at that moment. `link/..`, `missing/..` and `..` after a directory without the search permission are left as is, so a path that cannot be looked up does not become valid. The same applies to `.` at the end. The trailing slash is preserved. Concurrent or later changes in the file system can make the result differ from the source.
-- `equal_paths` compares the actual case, `/tmp/A` and `/tmp/a` are different directories. So far only the panels, including the tree, the drive menu, the command line directory, the profile paths, the editor, the directory size calculation and the search for a loaded plugin by its path use it.
+- `equal_paths` compares the actual case, `/tmp/A` and `/tmp/a` are different directories. So far only the panels, including the tree, the drive menu, the command line directory, the profile paths, the editor, file search, the directory size calculation and the search for a loaded plugin by its path use it.
 - `ConvertNameToReal` resolves links. The part that does not exist is appended as is.
 - There are no short names: `ConvertNameToShort` and `ConvertNameToLong` return the source name.
 - Not ported: `ConvertNameToUNC` (a linker error), `kernel_path` and `get_volume_drive` (compilation errors). `unique_name` is ported, but not tested.
 
 Directories (`dirmix`) on Linux:
+- Far uses the permissions of the current process. If access is denied, it does not retry with elevated privileges. Explicitly requesting elevation when opening a file fails with `ENOTSUP`.
 - `FarChDir` requires the permissions to both list and search the directory. The path through a link is preserved, but `..` after a link is the parent of its target. After a failure the current directory stays the same and the reason is in `errno`. Same as in Windows, this is the directory of Far itself, not of the process.
 - There are no per-drive current directories and no connection to network resources: the system mounts them.
 - `TestFolder`: a missing object or a broken link is `TSTFLD_NOTFOUND`, a file is `TSTFLD_ERROR`, insufficient permissions are `TSTFLD_NOTACCESS`, even if that is a parent directory.
@@ -77,9 +79,12 @@ Drive menu (`diskmenu`, `drivemix`) and file panel (`filelist`) on Linux:
 - After a deletion or renaming the cursor and the selection are restored by the exact name: if `readme` is gone, `README` is not touched. The same applies to all other searches by full name, including macros and plugin panels, and on case-insensitive file systems too. Alt+letter search still ignores the case. The rule (`find_file_name`) is tested, the panel itself is not.
 - `GetPathRoot` resolves links and returns the mount point with a slash at the end: `/`, `/home/`, `/mnt/server/` (a mounted file is returned without it). It is what the drive is in Windows, so plugins and `!:` get it too. Without `/proc` it is always `/`.
 - `ExtractComputerName` is always empty: there are no network paths, and the source of a mount (`server:/export`) is not used instead.
-- `flink`: also ported are reading the targets of links, the number of hard links and creating them. Creating and changing symlinks, streams and `subst` are linker errors. So is everything else in `network`.
+- `flink` creates hard links and symbolic links. Copying a symlink preserves its target, including relative or dangling targets. `HoldTarget` preserves the supplied target text. Junctions and volume mounts fail with `ENOTSUP`. Linux has no NTFS streams. The panel reports one stream with the file size.
+- For NFS and SMB mounts, Far displays recognised sources in the form `server:/export` or `//server/share`. It skips unknown formats and sources containing credentials. Ctrl+Alt+F uses the resolved local path. The viewer refreshes files on removable media once a second.
 - `GroupDigits` groups digits in file sizes according to the user’s locale.
-- Not ported: `drives_set` and everything that needs it, e.g. the search on all drives.
+- Drive searches use the mount list in `/proc/self/mountinfo`. The current-drive and all-drive modes skip nested mounts during descent. Far searches fixed disks, RAM disks and optionally network mounts. Network detection depends on the file system type.
+- Searches in `PATH` use `:` as the separator. An empty entry denotes the current directory. Searches skip `/proc`, `/sys` and `/dev`. Content search reads only regular files via `/proc/self/fd`. There are no NTFS alternate streams and a colon is part of the name.
+- UTF-16LE and UTF-16BE searches handle both byte alignments and surrogate pairs across block boundaries. The search worker passes C++ exceptions to the UI thread on completion.
 
 Editor, viewer, quick view, tree and deletion on Linux:
 - `editor`, `fileedit`, `viewer`, `qview`, `treelist`, `dirinfo`, `delete`, `file_io`, `editcontrol`, `stddlg`, `mix`, `copy_progress` and `codepage_selection` are the original units. They compile, but interaction through the full user interface still needs testing. The functions of `os::fs`, `codepage`, `encoding`, `filestr` and `flink` they use are tested.
@@ -104,6 +109,7 @@ Editor, viewer, quick view, tree and deletion on Linux:
 
 Terminal (`console`, `platform.terminal`) on Linux:
 - The input, screen output, cursor, colours, modes, size, title and shell integration of the original `console` class work. What does not is listed below.
+- The terminal RGB picker keeps the colour cube, zoom, channel controls and 16 custom colours. The button for the system colour dialog is available only on Windows.
 - The terminal is standard input and output. Nothing changes until the mode is set, in the same way as in Windows:
 
   ```cpp
@@ -137,7 +143,7 @@ Terminal (`console`, `platform.terminal`) on Linux:
 - `SetSize` and `SetScreenBufferSize` are the same: they ask the terminal to change its window, at least 20x10. Many terminals ignore that, and it is `ENOTSUP` if the size is not the requested one in 500 ms. Maximizing is only a request too, its result is unknown.
 - Code pages: only UTF-8, others are `ENOTSUP`. There is one screen buffer, `SetActiveScreenBuffer` accepts only the current output. `GetWindow` is always null: the window and its icon belong to the terminal.
 - `OpenInput` and `OpenOutput` replace redirected standard input and output with `/dev/tty`, the original ones remain available. Redirected stderr is left as is.
-- Not ported, linker errors: scrolling, `unstash_output`, aliases, keyboard layouts, `SetControlHandler`, `SetWindowRect`. `wAttributes` in `get_console_screen_buffer_info` is always 0, because it needs a query to the terminal: use `GetTextAttributes`.
+- Not ported, linker errors: scrolling, `unstash_output`, keyboard layouts, `SetControlHandler`, `SetWindowRect`. `wAttributes` in `get_console_screen_buffer_info` is always 0, because it needs a query to the terminal: use `GetTextAttributes`.
 
 Clipboard (`clipboard`, `platform.clipboard`) on Linux:
 - The system clipboard is the `CLIPBOARD` selection of the X server, accessed through GTK 3 in a separate thread. The thread starts with the first use of the clipboard. The middle button selection (`PRIMARY`) is not used.
@@ -168,7 +174,7 @@ Keyboard (`keyboard`) on Linux:
   - Ctrl+C is an ordinary key, there is no Ctrl+Break. Signals restore the terminal and end the process immediately, without the usual exit of Far.
   - The initial title is unknown, the terminal restores it itself if it can. Icons cannot be changed, so `consoleicons` and the options `Interface.SetIcon`, `IconIndex` and `SetAdminIcon` are Windows only. `IsConsoleFullscreen` is always false: it is about the hardware text mode.
   - Alt+F9 asks the terminal to maximize or restore the window, or to switch between 80x25 and 80x50 if the `AltF9` option is off.
-- `SetFLockState` (the lock keys) is a linker error. `xlat_initialize` is Windows only: it loads keyboard layouts.
+- The terminal cannot report or change lock keys. The macro returns -1. `xlat_initialize` is Windows only: it loads keyboard layouts.
 
 Text, time and waiting on Linux:
 - Case conversion and character classes use the `C.UTF-8` locale, whatever the user has. If there is none, the locale of the user, then only ASCII. The results can differ from Windows for rare characters.
@@ -206,13 +212,14 @@ Regular expressions (`RegExp`) on Linux:
 User interface and settings on Linux:
 - Dialogs, menus, edit controls, filters, highlighting, history, macros, the plugin manager and the databases compile, but some of the units they need are not ported yet, so none of them can be run.
 - For dialog lists and macro results, `os::memory::is_pointer` rejects small integers and checks whether the address lies in a readable mapping in `/proc/self/maps`. It returns false if the map is unavailable. The caller still needs a live object of the expected type.
+- `KeyMacro::CallFar` handles POSIX paths and the terminal bell. `kbdLayout` returns 0 because the terminal does not expose its keyboard layout. `Window.Scroll` returns false because the terminal owns the scrollback.
 - The tests cover the edit controls, `use_forward_slashes`, `open_stream`, `copy_file` and the hotkey reservation in menus. `configdb`, `fnparse`, `hilight`, `map_file`, `plugins` and `sqlitedb` are covered by compilation checks.
 - The double click time is 500 ms, the default one in Windows: terminals do not expose it.
 - Key codes have only 16 bits for a character, so characters above U+FFFF cannot be keys yet. In the highlighting settings they are stored in `Mark`, and the legacy `MarkChar` is 0.
 - The `S` modifier of list files (`!@S!`) does not change `\`: it is a part of the name.
 - Plugin adapters are `Adapters/*.so`.
 - `config` is only compiled: the options cannot be loaded or saved yet. The defaults that differ from Windows:
-  - `System.Executor`: `~` is `%HOME%`, `Comspec` is `%SHELL%`, `ComspecArguments` is `-c {0}`. `execute` is not ported, so nothing uses the last two yet. It has to pass `{0}` as one separate argument.
+  - `System.Executor`: `~` is `%HOME%`, `Comspec` is `%SHELL%`, `ComspecArguments` is `-c {0}`.
   - `System.QuotedSymbols` also has `$*?|<>#~"\`, tab and newline. Names are still only enclosed in `"`, which does not disable `$`, `` ` ``, `"` and `\` in the shell.
   - The `exec` mask group is `*.sh,*.run,*.appimage`. The executable permission is not considered.
   - `System.Sort.DigitsAsNumbers` is on, as in Windows 7+.
@@ -242,22 +249,41 @@ Plugins on Linux. Run in the `plugins` directory:
 - Link with `-z defs`: an API that is not ported is a build error.
 
 Plugin loader (`plclass`, `os::rtdl`) on Linux:
-- This is the original `native_plugin_factory`. It compiles, but cannot be linked or run until `exception_handler` and the user interface are ported. The tests cover what it calls: on the 10 plugins above they find the exports, load the original `native_plugin_module`, look up the functions, call `GetGlobalInfoW` and unload it. `SetStartupInfoW` and everything after it has not been tested in Far.
+- This is the original `native_plugin_factory`. It compiles, but cannot be linked or run until the user interface is ported. The tests cover what it calls: on the 10 plugins above they find the exports, load the original `native_plugin_module`, look up the functions, call `GetGlobalInfoW` and unload it. `SetStartupInfoW` and everything after it has not been tested in Far.
+- Linux does not load OEM plugins from Far 1.x. The `-u` option for their registry settings is available only on Windows.
 - A plugin is a `*.so` file (the case matters) that exports `GetGlobalInfoW`. As in Windows, the search only reads the file (`os::rtdl::find_export`, libelf): nothing is loaded or executed. Executables, libraries for other architectures, libraries without section headers, pipes and devices are not plugins. The reason is in the log.
 - Modules are loaded with `RTLD_NOW | RTLD_LOCAL`: a missing dependency or symbol is an error with the text from `dlerror`. The directory of the plugin is not searched for its dependencies, use `RUNPATH` with `$ORIGIN`.
 - Only the functions of the module itself are its exports, not those of its dependencies.
 - `dlclose` does not guarantee that the library is unloaded, e.g. if it has `STB_GNU_UNIQUE` symbols. The 10 plugins are unloaded.
 - C++ exceptions from plugins are handled as in Windows. There is no SEH: a crash in a plugin is a crash of Far.
 
+Exceptions and crashes (`exception_handler`) on Linux:
+- C++ exceptions, including those from plugins, go through the original `cpp_try`, `exception_ptr` and handlers. Uncaught exceptions and `std::terminate` produce the full report, then Far exits. Plugins can still be unloaded after an exception.
+- The values of thrown numbers, `std::string` and `std::wstring` are in the report. For everything else, including `char const*` and `wchar_t const*`, there is only the type: a pointer can be invalid, and reading it could crash the report.
+- Without the UI the message and the choices are in the terminal. If nobody can answer (standard input or error is not a terminal, end of file, Far is in the background), Far prints the message and exits with code 1.
+- If the full report cannot be created, e.g. there is no memory, Far writes the type of the exception to standard error and calls `abort()`, see below.
+- The report is `CrashLogs/<name>/bug_report.txt` in the local profile. It contains the exception, the system information, the threads, the modules and the stack of the place where the exception was caught: the ABI does not expose the stack at the throw site. There are no registers, disassembly or stacks of other threads. The folder is not opened automatically.
+- `SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL` and `SIGABRT` restore the terminal and write a short report to `CrashLogs/crash_<time>_<pid>.txt`, and its path to standard error. It has the version, the signal and its code, the fault address or the sender, the thread, `RIP`, `RSP` and `EFLAGS`. There is no stack, because `backtrace` is not async-signal-safe: use a core dump or a debugger. The other registers are omitted, because they can hold user data. Then the default action follows, so the exit status and the core dump are the same as without Far's handler. There is no dialog and no way to continue: after such a signal only async-signal-safe functions may be used.
+- If a report cannot be saved, all of it goes to standard error, not to the clipboard. This includes a profile path longer than the system limit (`PATH_MAX`, 4096 bytes): it is never truncated.
+- Reports are readable only by the user (0600) and never overwrite existing files. They do not include the command line, the environment or memory contents, but the exception text and paths can contain user data. Far does not create memory dumps; core dumps are up to the system settings.
+- A stack overflow is reported only in the main thread: other threads have no alternate signal stack.
+- Signals that already have a handler are left alone. `-x` disables the reports: only the terminal is restored.
+- The tests run every crash in a child process with core dumps disabled. The exception dialog is not tested. `exception_handler_test.cpp` is only compiled: its test needs the original `Plugin` class and `unhandled_exception_filter`, and these need the whole user interface.
+
 Startup (`main.cpp`) on Linux:
-- It compiles, but cannot be linked or run yet: much of what it calls is in the units that are not ported, e.g. `interf` and `exception_handler`.
+- It compiles, but cannot be linked or run yet: much of what it calls is in the units that are not ported, e.g. `interf`.
 - The arguments are read from `/proc/self/cmdline`: they can be needed before `main()`.
 - Only `-` starts a switch: `/` starts a path. Use `./-name` for names that start with `-`.
 - Default profile: `$XDG_CONFIG_HOME/Far Manager/Profile` (`~/.config`), local profile: `$XDG_STATE_HOME/Far Manager/Profile` (`~/.local/state`). Missing directories are created with the default permissions (`umask`), not with 0700 recommended by the XDG specification. The tests create them in the same way as `InitProfile`, but `InitProfile` itself cannot be run yet.
 - `%NAME%` is expanded in the same way as in Windows, but the names are case-sensitive.
 - Not applicable, Windows only: SEH and vectored handlers, CRT reports and the invalid parameter handler, `SetErrorMode`, the low-fragmentation heap, `RegisterApplicationRestart`, `SetConsoleKeyShortcuts`.
 - `exception.cpp` uses logging and stack traces. Linux system errors come from `errno`. `new_handler` handles failed C++ allocations through `std::set_new_handler`. On a terminal Enter retries and Esc declines (followed by Enter in canonical mode). Without a terminal it throws `std::bad_alloc`. This does not cover `malloc`.
-- Not ported yet: crash handling, i.e. fatal signals (`unhandled_exception_filter`), `abort()` (`signal_handler`), `restore_system_exception_handler`. `main.cpp` still uses all of them, so they will be linker errors until they are implemented.
+### Running commands on Linux
+
+- Far evaluates `IF [NOT] EXIST` and `IF [NOT] DEFINED`. Simple names can use Far associations. Shell commands go to `System.Executor.Comspec` (default `$SHELL`, fallback `/bin/sh`). In `ComspecArguments`, `{0}` must occur once as a separate argument. Aliases depend on the non-interactive shell. There are no DOSKEY aliases.
+- The panel runs regular files with execute permission directly. Documents, URLs and folders use `xdg-open`. Each name is a single argument even with spaces or shell metacharacters. Panel paths in command history use POSIX shell quoting.
+- The child gets Far’s working directory and takes control of the terminal for foreground commands. Far waits for termination, restores the terminal even after an error or signal and reports `128 + signal number` for signal termination. Far has no job table and immediately resumes a stopped foreground group (Ctrl+Z).
+- `no_wait` starts a separate session with standard streams connected to `/dev/null`. It opens no terminal window. `RunAs` returns `ENOTSUP`. This requires glibc 2.35 or later with `posix_spawn_file_actions_addtcsetpgrp_np`.
 
 ### Logging (`log`) on Linux
 

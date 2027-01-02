@@ -57,7 +57,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // External:
 
+#ifdef _WIN32
 #include <crtdbg.h>
+#endif
 
 //----------------------------------------------------------------------------
 
@@ -365,11 +367,13 @@ namespace tests
 			assert(!Value);
 	}
 
+#ifdef _WIN32
 	static void cpp_crt_assertion_failure()
 	{
 		if ([[maybe_unused]] volatile auto Value = true)
 			_ASSERTE(!Value);
 	}
+#endif
 
 	static void seh_access_violation_read()
 	{
@@ -414,6 +418,7 @@ namespace tests
 		InvalidAddress();
 	}
 
+#ifdef _WIN32
 	static void seh_access_violation_bad()
 	{
 		static const ULONG_PTR Args[]
@@ -444,6 +449,7 @@ namespace tests
 
 		RaiseException(STATUS_IN_PAGE_ERROR, 0, static_cast<DWORD>(std::size(Args)), Args);
 	}
+#endif
 
 	static void seh_divide_by_zero()
 	{
@@ -452,6 +458,7 @@ namespace tests
 		volatile const auto Result = 42 / InvalidDenominator;
 	}
 
+#ifdef _WIN32
 	static void seh_divide_by_zero_thread()
 	{
 		seh_exception SehException;
@@ -473,6 +480,17 @@ namespace tests
 		if (Result == 1)
 			SehException.raise();
 	}
+#else
+	static void seh_divide_by_zero_thread()
+	{
+		// A signal handler is for the whole process, so there is nothing to pass to this thread
+		os::thread const Thread([]
+		{
+			os::debug::set_thread_name(L"Divide by zero test");
+			seh_divide_by_zero();
+		});
+	}
+#endif
 
 	static void seh_int_overflow()
 	{
@@ -494,6 +512,7 @@ namespace tests
 		Buffer[0] = 1;
 	}
 
+#ifdef _WIN32
 	[[noreturn]]
 	static void seh_heap_corruption()
 	{
@@ -510,6 +529,7 @@ namespace tests
 	{
 		[[maybe_unused]] const auto m = HeapAlloc(GetProcessHeap(), HEAP_GENERATE_EXCEPTIONS, std::numeric_limits<size_t>::max());
 	}
+#endif
 
 	static void seh_fp_divide_by_zero()
 	{
@@ -567,6 +587,7 @@ namespace tests
 		volatile const auto Result = *std::bit_cast<volatile const double*>(Data.Data + 3);
 	}
 
+#ifdef _WIN32
 	static void seh_unknown()
 	{
 		RaiseException(-1, 0, 0, {});
@@ -580,6 +601,7 @@ namespace tests
 			RaiseException(-1, 0, 0, {});
 		});
 	}
+#endif
 
 	static void asan_stack_buffer_underflow()
 	{
@@ -720,7 +742,9 @@ static bool ExceptionTestHook(Manager::Key const& key)
 		{ tests::cpp_pure_virtual_call,        L"pure virtual call"sv },
 		{ tests::cpp_invalid_parameter,        L"invalid parameter"sv },
 		{ tests::cpp_assertion_failure,        L"assertion failure"sv },
+#ifdef _WIN32
 		{ tests::cpp_crt_assertion_failure,    L"CRT assertion failure"sv },
+#endif
 		{ tests::cpp_memory_leak,              L"memory leak"sv },
 	};
 
@@ -731,14 +755,18 @@ static bool ExceptionTestHook(Manager::Key const& key)
 		{ tests::seh_access_violation_ex_nx,   L"access violation (execute NX)"sv },
 		{ tests::seh_access_violation_ex_nul,  L"access violation (execute nullptr)"sv },
 		{ tests::seh_access_violation_ex_np,   L"access violation (execute non-ptr)"sv },
+#ifdef _WIN32
 		{ tests::seh_access_violation_bad,     L"access violation (malformed)"sv },
 		{ tests::seh_in_page_error,            L"in page error"sv },
+#endif
 		{ tests::seh_divide_by_zero,           L"divide by zero"sv },
 		{ tests::seh_divide_by_zero_thread,    L"divide by zero (thread)"sv },
 		{ tests::seh_int_overflow,             L"int overflow"sv },
 		{ tests::seh_stack_overflow,           L"stack overflow"sv },
+#ifdef _WIN32
 		{ tests::seh_heap_corruption,          L"heap corruption"sv },
 		{ tests::seh_heap_no_memory,           L"heap no memory"sv },
+#endif
 		{ tests::seh_fp_divide_by_zero,        L"floating-point divide by zero"sv },
 		{ tests::seh_fp_overflow,              L"floating-point overflow"sv },
 		{ tests::seh_fp_underflow,             L"floating-point underflow"sv },
@@ -746,8 +774,10 @@ static bool ExceptionTestHook(Manager::Key const& key)
 		{ tests::seh_fp_invalid,               L"floating-point invalid operation"sv },
 		{ tests::seh_breakpoint,               L"breakpoint"sv },
 		{ tests::seh_alignment_fault,          L"alignment fault"sv },
+#ifdef _WIN32
 		{ tests::seh_unknown,                  L"unknown"sv },
 		{ tests::seh_unhandled,                L"unhandled"sv },
+#endif
 	};
 
 	static constexpr test_entry AsanTests[]
@@ -764,7 +794,11 @@ static bool ExceptionTestHook(Manager::Key const& key)
 	static constexpr std::pair<std::span<test_entry const>, string_view> TestGroups[]
 	{
 		{ CppTests,       L"C++"sv },
+#ifdef _WIN32
 		{ SehTests,       L"SEH"sv },
+#else
+		{ SehTests,       L"Signals"sv },
+#endif
 		{ AsanTests,      L"ASan"sv },
 	};
 
@@ -828,3 +862,165 @@ void RegisterTestExceptionsHook()
 {
 	Global->WindowManager->AddGlobalKeyHandler(ExceptionTestHook);
 }
+
+#if defined ENABLE_TESTS && !defined _WIN32
+
+#include "testing.hpp"
+
+#include "plclass.hpp"
+#include "platform.fs.hpp"
+
+#include <csignal>
+#include <filesystem>
+#include <fstream>
+
+#include <pty.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+
+// Only what needs a real Plugin and unhandled_exception_filter: these need the whole UI to link.
+// Everything else is in exception_handler.cpp.
+
+namespace
+{
+	[[noreturn, gnu::noinline]]
+	void throw_error()
+	{
+		throw std::runtime_error("Za\xC5\xBC");
+	}
+
+	struct handler_test_result
+	{
+		int Status;
+		std::string Output, Report;
+	};
+
+	// Everything dangerous happens only in a child process
+	handler_test_result run_handler_test(function_ref<void()> const Callable, std::string_view const Keys)
+	{
+		auto Directory = (std::filesystem::temp_directory_path() / "far_exception_XXXXXX").native();
+		REQUIRE(mkdtemp(Directory.data()));
+
+		SCOPE_EXIT
+		{
+			std::error_code Error;
+			std::filesystem::remove_all(Directory, Error);
+		};
+
+		int Terminal;
+		const auto Pid = forkpty(&Terminal, {}, {}, {});
+
+		if (!Pid)
+		{
+			// The test framework has its own handlers
+			for (int i = 1; i != NSIG; ++i)
+				signal(i, SIG_DFL);
+
+			// No core dumps, regardless of the system settings
+			prctl(PR_SET_DUMPABLE, 0);
+			alarm(30);
+
+			set_report_location(os::fs::from_native(Directory));
+			SCOPED_ACTION(unhandled_exception_filter);
+			SCOPED_ACTION(signal_handler);
+			Callable();
+			_exit(EXIT_SUCCESS);
+		}
+
+		REQUIRE(Pid > 0);
+
+		REQUIRE(::write(Terminal, Keys.data(), Keys.size()) == static_cast<ssize_t>(Keys.size()));
+
+		handler_test_result Result{};
+		char Buffer[4096];
+
+		for (ssize_t Read; (Read = ::read(Terminal, Buffer, std::size(Buffer))) > 0 || (Read < 0 && errno == EINTR); )
+		{
+			if (Read > 0)
+				Result.Output.append(Buffer, Read);
+		}
+
+		close(Terminal);
+		REQUIRE(waitpid(Pid, &Result.Status, 0) == Pid);
+
+		size_t Count{};
+		for (const auto& i: std::filesystem::recursive_directory_iterator(Directory))
+		{
+			// The report is already there, so the signal handler must not write its own
+			REQUIRE(!i.path().filename().native().starts_with("crash_"));
+
+			if (i.path().filename() != "bug_report.txt")
+				continue;
+
+			++Count;
+			std::ifstream Stream(i.path());
+			Result.Report.assign(std::istreambuf_iterator(Stream), std::istreambuf_iterator<char>());
+		}
+
+		REQUIRE(Count == 1);
+		REQUIRE(Result.Output.contains(Directory));
+
+		return Result;
+	}
+}
+
+TEST_CASE("exception_handler.posix.plugin")
+{
+	static const struct
+	{
+		void(*Callable)();
+		std::string_view Type;
+	}
+	Tests[]
+	{
+		{ []{ throw_error(); }, "std::runtime_error"sv },
+		{ []{ throw 42; },      "(int)"sv },
+	};
+
+	for (const auto& i: Tests)
+	{
+		// The same as in Plugin::ExecuteFunctionImpl
+		const auto execute = [&]
+		{
+			Plugin const Module(nullptr, L"/some_plugin.so"sv);
+
+			try
+			{
+				cpp_try(
+				[&]
+				{
+					i.Callable();
+				},
+				[&](source_location const& Location)
+				{
+					handle_unknown_exception(&Module, Location);
+					_exit(10);
+				},
+				[&](std::exception const& e, source_location const& Location)
+				{
+					handle_std_exception(e, &Module, Location);
+					_exit(10);
+				});
+			}
+			catch (...)
+			{
+				_exit(11);
+			}
+		};
+
+		// Terminate, Unload, Ignore
+		for (const auto& [Keys, ExitCode]: { std::pair{ "t\n"sv, EXIT_FAILURE }, { "u\n"sv, 10 }, { "i\n"sv, 11 } })
+		{
+			CAPTURE(i.Type, Keys);
+
+			const auto Result = run_handler_test(execute, Keys);
+			REQUIRE(WIFEXITED(Result.Status));
+			REQUIRE(WEXITSTATUS(Result.Status) == ExitCode);
+			REQUIRE(Result.Output.contains("/some_plugin.so"sv));
+			REQUIRE(Result.Report.contains(i.Type));
+			REQUIRE(Result.Report.contains("/some_plugin.so"sv));
+		}
+	}
+}
+
+#endif

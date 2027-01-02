@@ -499,6 +499,22 @@ bool GetReparsePointInfo(string_view const Object, string& DestBuffer, DWORD* Re
 	}
 }
 #else
+bool CreateReparsePoint(string_view const Target, string_view const Object, ReparsePointTypes const Type)
+{
+	if (Type == RP_EXACTCOPY)
+	{
+		string StoredTarget;
+		return os::fs::read_symbolic_link(Target, StoredTarget) &&
+			os::fs::CreateSymbolicLink(Object, StoredTarget, 0);
+	}
+
+	if (any_of(Type, RP_SYMLINK, RP_SYMLINKFILE, RP_SYMLINKDIR))
+		return os::fs::CreateSymbolicLink(Object, Target, 0);
+
+	errno = ENOTSUP;
+	return false;
+}
+
 // Symbolic links are the only reparse points
 bool GetReparsePointInfo(string_view const Object, string& DestBuffer, DWORD* const ReparseTag, bool* const IsEditable)
 {
@@ -727,7 +743,66 @@ void NormalizeSymlinkName(string &strLinkName)
 	strLinkName.erase(0, 4);
 }
 
-#ifdef _WIN32
+#ifndef _WIN32
+static bool make_symbolic_link(string_view Target, string_view LinkName, ReparsePointTypes Type, bool HoldTarget)
+{
+	if (!any_of(Type, RP_EXACTCOPY, RP_SYMLINK, RP_SYMLINKFILE, RP_SYMLINKDIR))
+	{
+		errno = ENOTSUP;
+		return false;
+	}
+
+	if (Target.empty() || LinkName.empty() || os::fs::to_native(Target).empty() || os::fs::to_native(LinkName).empty())
+	{
+		errno = EINVAL;
+		return false;
+	}
+
+	auto FullLink = ConvertNameToFull(LinkName);
+	if (FullLink.empty())
+	{
+		errno = EINVAL;
+		return false;
+	}
+
+	if (path::is_separator(FullLink.back()))
+	{
+		const auto Name = PointToFolderNameIfFolder(Target);
+		if (Name.empty() || Name == L"."sv || Name == L".."sv)
+		{
+			errno = EINVAL;
+			return false;
+		}
+		FullLink += Name;
+	}
+
+	const auto FullTarget = HoldTarget? string(Target) : ConvertNameToFull(Target);
+	if (FullTarget.empty())
+	{
+		errno = EINVAL;
+		return false;
+	}
+
+	if (string_view Parent = FullLink; CutToParent(Parent) && !os::fs::exists(Parent) && !CreatePath(Parent))
+		return false;
+
+	return CreateReparsePoint(FullTarget, FullLink, Type);
+}
+
+bool MkSymLink(string_view const Target, string_view const LinkName, ReparsePointTypes const LinkType, std::optional<error_state_ex>& ErrorState, bool const Silent, bool const HoldTarget)
+{
+	if (make_symbolic_link(Target, LinkName, LinkType, HoldTarget))
+		return true;
+
+	if (!Silent)
+	{
+		ErrorState = os::last_error();
+		Message(MSG_WARNING, *ErrorState, msg(lng::MError),
+			{ msg(lng::MCopyCannotCreateLink), string(LinkName) }, { lng::MOk });
+	}
+	return false;
+}
+#else
 // Кусок для создания SymLink для каталогов.
 bool MkSymLink(string_view const Target, string_view const LinkName, ReparsePointTypes LinkType, std::optional<error_state_ex>& ErrorState, bool Silent, bool HoldTarget)
 {
@@ -1029,8 +1104,14 @@ TEST_CASE("flink.posix.links")
 
 	// Names are bytes, so a target does not have to be valid UTF-8 either
 	const auto Target = L"missing \x3BB \xDCFF\\??\\"s;
-	REQUIRE(os::fs::CreateSymbolicLink(Link, File, 0));
-	REQUIRE(os::fs::CreateSymbolicLink(Dangling, Target, 0));
+	REQUIRE(CreateReparsePoint(File, Link, RP_SYMLINKFILE));
+	REQUIRE(CreateReparsePoint(Target, Dangling, RP_SYMLINK));
+	REQUIRE_FALSE(CreateReparsePoint(File, Link, RP_SYMLINKDIR));
+	REQUIRE(errno == EEXIST);
+	REQUIRE_FALSE(CreateReparsePoint(File, Link, RP_JUNCTION));
+	REQUIRE(errno == ENOTSUP);
+	REQUIRE_FALSE(CreateReparsePoint(File, Link, RP_VOLMOUNT));
+	REQUIRE(errno == ENOTSUP);
 	// Of the link itself
 	REQUIRE(GetNumberOfLinks(Link) == 1);
 
@@ -1041,6 +1122,13 @@ TEST_CASE("flink.posix.links")
 	REQUIRE(Result == File);
 	REQUIRE(Tag == IO_REPARSE_TAG_SYMLINK);
 	REQUIRE(IsEditable);
+
+	const auto Copy = Directory + L"/copy"sv;
+	REQUIRE(CreateReparsePoint(Dangling, Copy, RP_EXACTCOPY));
+	SCOPE_EXIT{ unlink(os::fs::to_native(Copy).c_str()); };
+	REQUIRE(GetReparsePointInfo(Copy, Result));
+	REQUIRE(Result == Target);
+	REQUIRE_FALSE(CreateReparsePoint(File, Copy, RP_EXACTCOPY));
 
 	REQUIRE(GetReparsePointInfo(Dangling, Result));
 	REQUIRE((Result == Target));

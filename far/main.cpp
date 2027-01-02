@@ -207,7 +207,7 @@ static void show_help()
 		L"      inherit the console window's title. Macro \"%Default\" in the custom\n"
 		L"      title string will be replaced with the standard context-dependent\n"
 		L"      Far window's title.\n"
-#ifndef NO_WRAPPER
+#if defined(_WIN32) && !defined(NO_WRAPPER)
 		L" -u <username>\n"
 		L"      Allows to have separate registry settings for different users.\n"
 		L"      Affects only Far Manager 1.x plugins.\n"
@@ -550,8 +550,10 @@ static run_mode get_run_mode_impl(std::span<const wchar_t* const> const Args)
 		return is_arg(Args[0]) && equal_icase(Args[0] + 1, Name);
 	};
 
+#ifdef _WIN32
 	if (Args.size() == 4 && IsElevationArgument(Args[0])) // /service:elevation {UUID} PID UsePrivileges
 		return run_mode::elevation;
+#endif
 
 	if (in_closed_range(2u, Args.size(), 5u) && (isArg(L"export"sv) || isArg(L"import"sv)))
 		return isArg(L"export"sv)? run_mode::config_export : run_mode::config_import;
@@ -614,8 +616,10 @@ static std::optional<int> ProcessServiceModes(run_mode const RunMode, std::span<
 	case run_mode::interactive:
 		return {};
 
+#ifdef _WIN32
 	case run_mode::elevation:
 		return ElevationMain(Args[1], from_string<DWORD>(Args[2]), *Args[3] == L'1'); // /service:elevation {UUID} PID UsePrivileges
+#endif
 
 	case run_mode::config_import:
 	case run_mode::config_export:
@@ -781,7 +785,7 @@ static void parse_argument(std::span<const wchar_t* const>::iterator& Iterator, 
 			invalid_argument(FullArgument, args::unknown_argument);
 		}
 
-#ifndef NO_WRAPPER
+#if defined(_WIN32) && !defined(NO_WRAPPER)
 	case L'U':
 		{
 			if (Argument.size() != 1)
@@ -998,7 +1002,9 @@ static int mainImpl(std::span<const wchar_t* const> const Args)
 
 	SCOPED_ACTION(global);
 
+#ifdef _WIN32
 	std::optional<elevation::suppress> NoElevationDuringBoot(std::in_place);
+#endif
 
 	RegisterTestExceptionsHook();
 
@@ -1133,7 +1139,9 @@ static int mainImpl(std::span<const wchar_t* const> const Args)
 		CtrlObj.close();
 	};
 
+#ifdef _WIN32
 	NoElevationDuringBoot.reset();
+#endif
 
 	return cpp_try(
 	[&]
@@ -1346,7 +1354,7 @@ TEST_CASE("Args")
 		{ { L"-m" },                     [&]{ return flags::check_one(MacroOptions, MDOL_ALL); } },
 		{ { L"-mb" },                    args::unknown_argument },
 		{ { L"-ma" },                    [&]{ return flags::check_one(MacroOptions, MDOL_AUTOSTART); } },
-#ifndef NO_WRAPPER
+#if defined(_WIN32) && !defined(NO_WRAPPER)
 		{ { L"-u" },                     args::parameter_expected },
 		{ { L"-ua" },                    args::unknown_argument },
 		{ { L"-u", L"user" },            [&]{ return U_Param == L"user"sv; } },

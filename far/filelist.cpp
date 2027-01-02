@@ -359,7 +359,9 @@ DWORD FileListItem::NumberOfLinks(const FileList* Owner) const
 	}
 	else
 	{
+#ifdef _WIN32
 		SCOPED_ACTION(elevation::suppress);
+#endif
 		const auto Hardlinks = GetNumberOfLinks(GetItemFullName(*this, Owner));
 		static_assert(std::same_as<decltype(m_NumberOfLinks), DWORD>);
 		m_NumberOfLinks = Hardlinks? static_cast<DWORD>(*Hardlinks) : values::unknown(m_NumberOfLinks);
@@ -368,8 +370,9 @@ DWORD FileListItem::NumberOfLinks(const FileList* Owner) const
 	return m_NumberOfLinks;
 }
 
-static void GetStreamsCountAndSize(const FileList* Owner, const FileListItem& Item, unsigned long long& StreamsSize, DWORD& NumberOfStreams, bool Supported)
+static void GetStreamsCountAndSize([[maybe_unused]] const FileList* Owner, const FileListItem& Item, unsigned long long& StreamsSize, DWORD& NumberOfStreams, [[maybe_unused]] bool Supported)
 {
+#ifdef _WIN32
 	if (!Supported)
 	{
 		StreamsSize = Item.FileSize;
@@ -391,6 +394,11 @@ static void GetStreamsCountAndSize(const FileList* Owner, const FileListItem& It
 			NumberOfStreams = FileListItem::values::unknown(NumberOfStreams);
 		}
 	}
+#else
+	// A POSIX file has a single data stream.
+	StreamsSize = Item.FileSize;
+	NumberOfStreams = 1;
+#endif
 }
 
 bool FileListItem::IsNumberOfStreamsRead() const
@@ -435,7 +443,9 @@ const string& FileListItem::Owner(const FileList* Owner) const
 
 	if (Owner->GetMode() == panel_mode::NORMAL_PANEL)
 	{
+#ifdef _WIN32
 		SCOPED_ACTION(elevation::suppress);
+#endif
 
 		if (!os::fs::get_file_owner(GetItemFullName(*this, Owner), Owner->GetComputerName(), m_Owner))
 		{
@@ -1170,7 +1180,9 @@ private:
 bool FileList::ProcessKey(const Manager::Key& Key)
 {
 	auto LocalKey = Key();
+#ifdef _WIN32
 	elevation::instance().ResetApprove();
+#endif
 
 	int N;
 	const auto IsEmptyCmdline = Parent()->GetCmdLine()->GetString().empty();
@@ -2661,6 +2673,7 @@ void FileList::Select(FileListItem& SelItem, bool Selection)
 
 static bool IsExecutable(string_view const Filename)
 {
+#ifdef _WIN32
 	const auto Extension = name_ext(Filename).second;
 
 	static const std::array Executables{ L".exe"sv, L".cmd"sv, L".com"sv, L".bat"sv };
@@ -2668,6 +2681,9 @@ static bool IsExecutable(string_view const Filename)
 	{
 		return equal_icase(Extension, i);
 	});
+#else
+	return os::fs::is_executable(Filename);
+#endif
 }
 
 void FileList::ProcessEnter(bool EnableExec,bool SeparateWindow,bool EnableAssoc, bool RunAs, OPENFILEPLUGINTYPE Type)
@@ -2816,13 +2832,21 @@ void FileList::ProcessEnter(bool EnableExec,bool SeparateWindow,bool EnableAssoc
 					Info.RunAs = RunAs;
 
 					Info.Command = ConvertNameToFull(strFileName);
+#ifndef _WIN32
+					Info.Directory = os::fs::get_current_directory();
+#endif
 
 					Parent()->GetCmdLine()->ExecString(Info);
 
 					const auto ExclusionFlag = IsItExecutable? EXCLUDECMDHISTORY_NOTPANEL : EXCLUDECMDHISTORY_NOTWINASS;
 					if (!(Global->Opt->ExcludeCmdHistory & ExclusionFlag) && !PluginMode)
 					{
-						Global->CtrlObject->CmdHistory->AddToHistory(QuoteSpace(strFileName), HR_DEFAULT, nullptr, {}, m_CurDir);
+#ifdef _WIN32
+						const auto HistoryCommand = QuoteSpace(strFileName);
+#else
+						const auto HistoryCommand = concat(IsItExecutable? L""sv : L"xdg-open "sv, quote_for_shell(Info.Command));
+#endif
+						Global->CtrlObject->CmdHistory->AddToHistory(HistoryCommand, HR_DEFAULT, nullptr, {}, m_CurDir);
 					}
 				}
 			}
@@ -3181,7 +3205,9 @@ bool FileList::ProcessMouse(const MOUSE_EVENT_RECORD *MouseEvent)
 	if (!column_titles && MouseEvent->dwMousePosition.Y == m_Where.top && (!disk_or_sorts || !MouseEvent->dwButtonState))
 		return false;
 
+#ifdef _WIN32
 	elevation::instance().ResetApprove();
+#endif
 
 	if (disk_or_sorts)
 	{
