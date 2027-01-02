@@ -270,26 +270,33 @@ namespace os::env
 		return unsetenv(NativeName.c_str()) == 0;
 	}
 
-	string get_xdg_directory(string_view const Variable, string_view const HomeSubdirectory)
+	// Relative paths must be ignored
+	static bool is_valid_directory(string_view const Path)
 	{
-		// Relative paths must be ignored
-		const auto is_valid = [](string_view const Path){ return Path.starts_with(L'/'); };
+		return Path.starts_with(L'/');
+	}
 
-		if (auto Directory = get(Variable); is_valid(Directory))
-			return Directory;
+	string get_home_directory()
+	{
+		if (auto Home = get(L"HOME"sv); is_valid_directory(Home))
+			return Home;
 
-		auto Home = get(L"HOME"sv);
-
-		if (!is_valid(Home))
+		if (const auto User = getpwuid(geteuid()); User && User->pw_dir)
 		{
-			if (const auto User = getpwuid(geteuid()); User && User->pw_dir)
-				Home = fs::from_native(User->pw_dir);
-
-			if (!is_valid(Home))
-				return {};
+			if (auto Home = fs::from_native(User->pw_dir); is_valid_directory(Home))
+				return Home;
 		}
 
-		return path::join(Home, HomeSubdirectory);
+		return {};
+	}
+
+	string get_xdg_directory(string_view const Variable, string_view const HomeSubdirectory)
+	{
+		if (auto Directory = get(Variable); is_valid_directory(Directory))
+			return Directory;
+
+		const auto Home = get_home_directory();
+		return Home.empty()? L""s : path::join(Home, HomeSubdirectory);
 	}
 
 	// The syntax is %NAME%, same as in Windows: Far uses it in its own settings. The names are case-sensitive.

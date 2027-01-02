@@ -48,7 +48,7 @@ Paths (`pathmix`, `cvtname`) on Linux:
 - `/` is never cut to an empty string and is preserved by `path::join`.
 - A plugin prefix is everything before the first `:`, unless there is a `/` in it: `far:config` is a prefix, `/tmp/a:b`, `dir/a:b` and `./a:b` are paths. `a:b` is a prefix, use `./a:b` for a file.
 - `ConvertNameToFull` removes `dir/..` only if `dir` is a real directory and the system can look up `dir/..` at that moment. `link/..`, `missing/..` and `..` after a directory without the search permission are left as is, so a path that cannot be looked up does not become valid. The same applies to `.` at the end. The trailing slash is preserved. Concurrent or later changes in the file system can make the result differ from the source.
-- `equal_paths` compares the actual case, `/tmp/A` and `/tmp/a` are different directories. So far only the panel and command line directories and the profile paths use it.
+- `equal_paths` compares the actual case, `/tmp/A` and `/tmp/a` are different directories. So far only the panels, the drive menu, the command line directory and the profile paths use it.
 - `ConvertNameToReal` resolves links. The part that does not exist is appended as is.
 - There are no short names: `ConvertNameToShort` and `ConvertNameToLong` return the source name.
 - Not ported: `ConvertNameToUNC` (a linker error), `kernel_path` and `get_volume_drive` (compilation errors). `unique_name` is ported, but not tested.
@@ -62,7 +62,23 @@ Directories (`dirmix`) on Linux:
 - `/` in the panel settings is the root directory, not the directory of Far. If the folder is not a directory, the panel starts in the closest existing parent.
 - `CreatePath` follows links to directories, but never replaces anything: a file or a broken link in the way is an error.
 - The tests cover `TestFolder`, `CutToExistingParent` and the code that `FarChDir` and `CreatePath` call (`change_directory`, `create_path`). The console notification and `TreeList::AddTreeName` are compiled, but cannot be linked or tested until `treelist` and the rest of `interf` are ported.
-- Not ported: `drivemix`. `drives_set` can contain only the letters A - Z, and an empty set would silently disable the drive menu and the search on all drives. Linux mount points need a different type there and in the code that uses it.
+
+Drive menu (`diskmenu`, `drivemix`) and file panel (`filelist`) on Linux:
+- These are the original Alt+F1 / Alt+F2 menu and file panel. They compile, but cannot be linked or run until the units they need are ported. The tests cover the list of locations, the initial position, the text and hotkeys of the items and the key codes, but not the menu on the screen, switching the panel or Alt+letter search in it.
+- There are no drive letters. The menu shows `/`, the home directory, `/media`, `/mnt`, `/run/media` (if they exist), and then the mounted file systems by path. The hotkeys are `/` for the root and `1` - `9`, `0` for the next ten.
+- Ctrl+H also shows the mounts in `/boot`, `/dev`, `/etc`, `/proc`, `/run`, `/snap`, `/sys`, `/usr` and `/var`. Kernel interfaces (`proc`, `sysfs`, `cgroup2` etc.), mounted files and mounts hidden by others are never shown.
+- The initial position is the longest location that contains the current directory: `/mnt/a` is not a parent of `/mnt/ab`. The path is compared as is, links are not resolved.
+- The mounts are read from `/proc/self/mountinfo` when the menu opens and after Ctrl+R. There are no notifications, so an open menu does not change by itself.
+- Network file systems are recognized by type and not accessed to build the list, so a dead server cannot block it. Their label and size are queried only if it is enabled in the menu settings (F9), selecting one can still block. Other FUSE file systems are considered local.
+- The label is from `/dev/disk/by-label`. All optical discs are "CD-ROM", `tmpfs` is a RAM disk.
+- Windows only, not in the menu: disconnecting and ejecting (Del, Shift+Del), closing the tray (Ins), renaming the volume (Shift+F6), names from the shell, virtual disks. Far does not mount or unmount anything.
+- In the panel: hard links are considered supported everywhere except FAT and exFAT, there are no streams. If reading a directory fails, the message shows the system error.
+- After a deletion or renaming the cursor and the selection are restored by the exact name: if `readme` is gone, `README` is not touched. The same applies to all other searches by full name, including macros and plugin panels, and on case-insensitive file systems too. Alt+letter search still ignores the case. The rule (`find_file_name`) is tested, the panel itself is not.
+- `GetPathRoot` resolves links and returns the mount point with a slash at the end: `/`, `/home/`, `/mnt/server/` (a mounted file is returned without it). It is what the drive is in Windows, so plugins and `!:` get it too. Without `/proc` it is always `/`.
+- `ExtractComputerName` is always empty: there are no network paths, and the source of a mount (`server:/export`) is not used instead.
+- Only these functions of `flink` and `network` are ported, the rest is a linker error: links and their targets, the number of hard links, streams, network connections.
+- Still linker errors: the file system watcher (automatic panel updates), `os::last_error`, sizes in the format of the user. `GroupDigits` is ported, but its tests cannot be linked yet.
+- Not ported: `drives_set` and everything that needs it, e.g. the search on all drives.
 
 Terminal (`console`, `platform.terminal`) on Linux:
 - The input, screen output, cursor, colours, modes, size, title and shell integration of the original `console` class work. What does not is listed below.

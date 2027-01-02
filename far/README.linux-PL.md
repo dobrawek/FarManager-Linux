@@ -48,7 +48,7 @@ Zasady:
 - `/` nigdy nie jest skracane do pustego napisu i jest zachowywane przez `path::join`.
 - Prefiks wtyczki to wszystko przed pierwszym `:`, o ile nie zawiera `/`: `far:config` ma prefiks, a `/tmp/a:b`, `katalog/a:b` i `./a:b` to ścieżki. `a:b` ma prefiks, plik o tej nazwie to `./a:b`.
 - `ConvertNameToFull` usuwa `katalog/..` tylko wtedy, gdy `katalog` jest prawdziwym katalogiem, a system potrafi w tym momencie odnaleźć `katalog/..`. `dowiązanie/..`, `brak/..` oraz `..` po katalogu bez prawa przeszukiwania pozostają bez zmian, więc ścieżka, której nie da się odnaleźć, nie staje się poprawna. To samo dotyczy `.` na końcu. Końcowy ukośnik jest zachowywany. Równoczesne lub późniejsze zmiany w systemie plików mogą sprawić, że wynik będzie się różnił od źródła.
-- `equal_paths` rozróżnia wielkość liter, `/tmp/A` i `/tmp/a` to różne katalogi. Na razie używają go tylko katalogi paneli i wiersza poleceń oraz ścieżki profili.
+- `equal_paths` rozróżnia wielkość liter, `/tmp/A` i `/tmp/a` to różne katalogi. Na razie używają go tylko panele, menu dysków, katalog wiersza poleceń i ścieżki profili.
 - `ConvertNameToReal` rozwija dowiązania. Nieistniejąca część jest dołączana bez zmian.
 - Nie ma krótkich nazw: `ConvertNameToShort` i `ConvertNameToLong` zwracają nazwę źródłową.
 - Nieprzeniesione: `ConvertNameToUNC` (błąd linkera), `kernel_path` i `get_volume_drive` (błędy kompilacji). `unique_name` jest przeniesione, ale nieprzetestowane.
@@ -62,7 +62,23 @@ Katalogi (`dirmix`) w Linuksie:
 - `/` w ustawieniach panelu to katalog główny, a nie katalog Fara. Jeśli folder nie jest katalogiem, panel zaczyna w najbliższym istniejącym katalogu nadrzędnym.
 - `CreatePath` podąża za dowiązaniami do katalogów, ale niczego nie zastępuje: plik lub zerwane dowiązanie na drodze to błąd.
 - Testy obejmują `TestFolder`, `CutToExistingParent` oraz kod wywoływany przez `FarChDir` i `CreatePath` (`change_directory`, `create_path`). Powiadomienie konsoli i `TreeList::AddTreeName` kompilują się, ale nie da się ich zlinkować ani przetestować, dopóki nie zostaną przeniesione `treelist` i reszta `interf`.
-- Nieprzeniesione: `drivemix`. `drives_set` mieści tylko litery A - Z, a pusty zbiór po cichu wyłączyłby menu dysków i wyszukiwanie na wszystkich dyskach. Punkty montowania Linuksa wymagają innego typu tam i w kodzie, który z niego korzysta.
+
+Menu dysków (`diskmenu`, `drivemix`) i panel plików (`filelist`) w Linuksie:
+- To oryginalne menu Alt+F1 / Alt+F2 i oryginalny panel plików. Kompilują się, ale nie da się ich zlinkować ani uruchomić, dopóki nie zostaną przeniesione potrzebne im pliki. Testy obejmują listę lokalizacji, pozycję początkową, tekst i skróty pozycji oraz kody klawiszy, ale nie menu na ekranie, przełączanie panelu ani wyszukiwanie w nim przez Alt+litera.
+- Nie ma liter dysków. Menu pokazuje `/`, katalog domowy, `/media`, `/mnt`, `/run/media` (jeśli istnieją), a potem zamontowane systemy plików według ścieżki. Skróty to `/` dla katalogu głównego oraz `1` - `9` i `0` dla następnych dziesięciu.
+- Ctrl+H pokazuje też punkty montowania w `/boot`, `/dev`, `/etc`, `/proc`, `/run`, `/snap`, `/sys`, `/usr` i `/var`. Interfejsy jądra (`proc`, `sysfs`, `cgroup2` itp.), zamontowane pliki i punkty zasłonięte przez inne nie są pokazywane nigdy.
+- Pozycja początkowa to najdłuższa lokalizacja zawierająca bieżący katalog: `/mnt/a` nie jest nadrzędne dla `/mnt/ab`. Ścieżka jest porównywana bez zmian, dowiązania nie są rozwijane.
+- Punkty montowania są odczytywane z `/proc/self/mountinfo` przy otwarciu menu i po Ctrl+R. Nie ma powiadomień, więc otwarte menu samo się nie zmienia.
+- Sieciowe systemy plików są rozpoznawane po typie i przy budowaniu listy nie są odczytywane, więc martwy serwer jej nie zablokuje. Ich etykieta i rozmiar są pobierane tylko po włączeniu w ustawieniach menu (F9), a wybranie takiej pozycji nadal może się zablokować. Pozostałe systemy plików FUSE są uznawane za lokalne.
+- Etykieta pochodzi z `/dev/disk/by-label`. Każdy dysk optyczny to „CD-ROM”, a `tmpfs` to dysk RAM.
+- Tylko w Windows, niedostępne w menu: odłączanie i wysuwanie (Del, Shift+Del), zamykanie szuflady (Ins), zmiana etykiety (Shift+F6), nazwy z powłoki, dyski wirtualne. Far niczego nie montuje ani nie odmontowuje.
+- W panelu: twarde dowiązania są uznawane za obsługiwane wszędzie poza FAT i exFAT, strumieni nie ma. Jeśli odczyt katalogu się nie uda, komunikat pokazuje błąd systemu.
+- Po usunięciu lub zmianie nazwy kursor i zaznaczenie są przywracane według dokładnej nazwy: jeśli zniknie `readme`, `README` pozostaje nietknięte. To samo dotyczy wszystkich innych wyszukiwań po pełnej nazwie, także w makrach i na panelach wtyczek, również w systemach plików nierozróżniających wielkości liter. Wyszukiwanie Alt+litera nadal ignoruje wielkość liter. Przetestowana jest sama reguła (`find_file_name`), a nie panel.
+- `GetPathRoot` rozwija dowiązania i zwraca punkt montowania z ukośnikiem na końcu: `/`, `/home/`, `/mnt/server/` (zamontowany plik jest zwracany bez ukośnika). Odpowiada to dyskowi w Windows, więc dostają go także wtyczki i `!:`. Bez `/proc` wynikiem jest zawsze `/`.
+- `ExtractComputerName` zawsze zwraca pusty napis: nie ma ścieżek sieciowych, a źródło montowania (`server:/export`) nie jest używane zamiast nich.
+- Z `flink` i `network` przeniesione są tylko te funkcje, reszta to błąd linkera: dowiązania i ich cele, liczba twardych dowiązań, strumienie, połączenia sieciowe.
+- Nadal błędy linkera: obserwowanie systemu plików (automatyczne odświeżanie paneli), `os::last_error`, rozmiary w formacie użytkownika. `GroupDigits` jest przeniesione, ale jego testów nie da się jeszcze zlinkować.
+- Nieprzeniesione: `drives_set` i wszystko, co go wymaga, np. wyszukiwanie na wszystkich dyskach.
 
 Terminal (`console`, `platform.terminal`) w Linuksie:
 - Działają wejście, wyświetlanie na ekranie, kursor, kolory, tryby, rozmiar, tytuł i integracja z powłoką oryginalnej klasy `console`. To, co nie działa, jest wymienione niżej.

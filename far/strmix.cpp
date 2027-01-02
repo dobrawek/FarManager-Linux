@@ -64,6 +64,26 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 static auto GroupDigitsImpl(unsigned long long Value, detail::locale const& Locale)
 {
+#ifndef _WIN32
+	auto Result = str(Value);
+
+	// The same format as in NUMBERFMT, from left to right. The last group is repeated: 3 - 1,234,567, 32 - 12,34,567.
+	// 0 at the end cancels that: 30 - 1234,567.
+	const auto Grouping = str(Locale.digits_grouping());
+
+	for (size_t Pos = Result.size(), Index = 0;;)
+	{
+		const size_t Size = Grouping[Index] - L'0';
+		if (!Size || Pos <= Size)
+			return Result;
+
+		Pos -= Size;
+		Result.insert(Pos, 1, Locale.thousand_separator());
+
+		if (Index + 1 != Grouping.size())
+			++Index;
+	}
+#else
 	wchar_t ThousandSeparator[]{ Locale.thousand_separator(), L'\0' };
 
 	NUMBERFMT const Fmt
@@ -91,6 +111,7 @@ static auto GroupDigitsImpl(unsigned long long Value, detail::locale const& Loca
 
 	// Better than nothing
 	return Src;
+#endif
 }
 
 string GroupDigits(unsigned long long Value)

@@ -97,6 +97,10 @@ namespace os::env
 	[[nodiscard]]
 	string get_pathext();
 #else
+	// Returns an empty string if it is not known. Not necessarily exists.
+	[[nodiscard]]
+	string get_home_directory();
+
 	// https://specifications.freedesktop.org/basedir-spec/latest/
 	// Returns an empty string if neither Variable nor the home directory is known
 	[[nodiscard]]

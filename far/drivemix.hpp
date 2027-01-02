@@ -46,6 +46,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 //----------------------------------------------------------------------------
 
+#ifdef _WIN32
 void UpdateSavedDrives(const std::any& Payload);
 
 os::fs::drives_set allowed_drives_mask();
@@ -57,5 +58,26 @@ namespace os
 		drives_set get_logical_drives();
 	}
 }
+#else
+// There are no drives in POSIX, so these are the directories that the user is likely to start from:
+// the root, the home directory, the usual places for other file systems and the mounted file systems themselves.
+struct drive_location
+{
+	string Path;
+	// See os::fs::mount
+	string Source;
+	// DRIVE_*
+	unsigned DriveType{};
+};
+
+// What the system mounts for itself, e.g. /run or /boot, is returned only if All is true.
+// Interfaces of the kernel, e.g. /proc, are never returned.
+[[nodiscard]]
+std::vector<drive_location> get_drive_locations(bool All);
+
+// Returns the index of the innermost location that contains Path, or 0
+[[nodiscard]]
+size_t find_drive_location(std::span<drive_location const> Locations, string_view Path);
+#endif
 
 #endif // DRIVEMIX_HPP_55D4E32D_1B01_4FDB_879E_E5CB54401677

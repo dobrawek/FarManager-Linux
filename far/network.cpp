@@ -46,7 +46,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // Platform:
 #include "platform.hpp"
 #include "platform.fs.hpp"
+#ifdef _WIN32
 #include "platform.reg.hpp"
+#endif
 
 // Common:
 #include "common.hpp"
@@ -56,6 +58,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 //----------------------------------------------------------------------------
 
+// TODO: Only ExtractComputerName is ported, so using anything else is a linker error.
+
+#ifdef _WIN32
 static auto registry_path(wchar_t const DriveLetter)
 {
 	return concat(L"Network\\"sv, DriveLetter);
@@ -169,6 +174,10 @@ bool ConnectToNetworkResource(string_view const NewDir)
 	}
 }
 
+#endif
+
+// In POSIX there are no network paths, so the result is always empty. The source of a mount, e.g. "server:/export",
+// is not a replacement: the callers pass the name to the system to find the owners of the files, and there all of them are local.
 string ExtractComputerName(const string_view CurDir, string* const strTail)
 {
 	if (strTail)
@@ -182,11 +191,13 @@ string ExtractComputerName(const string_view CurDir, string* const strTail)
 	{
 		strNetDir = CurDir;
 	}
+#ifdef _WIN32
 	else if (PathType == root_type::drive_letter || PathType == root_type::win32nt_drive_letter)
 	{
 		if (!os::WNetGetConnection(CurDir.substr(PathType == root_type::drive_letter? 0 : L"\\\\?\\"sv.size(), L"C:"sv.size()), strNetDir))
 			return {};
 	}
+#endif
 
 	if (strNetDir.empty())
 		return {};
@@ -208,6 +219,7 @@ string ExtractComputerName(const string_view CurDir, string* const strTail)
 	return Result;
 }
 
+#ifdef _WIN32
 bool DriveLocalToRemoteName(bool const DetectNetworkDrive, string_view const LocalPath, string &strDest)
 {
 	const auto PathType = ParsePath(LocalPath);
@@ -224,3 +236,46 @@ bool DriveLocalToRemoteName(bool const DetectNetworkDrive, string_view const Loc
 	strDest = strRemoteName;
 	return true;
 }
+#endif
+
+#ifdef ENABLE_TESTS
+
+#include "testing.hpp"
+
+TEST_CASE("network.ExtractComputerName")
+{
+	static const struct
+	{
+		string_view Path, Name, Tail;
+	}
+	Tests[]
+	{
+		{ {} },
+		{ L"dir"sv },
+#ifdef _WIN32
+		{ L"\\\\server\\share"sv,               L"server"sv, L"share"sv },
+		{ L"\\\\server\\share\\dir"sv,          L"server"sv, L"share\\dir"sv },
+		{ L"\\\\?\\UNC\\server\\share\\dir"sv,  L"server"sv, L"share\\dir"sv },
+#else
+		{ L"/"sv },
+		{ L"/mnt/server/dir"sv },
+		{ L"//server/share/dir"sv },
+		{ L"server:/export"sv },
+		{ L"\\\\server\\share\\dir"sv },
+		{ L"\\\\?\\UNC\\server\\share\\dir"sv },
+		{ L"/mnt/\\\\server\\share"sv },
+		{ L"C:\\dir"sv },
+#endif
+	};
+
+	for (const auto& i: Tests)
+	{
+		CAPTURE(&i - Tests);
+
+		auto Tail = L"old"s;
+		REQUIRE(ExtractComputerName(i.Path, &Tail) == i.Name);
+		REQUIRE(Tail == i.Tail);
+		REQUIRE(ExtractComputerName(i.Path) == i.Name);
+	}
+}
+#endif

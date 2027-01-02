@@ -1039,7 +1039,10 @@ static int mainImpl(std::span<const wchar_t* const> const Args)
 
 	SCOPED_ACTION(listener)(update_environment, [] { if (Global->Opt->UpdateEnvironment) ReloadEnvironment(); });
 	SCOPED_ACTION(listener)(update_intl, [] { locale.invalidate(); });
+#ifdef _WIN32
+	// In POSIX the mounts are not cached, so there is nothing to update
 	SCOPED_ACTION(listener)(update_devices, &UpdateSavedDrives);
+#endif
 
 	string strEditName;
 	string strViewName;

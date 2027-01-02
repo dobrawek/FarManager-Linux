@@ -101,6 +101,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "string_sort.hpp"
 #include "global.hpp"
 #include "log.hpp"
+#ifndef _WIN32
+#include "exception.hpp"
+#endif
 
 // Platform:
 #include "platform.hpp"
@@ -931,7 +934,7 @@ long long FileList::VMProcess(int OpCode,void *vParam,long long iParam)
 			return !m_CachedOpenPanelInfo.CurDir || !*m_CachedOpenPanelInfo.CurDir;
 		}
 
-		return IsRootPath(m_CurDir)? 1 : equal_icase(m_CurDir, GetPathRoot(m_CurDir));
+		return IsRootPath(m_CurDir)? 1 : equal_paths(m_CurDir, GetPathRoot(m_CurDir));
 
 	case MCODE_C_EOF:
 		return m_CurFile == static_cast<int>(data_size() - 1);
@@ -1982,7 +1985,7 @@ bool FileList::ProcessKey(const Manager::Key& Key)
 									// The user could potentially save the temporary file to a different location
 									string Dummy;
 									ShellEditor->GetTypeAndName(Dummy, strFileName);
-									if (!equal_icase(path::parent_path(strFileName), TemporaryDirectory))
+									if (!equal_paths(path::parent_path(strFileName), TemporaryDirectory))
 										DeleteTemporaryFile = false;
 								}
 
@@ -2195,7 +2198,7 @@ bool FileList::ProcessKey(const Manager::Key& Key)
 				if (!m_ListData.empty())
 				{
 					assert(m_CurFile < static_cast<int>(m_ListData.size()));
-					if (LocalKey != KEY_SHIFTF5 && equal_icase(name, m_ListData[m_CurFile].FileName) && selected > m_ListData[m_CurFile].Selected)
+					if (LocalKey != KEY_SHIFTF5 && equal_paths(name, m_ListData[m_CurFile].FileName) && selected > m_ListData[m_CurFile].Selected)
 					{
 						Select(m_ListData[m_CurFile], selected);
 						Redraw();
@@ -2943,7 +2946,7 @@ bool FileList::ChangeDir(string_view const NewDir, bool IsParent, bool ResolvePa
 	};
 
 	Global->FolderChanged();
-	if (m_PanelMode != panel_mode::PLUGIN_PANEL && !IsAbsolutePath(NewDir) && !equal_icase(os::fs::get_current_directory(), m_CurDir))
+	if (m_PanelMode != panel_mode::PLUGIN_PANEL && !IsAbsolutePath(NewDir) && !equal_paths(os::fs::get_current_directory(), m_CurDir))
 		FarChDir(m_CurDir);
 
 	string strFindDir;
@@ -3058,7 +3061,7 @@ bool FileList::ChangeDir(string_view const NewDir, bool IsParent, bool ResolvePa
 
 		// BUGBUG indentation
 
-		if (!equal_icase(ConvertNameToFull(strSetDir), m_CurDir))
+		if (!equal_paths(ConvertNameToFull(strSetDir), m_CurDir))
 			Global->CtrlObject->FolderHistory->AddToHistory(m_CurDir);
 
 		if (IsParent && RootPath)
@@ -3316,7 +3319,12 @@ bool FileList::ProcessMouse(const MOUSE_EVENT_RECORD *MouseEvent)
 					{
 						ShowFileList();
 
+#ifdef _WIN32
 						delayedShowEMenu = GetAsyncKeyState(VK_RBUTTON)<0 || GetAsyncKeyState(VK_LBUTTON)<0 || GetAsyncKeyState(VK_MBUTTON)<0;
+#else
+						// The terminal reports only changes, so this event is a press and the release is always the next one
+						delayedShowEMenu = true;
+#endif
 						if (!delayedShowEMenu) // show immediately if all mouse buttons released
 							Global->CtrlObject->Plugins->CallPlugin(Global->Opt->KnownIDs.Emenu.Id, OPEN_FILEPANEL, const_cast<COORD*>(&MouseEvent->dwMousePosition));
 
@@ -3483,10 +3491,12 @@ void FileList::SetViewMode(int Mode)
 	const auto NewDiz = IsColumnDisplayed(column_type::description);
 	const auto NewAccessTime = IsColumnDisplayed(column_type::date_access);
 
+#ifdef _WIN32
 	DWORD FileSystemFlags = 0;
 	if (NewPacked && os::fs::GetVolumeInformation(GetPathRoot(m_CurDir), nullptr, nullptr, nullptr, &FileSystemFlags, nullptr))
 		if (!(FileSystemFlags&FILE_FILE_COMPRESSION))
 			NewPacked = false;
+#endif
 
 	if (!is_data_empty() && m_PanelMode != panel_mode::PLUGIN_PANEL &&
 	        ((!OldOwner && NewOwner) || (!OldPacked && NewPacked) ||
@@ -3637,19 +3647,13 @@ long FileList::FindFile(const string_view Name, const bool OnlyPartName)
 	const auto DataLock = lock_data();
 	const auto& m_ListData = *DataLock;
 
-	long II = -1;
-	for (const auto I: std::views::iota(0uz, m_ListData.size()))
+	const auto Index = find_file_name(Name, m_ListData.size(), [&](size_t const I) -> string_view
 	{
-		const auto CurPtrName = OnlyPartName? PointToName(m_ListData[I].FileName) : m_ListData[I].FileName;
+		const auto& FileName = m_ListData[I].FileName;
+		return OnlyPartName? PointToName(FileName) : string_view(FileName);
+	});
 
-		if (Name == CurPtrName)
-			return static_cast<long>(I);
-
-		if (II < 0 && equal_icase(Name, CurPtrName))
-			II = static_cast<long>(I);
-	}
-
-	return II;
+	return Index? static_cast<long>(*Index) : -1;
 }
 
 long FileList::FindFirst(string_view const Name)
@@ -4465,7 +4469,7 @@ void FileList::CompareDir()
 			if (!That.Selected)
 				continue;
 
-			if (!equal_icase(PointToName(This.FileName), PointToName(That.FileName)))
+			if (!equal_paths(PointToName(This.FileName), PointToName(That.FileName)))
 				continue;
 
 			const auto Cmp = UseFatTime?
@@ -6852,7 +6856,7 @@ void FileList::PluginClearSelection(std::span<PluginPanelItem> const ItemList)
 
 		if (!(CurPlugin.Flags & PPIF_SELECTED))
 		{
-			while (!equal_icase(CurPlugin.FileName, m_ListData[FileNumber].FileName))
+			while (!equal_paths(CurPlugin.FileName, m_ListData[FileNumber].FileName))
 				if (++FileNumber >= m_ListData.size())
 					return;
 
@@ -6955,6 +6959,7 @@ void FileList::ReadFileNames(bool const KeepSelection, bool const UpdateEvenIfPa
 		{
 			FlushInputBuffer(); // Очистим буфер ввода, т.к. мы уже можем быть в другом месте...
 
+#ifdef _WIN32
 			if (m_CurDir == strOldCurDir) //?? i??
 			{
 				strOldCurDir = GetPathRoot(strOldCurDir);
@@ -6964,6 +6969,7 @@ void FileList::ReadFileNames(bool const KeepSelection, bool const UpdateEvenIfPa
 
 				/* При смене каталога путь не изменился */
 			}
+#endif
 
 			return;
 		}
@@ -7020,6 +7026,7 @@ void FileList::ReadFileNames(bool const KeepSelection, bool const UpdateEvenIfPa
 	DWORD FileSystemFlags = 0;
 	string FileSystemName;
 	// BUGBUG check result
+#ifdef _WIN32
 	if (const auto Root = GetPathRoot(m_CurDir); !os::fs::GetVolumeInformation(Root, nullptr, nullptr, nullptr, &FileSystemFlags, &FileSystemName))
 	{
 		LOGWARNING(L"GetVolumeInformation({}): {}"sv, Root, os::last_error());
@@ -7047,10 +7054,22 @@ void FileList::ReadFileNames(bool const KeepSelection, bool const UpdateEvenIfPa
 	{
 		m_StreamsSupported = false;
 	}
+#else
+	// Any path will do, it does not have to be the root
+	if (!os::fs::GetVolumeInformation(m_CurDir, nullptr, nullptr, nullptr, &FileSystemFlags, &FileSystemName))
+	{
+		LOGWARNING(L"GetVolumeInformation({}): {}"sv, m_CurDir, os::last_error());
+	}
+
+	m_HardlinksSupported = (FileSystemFlags & FILE_SUPPORTS_HARD_LINKS) != 0;
+	m_StreamsSupported = false;
+#endif
 
 	m_ComputerName = ExtractComputerName(m_CurDir);
 
+#ifdef _WIN32
 	SetLastError(ERROR_SUCCESS);
+#endif
 	// сформируем заголовок вне цикла
 	const auto Title = MakeLine(m_Where.width() - 2, line_type::h2);
 	bool IsShowTitle = false;
@@ -7099,7 +7118,11 @@ void FileList::ReadFileNames(bool const KeepSelection, bool const UpdateEvenIfPa
 		}
 	}
 
+#ifdef _WIN32
 	std::optional<os::error_state> ErrorState;
+#else
+	auto IsAborted = false;
+#endif
 	const time_check TimeCheck;
 
 	for (const auto& fdata: Find)
@@ -7107,7 +7130,9 @@ void FileList::ReadFileNames(bool const KeepSelection, bool const UpdateEvenIfPa
 		if (ShouldHideFilesFromView(fdata.Attributes, fdata.FileName))
 			continue;
 
+#ifdef _WIN32
 		ErrorState = os::last_error();
+#endif
 
 		const auto IsDirectory = os::fs::is_directory(fdata);
 
@@ -7157,14 +7182,29 @@ void FileList::ReadFileNames(bool const KeepSelection, bool const UpdateEvenIfPa
 			SCOPE_EXIT{ Global->CtrlObject->Macro.SuspendMacros(false); };
 
 			if (CheckForEscAndConfirmAbort())
+#ifdef _WIN32
 				break;
+#else
+			{
+				IsAborted = true;
+				break;
+			}
+#endif
 		}
 	}
 
+#ifdef _WIN32
 	if (!ErrorState)
 		ErrorState = os::last_error();
 
 	if (!(ErrorState->Win32Error == ERROR_SUCCESS || ErrorState->Win32Error == ERROR_NO_MORE_FILES || ErrorState->Win32Error == ERROR_FILE_NOT_FOUND))
+#else
+	// The enumeration sets it to 0 if there is simply nothing more to read
+	const auto Errno = IsAborted? 0 : errno;
+	const auto ErrorState = std::make_optional<error_state_ex>(os::error_state{}, L""sv, Errno);
+
+	if (Errno)
+#endif
 	{
 		Message(MSG_WARNING, *ErrorState,
 			msg(lng::MError),
@@ -7268,7 +7308,7 @@ void FileList::ReadFileNames(bool const KeepSelection, bool const UpdateEvenIfPa
 	if (!strGetSel.empty())
 		GetSelPosition = FindFile(strGetSel, false);
 
-	if (m_CurFile >= static_cast<int>(m_ListData.size()) || !equal_icase(m_ListData[m_CurFile].FileName, strCurName))
+	if (m_CurFile >= static_cast<int>(m_ListData.size()) || !equal_paths(m_ListData[m_CurFile].FileName, strCurName))
 		if (!GoToFile(strCurName) && !strNextCurName.empty())
 			GoToFile(strNextCurName);
 
@@ -7325,10 +7365,17 @@ void FileList::InitFSWatcher()
 	DWORD DriveType=DRIVE_REMOTE;
 	const auto Type = ParsePath(m_CurDir);
 
+#ifdef _WIN32
 	if (Type == root_type::drive_letter || Type == root_type::win32nt_drive_letter)
 	{
 		DriveType = os::fs::drive::get_type(os::fs::drive::get_win32nt_root_directory(m_CurDir[Type == root_type::drive_letter? 0 : 4]));
 	}
+#else
+	if (Type == root_type::posix)
+	{
+		DriveType = os::fs::drive::get_type(m_CurDir);
+	}
+#endif
 
 	if (Global->Opt->AutoUpdateRemoteDrive || (!Global->Opt->AutoUpdateRemoteDrive && DriveType != DRIVE_REMOTE) || Type == root_type::volume)
 	{
@@ -7674,7 +7721,7 @@ void FileList::UpdatePlugin(bool const KeepSelection, bool const UpdateEvenIfPan
 	if (strGetSel)
 		GetSelPosition = FindFile(*strGetSel, false);
 
-	if (strCurName && (m_CurFile >= static_cast<int>(m_ListData.size()) || !equal_icase(m_ListData[m_CurFile].FileName, *strCurName)))
+	if (strCurName && (m_CurFile >= static_cast<int>(m_ListData.size()) || !equal_paths(m_ListData[m_CurFile].FileName, *strCurName)))
 		if (!GoToFile(*strCurName) && strNextCurName)
 			GoToFile(*strNextCurName);
 
@@ -7720,7 +7767,7 @@ void FileList::ReadDiz(std::span<PluginPanelItem> const Items)
 			{
 				for (auto& CurPanelData: PanelData)
 				{
-					if (!equal_icase(CurPanelData.FileName, i))
+					if (!equal_paths(CurPanelData.FileName, i))
 						continue;
 
 					const auto strTempDir = MakeTemp();

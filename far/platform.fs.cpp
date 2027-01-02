@@ -75,8 +75,10 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <share.h>
 #else
 #include <linux/fs.h>
+#include <pwd.h>
 #include <sys/ioctl.h>
 #include <sys/statvfs.h>
+#include <sys/sysmacros.h>
 #include <sys/xattr.h>
 #endif
 
@@ -663,6 +665,289 @@ namespace os::fs
 
 		return Result;
 	}
+
+	// The kernel escapes spaces, tabs, line breaks and backslashes as \ooo.
+	// Returns false if there is something else after a backslash, in this case it is left as is.
+	static bool unescape_octal(std::string_view const Str, std::string& Result)
+	{
+		Result.clear();
+		Result.reserve(Str.size());
+		auto Valid = true;
+
+		for (size_t i = 0; i != Str.size(); ++i)
+		{
+			if (Str[i] != '\\')
+			{
+				Result.push_back(Str[i]);
+				continue;
+			}
+
+			const auto digit = [&](size_t const Index, char const Max)
+			{
+				return Index < Str.size() && in_closed_range('0', Str[Index], Max)? Str[Index] - '0' : -1;
+			};
+
+			const auto High = digit(i + 1, '3'), Middle = digit(i + 2, '7'), Low = digit(i + 3, '7');
+			const auto Code = High < 0 || Middle < 0 || Low < 0? 0 : High << 6 | Middle << 3 | Low;
+
+			if (!Code)
+			{
+				Valid = false;
+				Result.push_back(Str[i]);
+				continue;
+			}
+
+			Result.push_back(static_cast<char>(Code));
+			i += 3;
+		}
+
+		return Valid;
+	}
+
+	static bool parse_number(std::string_view const Str, unsigned& Value)
+	{
+		const auto End = Str.data() + Str.size();
+		const auto Result = std::from_chars(Str.data(), End, Value);
+		return Result.ec == std::errc{} && Result.ptr == End;
+	}
+
+	// 36 35 98:0 /mnt1 /mnt2 rw,noatime master:1 - ext3 /dev/root rw,errors=continue
+	static bool parse_mount(std::string_view Line, mount& Mount)
+	{
+		// Exactly one space: fields can be empty
+		const auto next = [&]
+		{
+			const auto Field = Line.substr(0, Line.find(' '));
+			Line.remove_prefix(std::min(Field.size() + 1, Line.size()));
+			return Field;
+		};
+
+		if (!parse_number(next(), Mount.Id) || !parse_number(next(), Mount.ParentId))
+			return false;
+
+		const auto Device = next();
+		const auto Colon = Device.find(':');
+		if (Colon == Device.npos || !parse_number(Device.substr(0, Colon), Mount.Major) || !parse_number(Device.substr(Colon + 1), Mount.Minor))
+			return false;
+
+		next(); // The directory of that file system
+
+		std::string Buffer;
+
+		// A wrong path is worse than no path
+		if (!unescape_octal(next(), Buffer) || !Buffer.starts_with('/'))
+			return false;
+
+		Mount.Path = from_native(Buffer);
+
+		next(); // Options
+
+		// Any number of optional fields
+		for (;;)
+		{
+			if (Line.empty())
+				return false;
+
+			if (next() == "-"sv)
+				break;
+		}
+
+		if (!unescape_octal(next(), Buffer) || Buffer.empty())
+			return false;
+
+		Mount.FileSystem = from_native(Buffer);
+
+		// Only to show it
+		(void)unescape_octal(next(), Buffer);
+		Mount.Source = from_native(Buffer);
+
+		return true;
+	}
+
+	std::vector<mount> parse_mounts(std::string_view Data)
+	{
+		std::vector<mount> Result;
+		std::unordered_set<unsigned> Ids;
+
+		while (!Data.empty())
+		{
+			const auto Line = Data.substr(0, Data.find('\n'));
+			Data.remove_prefix(std::min(Line.size() + 1, Data.size()));
+
+			if (mount Mount; parse_mount(Line, Mount) && Ids.emplace(Mount.Id).second)
+				Result.emplace_back(std::move(Mount));
+		}
+
+		return Result;
+	}
+
+	bool get_mounts(std::vector<mount>& Mounts)
+	{
+		Mounts.clear();
+
+		const detail::file_descriptor File(open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC));
+		if (!File)
+			return false;
+
+		std::string Data;
+		char Buffer[16384];
+
+		for (;;)
+		{
+			const auto Size = read(File.native_handle(), Buffer, std::size(Buffer));
+
+			if (!Size)
+				break;
+
+			if (Size > 0)
+				Data.append(Buffer, Size);
+			else if (errno != EINTR)
+				return false;
+		}
+
+		Mounts = parse_mounts(Data);
+		return true;
+	}
+
+	const mount* find_mount(std::span<mount const> const Mounts, string_view Path)
+	{
+		if (!Path.starts_with(L'/'))
+			return {};
+
+		Path = without_trailing_slashes(Path);
+
+		// It is not enough to find the longest path: a mount can be hidden by another one, which is mounted later
+		// on top of it or of a parent directory, and the order of the lines does not tell that.
+		// So do the same as the system: go from the root and enter whatever is mounted on the current mount.
+		const mount* Current{};
+
+		const auto is_child = [&](mount const& Mount)
+		{
+			if (Current)
+				return &Mount != Current && Mount.ParentId == Current->Id;
+
+			// The parent of the topmost mount is either not visible to us or itself.
+			// In chroot there can be many of them and nothing in the root.
+			return Mount.ParentId == Mount.Id || std::ranges::none_of(Mounts, [&](mount const& i){ return i.Id == Mount.ParentId; });
+		};
+
+		for (size_t Size = 1, Steps = 0;;)
+		{
+			const auto Directory = Path.substr(0, Size);
+			const auto Child = std::ranges::find_last_if(Mounts, [&](mount const& i){ return i.Path == Directory && is_child(i); });
+
+			// The limit is only for inconsistent data, e.g. loops
+			if (!Child.empty() && Steps != Mounts.size())
+			{
+				Current = std::to_address(Child.begin());
+				++Steps;
+				continue;
+			}
+
+			if (Size == Path.size())
+				return Current;
+
+			Size = std::min(Path.find(L'/', Size + 1), Path.size());
+		}
+	}
+
+	bool get_real_path(string_view const Path, string& RealPath)
+	{
+		const std::unique_ptr<char, decltype([](char* const Ptr){ free(Ptr); })> Buffer(realpath(native_path(Path).c_str(), {}));
+		if (!Buffer)
+			return false;
+
+		RealPath = from_native(Buffer.get());
+		return true;
+	}
+
+	static bool get_mount(string_view const Path, mount& Mount)
+	{
+		string RealPath;
+		std::vector<mount> Mounts;
+		if (!get_real_path(Path, RealPath) || !get_mounts(Mounts))
+			return false;
+
+		const auto Found = find_mount(Mounts, RealPath);
+		if (!Found)
+		{
+			errno = ENODEV;
+			return false;
+		}
+
+		Mount = *Found;
+		return true;
+	}
+
+	// udev escapes everything unusual as \xHH
+	static string unescape_label(std::string_view const Str)
+	{
+		std::string Result;
+
+		for (size_t i = 0; i != Str.size(); ++i)
+		{
+			if (Str.substr(i).starts_with("\\x"sv) && Str.size() - i >= 4)
+			{
+				const auto End = Str.data() + i + 4;
+				unsigned char Code;
+				if (const auto Number = std::from_chars(Str.data() + i + 2, End, Code, 16); Number.ec == std::errc{} && Number.ptr == End && Code)
+				{
+					Result.push_back(static_cast<char>(Code));
+					i += 3;
+					continue;
+				}
+			}
+
+			Result.push_back(Str[i]);
+		}
+
+		return from_native(Result);
+	}
+
+	// Empty if there is no label or if it is not known to udev
+	static string get_volume_label(mount const& Mount)
+	{
+		auto Device = makedev(Mount.Major, Mount.Minor);
+
+		// Some file systems, e.g. btrfs, have their own device numbers
+		if (!Mount.Major)
+		{
+			struct stat Status;
+			if (!Mount.Source.starts_with(L'/') || stat(to_native(Mount.Source).c_str(), &Status) != 0 || !S_ISBLK(Status.st_mode))
+				return {};
+
+			Device = Status.st_rdev;
+		}
+
+		const std::unique_ptr<DIR, detail::directory_closer> Directory(opendir("/dev/disk/by-label"));
+		if (!Directory)
+			return {};
+
+		while (const auto Entry = readdir(Directory.get()))
+		{
+			struct stat Status;
+			if (fstatat(dirfd(Directory.get()), Entry->d_name, &Status, 0) == 0 && S_ISBLK(Status.st_mode) && Status.st_rdev == Device)
+				return unescape_label(Entry->d_name);
+		}
+
+		return {};
+	}
+
+	static bool is_removable_device(unsigned const Major, unsigned const Minor)
+	{
+		const auto Device = "/sys/dev/block/" + std::to_string(Major) + ':' + std::to_string(Minor);
+
+		// Partitions do not have this attribute, but the disks they are on do
+		for (const auto& i: { "/removable", "/../removable" })
+		{
+			const detail::file_descriptor File(open((Device + i).c_str(), O_RDONLY | O_CLOEXEC));
+			char Value;
+			if (File && read(File.native_handle(), &Value, 1) == 1)
+				return Value == '1';
+		}
+
+		return false;
+	}
 #endif
 
 	namespace state
@@ -746,6 +1031,36 @@ namespace os::fs
 			AddEndSlash(NtPath);
 
 			return GetDriveType(NtPath.c_str());
+		}
+#else
+		unsigned get_type(mount const& Mount)
+		{
+			// These are on another computer or on the host of a virtual machine
+			if (any_of(Mount.FileSystem,
+				L"9p"sv, L"afs"sv, L"ceph"sv, L"cifs"sv, L"coda"sv, L"davfs"sv, L"fuse.curlftpfs"sv, L"fuse.glusterfs"sv,
+				L"fuse.rclone"sv, L"fuse.s3fs"sv, L"fuse.sshfs"sv, L"fuse.vmhgfs-fuse"sv, L"lustre"sv, L"ncpfs"sv, L"nfs"sv, L"nfs4"sv,
+				L"prl_fs"sv,L"smb3"sv, L"smbfs"sv, L"vboxsf"sv, L"virtiofs"sv))
+				return DRIVE_REMOTE;
+
+			if (any_of(Mount.FileSystem, L"tmpfs"sv, L"ramfs"sv))
+				return DRIVE_RAMDISK;
+
+			// SCSI_CDROM_MAJOR
+			if (Mount.Major == 11)
+				return DRIVE_CDROM;
+
+			return Mount.Major && is_removable_device(Mount.Major, Mount.Minor)? DRIVE_REMOVABLE : DRIVE_FIXED;
+		}
+
+		unsigned get_type(string_view const Path)
+		{
+			const auto& Directory = Path.empty()? get_current_directory() : string(Path);
+
+			if (!is_directory(Directory))
+				return DRIVE_NO_ROOT_DIR;
+
+			mount Mount;
+			return get_mount(Directory, Mount)? get_type(Mount) : DRIVE_UNKNOWN;
 		}
 #endif
 	}
@@ -3850,6 +4165,69 @@ WARNING_POP()
 
 		return true;
 	}
+
+	bool GetVolumeInformation(string_view const RootPathName, string* const VolumeName, DWORD* const VolumeSerialNumber, DWORD* const MaximumComponentLength, DWORD* const FileSystemFlags, string* const FileSystemName)
+	{
+		if (VolumeSerialNumber)
+		{
+			errno = ENOTSUP;
+			return false;
+		}
+
+		mount Mount;
+		if (!get_mount(RootPathName, Mount))
+			return false;
+
+		if (MaximumComponentLength)
+		{
+			struct statvfs Status;
+			if (statvfs(native_path(RootPathName).c_str(), &Status) != 0)
+				return false;
+
+			*MaximumComponentLength = static_cast<DWORD>(Status.f_namemax);
+		}
+
+		if (FileSystemFlags)
+		{
+			// There is no way to ask the system
+			*FileSystemFlags = any_of(Mount.FileSystem, L"vfat"sv, L"msdos"sv, L"exfat"sv, L"fuseblk.exfat"sv)? 0 : FILE_SUPPORTS_HARD_LINKS;
+		}
+
+		if (VolumeName)
+			*VolumeName = get_volume_label(Mount);
+
+		if (FileSystemName)
+			*FileSystemName = Mount.FileSystem;
+
+		return true;
+	}
+
+	bool get_file_owner(string_view const Object, string const& Computer, string& Owner)
+	{
+		// Network file systems are mounted, so there are no other computers
+		if (!Computer.empty())
+		{
+			errno = ENOTSUP;
+			return false;
+		}
+
+		struct statx Status;
+		if (!get_link_status(native_path(Object), Status))
+			return false;
+
+		for (std::vector<char> Buffer(1024);; Buffer.resize(Buffer.size() * 2))
+		{
+			passwd Data, *User{};
+			const auto Result = getpwuid_r(Status.stx_uid, &Data, Buffer.data(), Buffer.size(), &User);
+
+			if (Result == ERANGE)
+				continue;
+
+			// Files can belong to users that do not exist (any more or on this computer)
+			Owner = User? from_native(User->pw_name) : std::to_wstring(Status.stx_uid);
+			return true;
+		}
+	}
 #endif
 
 	bool GetFileTimeSimple(const string_view FileName, chrono::time_point* const CreationTime, chrono::time_point* const LastAccessTime, chrono::time_point* const LastWriteTime, chrono::time_point* const ChangeTime)
@@ -4783,6 +5161,19 @@ TEST_CASE("fs.posix.enum")
 	REQUIRE(names(Dir / L"C"sv).empty());
 	REQUIRE(names(Dir / L"missing/*"sv).empty());
 
+	// The only way to tell the end from an error, FileList uses it
+	const auto enum_error = [](string_view const Object)
+	{
+		errno = EINVAL;
+		for ([[maybe_unused]] const auto& i: os::fs::enum_files(Object))
+			errno = EINVAL;
+		return errno;
+	};
+	REQUIRE(enum_error(Dir / L"*"sv) == 0);
+	REQUIRE(enum_error(Dir / L"sub/*"sv) == 0);
+	REQUIRE(enum_error(Dir / L"missing/*"sv) == ENOENT);
+	REQUIRE(enum_error(Dir / L"c/*"sv) == ENOTDIR);
+
 	// Wildcards in names are valid
 	REQUIRE(create(Dir / L"?"sv));
 	os::fs::find_data Data;
@@ -5577,6 +5968,276 @@ TEST_CASE("fs.posix.disk")
 
 	REQUIRE(os::fs::is_valid_path_char(L'\\'));
 	REQUIRE(!os::fs::is_valid_path_char(L'/'));
+}
+
+TEST_CASE("fs.posix.parse_mounts")
+{
+	static const struct
+	{
+		std::string_view Line;
+		bool Valid;
+		string_view Path, FileSystem, Source;
+	}
+	Tests[]
+	{
+		{ "36 35 98:0 /mnt1 /mnt2 rw,noatime master:1 - ext3 /dev/root rw,errors=continue"sv, true, L"/mnt2"sv, L"ext3"sv, L"/dev/root"sv },
+		{ "36 35 98:0 / / rw - ext3 /dev/root rw"sv, true, L"/"sv, L"ext3"sv, L"/dev/root"sv },
+		{ "36 35 98:0 / /a rw shared:1 master:2 unbindable - ext3 /dev/root rw"sv, true, L"/a"sv, L"ext3"sv, L"/dev/root"sv },
+		// Escaping
+		{ "36 35 98:0 / /a\\040b\\011c\\012d\\134e rw - ext3 /dev/my\\040disk rw"sv, true, L"/a b\tc\nd\\e"sv, L"ext3"sv, L"/dev/my disk"sv },
+		{ "36 35 98:0 / /\\134040 rw - ext3 x rw"sv, true, L"/\\040"sv, L"ext3"sv, L"x"sv },
+		{ "36 35 98:0 / /\\0401 rw - ext3 x rw"sv, true, L"/ 1"sv, L"ext3"sv, L"x"sv },
+		{ "36 35 98:0 / /\\305\\202 rw - ext3 x rw"sv, true, L"/\x142"sv, L"ext3"sv, L"x"sv },
+		{ "36 35 98:0 / /\xC5\x82 rw - ext3 x rw"sv, true, L"/\x142"sv, L"ext3"sv, L"x"sv },
+		{ "36 35 98:0 / /\xFF rw - ext3 x rw"sv, true, L"/\xDCFF"sv, L"ext3"sv, L"x"sv },
+		// Not a path that could be used
+		{ "36 35 98:0 / /a\\ rw - ext3 x rw"sv },
+		{ "36 35 98:0 / /a\\04 rw - ext3 x rw"sv },
+		{ "36 35 98:0 / /a\\048 rw - ext3 x rw"sv },
+		{ "36 35 98:0 / /a\\400 rw - ext3 x rw"sv },
+		{ "36 35 98:0 / /a\\000b rw - ext3 x rw"sv },
+		{ "36 35 98:0 / /a\\x20 rw - ext3 x rw"sv },
+		{ "36 35 98:0 / a rw - ext3 x rw"sv },
+		{ "36 35 98:0 /  rw - ext3 x rw"sv },
+		// The source can be anything
+		{ "36 35 98:0 / /a rw - ext3 a\\b rw"sv, true, L"/a"sv, L"ext3"sv, L"a\\b"sv },
+		{ "36 35 98:0 / /a rw - ext3  rw"sv, true, L"/a"sv, L"ext3"sv, {} },
+		{ "36 35 98:0 / /a rw - ext3"sv, true, L"/a"sv, L"ext3"sv, {} },
+		// Malformed
+		{ ""sv },
+		{ "36"sv },
+		{ "36 35 98:0 / /a"sv },
+		{ "36 35 98:0 / /a rw"sv },
+		{ "36 35 98:0 / /a rw shared:1 ext3 x rw"sv },
+		{ "36 35 98:0 / /a rw -"sv },
+		{ "36 35 98:0 / /a rw -  x rw"sv },
+		{ "x 35 98:0 / /a rw - ext3 x rw"sv },
+		{ "36 35x 98:0 / /a rw - ext3 x rw"sv },
+		{ "-1 35 98:0 / /a rw - ext3 x rw"sv },
+		{ "99999999999 35 98:0 / /a rw - ext3 x rw"sv },
+		{ "36 35 98 / /a rw - ext3 x rw"sv },
+		{ "36 35 98: / /a rw - ext3 x rw"sv },
+		{ " 36 35 98:0 / /a rw - ext3 x rw"sv },
+	};
+
+	for (const auto& i: Tests)
+	{
+		CAPTURE(i.Line);
+
+		const auto check = [&](std::vector<os::fs::mount> const& Mounts)
+		{
+			REQUIRE(Mounts.size() == (i.Valid? 2 : 1));
+			REQUIRE(Mounts.back().Path == L"/last"sv);
+
+			if (!i.Valid)
+				return;
+
+			REQUIRE(Mounts[0].Id == 36);
+			REQUIRE(Mounts[0].ParentId == 35);
+			REQUIRE(Mounts[0].Major == 98);
+			REQUIRE(Mounts[0].Minor == 0);
+			REQUIRE(Mounts[0].Path == i.Path);
+			REQUIRE(Mounts[0].FileSystem == i.FileSystem);
+			REQUIRE(Mounts[0].Source == i.Source);
+		};
+
+		// A wrong line does not affect the next one, the last line break is optional
+		const auto Data = std::string(i.Line) + "\n37 36 0:1 / /last rw - tmpfs tmpfs rw"s;
+		check(os::fs::parse_mounts(Data));
+		check(os::fs::parse_mounts(Data + '\n'));
+	}
+
+	REQUIRE(os::fs::parse_mounts({}).empty());
+
+	const auto Duplicates = os::fs::parse_mounts(
+		"1 0 0:1 / /a rw - tmpfs first rw\n"
+		"1 0 0:1 / /a rw - tmpfs second rw\n"
+		"2 0 0:1 / /a rw - tmpfs third rw\n"sv
+	);
+	REQUIRE(Duplicates.size() == 2u);
+	REQUIRE(Duplicates[0].Source == L"first"sv);
+	REQUIRE(Duplicates[1].Source == L"third"sv);
+}
+
+TEST_CASE("fs.posix.find_mount")
+{
+	const auto find_id = [](std::vector<os::fs::mount> const& Mounts, string_view const Path)
+	{
+		const auto Mount = os::fs::find_mount(Mounts, Path);
+		return Mount? Mount->Id : 0;
+	};
+
+	{
+		const auto Mounts = os::fs::parse_mounts(
+			"11 10 0:1 / /mnt/a rw - ext4 a rw\n"
+			"10 1 0:2 / / rw - ext4 root rw\n"
+			"12 11 0:3 / /mnt/a/b\\040c rw - ext4 b rw\n"
+			// Two on the same directory, the second one is visible
+			"13 10 0:4 / /stack rw - ext4 lower rw\n"
+			"14 13 0:5 / /stack rw - ext4 upper rw\n"
+			// Hidden by its parent directory, which is mounted later
+			"15 10 0:6 / /top/hidden rw - ext4 hidden rw\n"
+			"16 10 0:7 / /top rw - ext4 top rw\n"
+			"17 16 0:8 / /top/visible rw - ext4 visible rw\n"sv
+		);
+		REQUIRE(Mounts.size() == 8u);
+
+		static const struct
+		{
+			string_view Path;
+			unsigned Id;
+		}
+		Tests[]
+		{
+			{ L"/"sv,                10 },
+			{ L"/mnt"sv,             10 },
+			{ L"/mnt/a"sv,           11 },
+			{ L"/mnt/a/"sv,          11 },
+			{ L"/mnt/a/x/y"sv,       11 },
+			{ L"/mnt/ab"sv,          10 },
+			{ L"/mnt/A"sv,           10 },
+			{ L"/mnt/a/b"sv,         11 },
+			{ L"/mnt/a/b c"sv,       12 },
+			{ L"/mnt/a/b c/d"sv,     12 },
+			{ L"/mnt/a/b cd"sv,      11 },
+			{ L"/stack"sv,           14 },
+			{ L"/stack/x"sv,         14 },
+			{ L"/top/hidden"sv,      16 },
+			{ L"/top/hidden/x"sv,    16 },
+			{ L"/top/visible/x"sv,   17 },
+			{ L""sv,                  0 },
+			{ L"mnt/a"sv,             0 },
+		};
+
+		for (const auto& i: Tests)
+		{
+			CAPTURE(&i - Tests);
+			REQUIRE(find_id(Mounts, i.Path) == i.Id);
+		}
+	}
+
+	{
+		// chroot: the root itself is not a mount
+		const auto Mounts = os::fs::parse_mounts(
+			"11 10 0:1 / /proc rw - proc proc rw\n"
+			"12 10 0:2 / /data rw - ext4 data rw\n"sv
+		);
+		REQUIRE(find_id(Mounts, L"/"sv) == 0);
+		REQUIRE(find_id(Mounts, L"/etc"sv) == 0);
+		REQUIRE(find_id(Mounts, L"/data/x"sv) == 12);
+	}
+
+	{
+		// Its own parent
+		const auto Mounts = os::fs::parse_mounts("1 1 0:1 / / rw - rootfs rootfs rw\n2 1 0:2 / /a rw - ext4 a rw\n"sv);
+		REQUIRE(find_id(Mounts, L"/"sv) == 1);
+		REQUIRE(find_id(Mounts, L"/a/b"sv) == 2);
+	}
+
+	{
+		// Impossible, but must not hang
+		const auto Mounts = os::fs::parse_mounts("1 2 0:1 / / rw - ext4 a rw\n2 1 0:2 / / rw - ext4 b rw\n3 3 0:3 / / rw - ext4 c rw\n4 3 0:4 / / rw - ext4 d rw\n"sv);
+		REQUIRE(find_id(Mounts, L"/a/b"sv) == 4);
+		REQUIRE(find_id({ Mounts[0], Mounts[1] }, L"/a/b"sv) == 0);
+	}
+
+	REQUIRE(!os::fs::find_mount({}, L"/"sv));
+}
+
+TEST_CASE("fs.posix.mounts.system")
+{
+	std::vector<os::fs::mount> Mounts;
+	REQUIRE(os::fs::get_mounts(Mounts));
+	REQUIRE(!Mounts.empty());
+
+	temp_directory const Dir;
+	string Real;
+	REQUIRE(os::fs::get_real_path(Dir.path(), Real));
+	REQUIRE(!os::fs::get_real_path(Dir / L"missing"sv, Real));
+	REQUIRE(errno == ENOENT);
+
+	// The system knows better
+	for (const auto& i: { L"/"s, L"/proc"s, L"/proc/self/fd"s, L"/sys"s, L"/dev"s, L"/dev/pts"s, L"/dev/shm"s, L"/run"s, L"/usr/bin"s, L"/tmp"s, L"/home"s, Real })
+	{
+		CAPTURE(os::fs::to_native(i));
+
+		string Path;
+		struct statx Status;
+		if (!os::fs::get_real_path(i, Path) || statx(AT_FDCWD, os::fs::to_native(Path).c_str(), AT_NO_AUTOMOUNT, STATX_MNT_ID, &Status) != 0 || !(Status.stx_mask & STATX_MNT_ID))
+			continue;
+
+		const auto Mount = os::fs::find_mount(Mounts, Path);
+		REQUIRE(Mount);
+		REQUIRE(Mount->Id == Status.stx_mnt_id);
+	}
+}
+
+TEST_CASE("fs.posix.drive_type")
+{
+	const auto type = [](string_view const FileSystem, unsigned const Major = 0)
+	{
+		os::fs::mount Mount;
+		Mount.FileSystem = FileSystem;
+		Mount.Major = Major;
+		return os::fs::drive::get_type(Mount);
+	};
+
+	REQUIRE(type(L"ext4"sv) == DRIVE_FIXED);
+	REQUIRE(type(L"nfs4"sv) == DRIVE_REMOTE);
+	REQUIRE(type(L"cifs"sv) == DRIVE_REMOTE);
+	REQUIRE(type(L"fuse.sshfs"sv) == DRIVE_REMOTE);
+	REQUIRE(type(L"tmpfs"sv) == DRIVE_RAMDISK);
+	REQUIRE(type(L"iso9660"sv, 11) == DRIVE_CDROM);
+
+	temp_directory const Dir;
+	REQUIRE(create(Dir / L"file"sv));
+	REQUIRE(os::fs::drive::get_type(L"/"sv) != DRIVE_NO_ROOT_DIR);
+	REQUIRE(os::fs::drive::get_type(Dir / L"file"sv) == DRIVE_NO_ROOT_DIR);
+	REQUIRE(os::fs::drive::get_type(Dir / L"missing"sv) == DRIVE_NO_ROOT_DIR);
+}
+
+TEST_CASE("fs.posix.volume")
+{
+	REQUIRE(os::fs::unescape_label("My\\x20Disk"sv) == L"My Disk"sv);
+	REQUIRE(os::fs::unescape_label("a\\x2fb\\x5cx20"sv) == L"a/b\\x20"sv);
+	REQUIRE(os::fs::unescape_label("\\xc5\\x82"sv) == L"\x142"sv);
+	REQUIRE(os::fs::unescape_label("\\x"sv) == L"\\x"sv);
+	REQUIRE(os::fs::unescape_label("\\x2"sv) == L"\\x2"sv);
+	REQUIRE(os::fs::unescape_label("\\x2g"sv) == L"\\x2g"sv);
+	REQUIRE(os::fs::unescape_label("\\x00"sv) == L"\\x00"sv);
+	REQUIRE(os::fs::unescape_label({}).empty());
+
+	temp_directory const Dir;
+	string Label, FileSystem;
+	DWORD Length{}, Flags{}, Serial{};
+	REQUIRE(os::fs::GetVolumeInformation(Dir.path(), &Label, {}, &Length, &Flags, &FileSystem));
+	REQUIRE(Length > 0u);
+	REQUIRE(!FileSystem.empty());
+
+	REQUIRE(!os::fs::GetVolumeInformation(Dir.path(), {}, &Serial, {}, {}, {}));
+	REQUIRE(errno == ENOTSUP);
+	REQUIRE(!os::fs::GetVolumeInformation(Dir / L"missing"sv, &Label, {}, {}, {}, {}));
+	REQUIRE(errno == ENOENT);
+}
+
+TEST_CASE("fs.posix.owner")
+{
+	temp_directory const Dir;
+	string Owner, LinkOwner;
+	REQUIRE(os::fs::get_file_owner(Dir.path(), {}, Owner));
+
+	const auto User = getpwuid(geteuid());
+	REQUIRE(Owner == (User? os::fs::from_native(User->pw_name) : std::to_wstring(geteuid())));
+
+	// The link, not the target
+	REQUIRE(symlink("missing", os::fs::to_native(Dir / L"link"sv).c_str()) == 0);
+	REQUIRE(os::fs::get_file_owner(Dir / L"link"sv, {}, LinkOwner));
+	REQUIRE(LinkOwner == Owner);
+
+	REQUIRE(!os::fs::get_file_owner(Dir / L"missing"sv, {}, Owner));
+	REQUIRE(errno == ENOENT);
+	REQUIRE(!os::fs::get_file_owner(Dir.path(), L"computer"s, Owner));
+	REQUIRE(errno == ENOTSUP);
 }
 #endif
 #endif

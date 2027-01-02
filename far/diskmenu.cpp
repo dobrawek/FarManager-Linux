@@ -68,12 +68,16 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "string_sort.hpp"
 #include "pathmix.hpp"
 #include "cvtname.hpp"
+#ifdef _WIN32
 #include "log.hpp"
+#endif
 #include "exception.hpp"
 
 // Platform:
 #include "platform.hpp"
+#ifdef _WIN32
 #include "platform.com.hpp"
+#endif
 #include "platform.fs.hpp"
 
 // Common:
@@ -113,10 +117,17 @@ struct plugin_item
 
 using disk_menu_item = std::variant<disk_item, plugin_item>;
 
+// In POSIX RootDirectory is the path of a directory and there are no disks, see get_drive_locations.
+// Whatever connects, disconnects, ejects or renames them is under _WIN32 and must not be offered to the user.
+
 [[nodiscard]]
-static bool is_disk(string_view const RootDirectory)
+static bool is_disk([[maybe_unused]] string_view const RootDirectory)
 {
+#ifdef _WIN32
 	return RootDirectory.size() == L"\\\\?\\C:\\"sv.size();
+#else
+	return false;
+#endif
 }
 
 [[nodiscard]]
@@ -232,10 +243,14 @@ static void ConfigureChangeDriveMode()
 	DialogBuilder Builder(lng::MChangeDriveConfigure, L"ChangeDriveMode"sv);
 	Builder.SetId(ChangeDriveModeId);
 	Builder.AddCheckbox(lng::MChangeDriveShowDiskType, DriveMode, DRIVE_SHOW_TYPE);
+#ifdef _WIN32
 	auto& ShowLabel = Builder.AddCheckbox(lng::MChangeDriveShowLabel, DriveMode, DRIVE_SHOW_LABEL);
 	auto& ShowLabelUseShell = Builder.AddCheckbox(lng::MChangeDriveShowLabelUseShell, DriveMode, DRIVE_SHOW_LABEL_USE_SHELL);
 	ShowLabelUseShell.Indent(4);
 	Builder.LinkFlags(ShowLabel, ShowLabelUseShell, DIF_DISABLE);
+#else
+	Builder.AddCheckbox(lng::MChangeDriveShowLabel, DriveMode, DRIVE_SHOW_LABEL);
+#endif
 	Builder.AddCheckbox(lng::MChangeDriveShowFileSystem, DriveMode, DRIVE_SHOW_FILESYSTEM);
 
 	int ShowSizeAny = DriveMode & (DRIVE_SHOW_SIZE | DRIVE_SHOW_SIZE_FLOAT);
@@ -251,7 +266,9 @@ static void ConfigureChangeDriveMode()
 	Builder.AddCheckbox(lng::MChangeDriveShowRemovableDrive, DriveMode, DRIVE_SHOW_REMOVABLE);
 	Builder.AddCheckbox(lng::MChangeDriveShowCD, DriveMode, DRIVE_SHOW_CDROM);
 	Builder.AddCheckbox(lng::MChangeDriveShowNetworkDrive, DriveMode, DRIVE_SHOW_REMOTE);
+#ifdef _WIN32
 	Builder.AddCheckbox(lng::MChangeDriveShowVirtualDisk, DriveMode, DRIVE_SHOW_VIRTUAL);
+#endif
 
 	Builder.AddOKCancel();
 	if (!Builder.ShowDialog())
@@ -285,6 +302,7 @@ private:
 	wchar_t m_value{L' '};
 };
 
+#ifdef _WIN32
 static bool MessageRemoveConnection(string_view const Drive, BoolOption& Reconnect)
 {
 	DialogBuilder Builder(lng::MChangeDriveDisconnectTitle, L"DisconnectDrive"sv);
@@ -495,6 +513,97 @@ static bool rename_volume(string_view const Path)
 
 	return false;
 }
+#endif
+
+struct DiskMenuItem
+{
+	string RootDirectory;
+	string Type;
+	string Label;
+	string Fs;
+	string TotalSize;
+	string FreeSize;
+	string AssociatedPath;
+
+	unsigned DriveType{};
+	optional_bitset<DRIVE_FLAG_COUNT> Flags{};
+};
+
+struct DiskMenuWidths
+{
+	size_t
+		Type{},
+		Label{},
+		Fs{},
+		TotalSize{},
+		FreeSize{},
+		Path{};
+
+#ifndef _WIN32
+	size_t Name{};
+#endif
+
+	void update(DiskMenuItem const& Item)
+	{
+		Type = std::max(Type, visual_string_length(Item.Type));
+		Label = std::max(Label, visual_string_length(Item.Label));
+		Fs = std::max(Fs, visual_string_length(Item.Fs));
+		TotalSize = std::max(TotalSize, visual_string_length(Item.TotalSize));
+		FreeSize = std::max(FreeSize, visual_string_length(Item.FreeSize));
+		Path = std::max(Path, visual_string_length(Item.AssociatedPath));
+
+#ifndef _WIN32
+		// Paths can be very long, and there must be a place for the rest
+		constexpr size_t MaxNameWidth = 40;
+		Name = std::min(std::max(Name, visual_string_length(Item.RootDirectory)), MaxNameWidth);
+#endif
+	}
+};
+
+static string GetDiskMenuItemName(DiskMenuItem const& Item, [[maybe_unused]] size_t const Index, DiskMenuWidths const& Widths, unsigned long long const DriveMode)
+{
+#ifdef _WIN32
+	string ItemName{ is_disk(Item.RootDirectory)? dos_drive_name(Item.RootDirectory) : L"  "sv };
+#else
+	auto ItemName = fit_to_left(truncate_path(Item.RootDirectory, Widths.Name), Widths.Name);
+#endif
+
+	separator Separator;
+
+	if (DriveMode & DRIVE_SHOW_TYPE)
+	{
+		append(ItemName, Separator(), fit_to_left(Item.Type, Widths.Type));
+	}
+	if (DriveMode & DRIVE_SHOW_LABEL)
+	{
+		append(ItemName, Separator(), fit_to_left(Item.Label, Widths.Label));
+	}
+	if (DriveMode & DRIVE_SHOW_FILESYSTEM)
+	{
+		append(ItemName, Separator(), fit_to_left(Item.Fs, Widths.Fs));
+	}
+	if (DriveMode & (DRIVE_SHOW_SIZE | DRIVE_SHOW_SIZE_FLOAT))
+	{
+		append(ItemName, Separator(), fit_to_right(Item.TotalSize, Widths.TotalSize));
+		append(ItemName, Separator(), fit_to_right(Item.FreeSize, Widths.FreeSize));
+	}
+	if (DriveMode & DRIVE_SHOW_ASSOCIATED_PATH && Widths.Path)
+	{
+		append(ItemName, Separator(), Item.AssociatedPath);
+	}
+
+	inplace::escape_ampersands(ItemName);
+
+#ifdef _WIN32
+	ItemName.insert(0, 1, L'&');
+#else
+	// There are no letters, so "/" is for the root and digits are for the rest. The layout is the same as in AddPluginItems.
+	static constexpr auto Hotkeys = L"/1234567890"sv;
+	ItemName.insert(0, Index < Hotkeys.size()? concat(L'&', Hotkeys[Index], L"  "sv) : L"   "s);
+#endif
+
+	return ItemName;
+}
 
 static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 {
@@ -508,50 +617,56 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 	};
 	SCOPED_ACTION(Guard_Macro_DskShowPosType)(Owner);
 
+#ifdef _WIN32
 	const auto LogicalDrives = os::fs::get_logical_drives();
 	const auto SavedNetworkDrives = GetSavedNetworkDrives();
 	const auto AllDrives = (LogicalDrives | SavedNetworkDrives) & allowed_drives_mask();
+#else
+	const auto AllDrives = get_drive_locations((Global->Opt->ChangeDriveMode & DRIVE_SHOW_UNMOUNTED_VOLUMES) != 0);
+
+	if (FirstCall)
+		Pos = static_cast<int>(find_drive_location(AllDrives, Owner->GetCurDir()));
+#endif
 
 	disk_menu_item Item, *mitem = nullptr;
 	{ // эта скобка надо, см. M#605
 		const auto ChDisk = VMenu2::create(msg(lng::MChangeDriveTitle), {}, ScrY - PanelRect.top - 3);
+#ifdef _WIN32
 		ChDisk->SetBottomTitle(KeysToLocalizedText(KEY_DEL, KEY_SHIFTDEL, KEY_F3, KEY_F4, KEY_F9));
+#else
+		ChDisk->SetBottomTitle(KeysToLocalizedText(KEY_F3, KEY_F4, KEY_F9));
+#endif
 		ChDisk->SetHelp(L"DriveDlg"sv);
 		ChDisk->SetMenuFlags(VMENU_WRAPMODE);
 		ChDisk->SetId(ChangeDiskMenuId);
 
-		struct DiskMenuItem
-		{
-			string RootDirectory;
-			string Type;
-			string Label;
-			string Fs;
-			string TotalSize;
-			string FreeSize;
-			string AssociatedPath;
-
-			unsigned DriveType;
-			optional_bitset<DRIVE_FLAG_COUNT> Flags{};
-		};
-
 		std::vector<DiskMenuItem> Items;
 		Items.reserve(AllDrives.size() * 2);
 
-		size_t TypeWidth = 0, LabelWidth = 0, FsWidth = 0, TotalSizeWidth = 0, FreeSizeWidth = 0, PathWidth = 0;
-
+		DiskMenuWidths Widths;
 
 		std::optional<elevation::suppress> DE(std::in_place);
 		auto& DriveMode = Global->Opt->ChangeDriveMode;
 
+#ifdef _WIN32
 		const auto process_location = [&](string_view const RootDirectory)
 		{
 			const auto IsDisk = is_disk(RootDirectory);
+#else
+		const auto process_location = [&](drive_location const& Location)
+		{
+			const string_view RootDirectory = Location.Path;
+#endif
 
 			DiskMenuItem NewItem;
 			NewItem.RootDirectory = RootDirectory;
 
 			// We have to determine at least the basic drive type (fixed/removable/remote) regardless of the DRIVE_SHOW_TYPE state,
 			// as it affects the visibility of the other metrics
+#ifndef _WIN32
+			// Already known. get_type would have to access the directory and could hang if it is remote.
+			NewItem.DriveType = Location.DriveType;
+#else
 			NewItem.DriveType = os::fs::drive::get_type(RootDirectory);
 
 			if (IsDisk && NewItem.DriveType == DRIVE_NO_ROOT_DIR && SavedNetworkDrives[os::fs::drive::get_number(dos_drive_name(RootDirectory).front())])
@@ -560,23 +675,30 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 				NewItem.Flags.assign(DRIVE_FLAG_REMOTE_DISCONNECTED, true);
 			}
 			else
+#endif
 				NewItem.Flags.assign(DRIVE_FLAG_REMOTE_DISCONNECTED, false);
 
 			if (DriveMode & (DRIVE_SHOW_TYPE | DRIVE_SHOW_ASSOCIATED_PATH))
 			{
+#ifdef _WIN32
 				// These types don't affect other checks so we can retrieve them only if needed:
 				NewItem.Flags.assign(DRIVE_FLAG_SUBSTITUTE, IsDisk && GetSubstName(NewItem.DriveType, dos_drive_name(RootDirectory), NewItem.AssociatedPath));
 
 				if (DriveMode & DRIVE_SHOW_VIRTUAL)
 					NewItem.Flags.assign(DRIVE_FLAG_VIRTUAL, NewItem.Flags.check(DRIVE_FLAG_SUBSTITUTE) != state::yes && DriveCanBeVirtual(NewItem.DriveType) && GetVHDInfo(RootDirectory, NewItem.AssociatedPath));
+#endif
 
 				if (DriveMode & DRIVE_SHOW_TYPE)
 				{
 					if (NewItem.DriveType == DRIVE_CDROM)
 					{
+#ifdef _WIN32
 						static_assert(std::to_underlying(lng::MChangeDriveHDDVDRAM) - std::to_underlying(lng::MChangeDriveCDROM) == std::to_underlying(cd_type::hddvdram) - std::to_underlying(cd_type::cdrom));
 
 						NewItem.Type = msg(lng::MChangeDriveCDROM + ((DriveMode & DRIVE_SHOW_CDROM)? std::to_underlying(get_cdrom_type(RootDirectory)) - std::to_underlying(cd_type::cdrom) : 0));
+#else
+						NewItem.Type = msg(lng::MChangeDriveCDROM);
+#endif
 					}
 					else
 					{
@@ -615,11 +737,13 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 				{
 					bool TryReadLabel = (DriveMode & DRIVE_SHOW_LABEL) != 0;
 
+#ifdef _WIN32
 					if (TryReadLabel && DriveMode & DRIVE_SHOW_LABEL_USE_SHELL)
 					{
 						NewItem.Label = GetShellName(RootDirectory);
 						TryReadLabel = NewItem.Label.empty();
 					}
+#endif
 
 					const auto LabelPtr = TryReadLabel? &NewItem.Label : nullptr;
 					const auto FsPtr = DriveMode & DRIVE_SHOW_FILESYSTEM? &NewItem.Fs : nullptr;
@@ -657,6 +781,7 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 
 			if (DriveMode & DRIVE_SHOW_ASSOCIATED_PATH)
 			{
+#ifdef _WIN32
 				switch (NewItem.DriveType)
 				{
 				case DRIVE_REMOTE:
@@ -664,17 +789,20 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 					DriveLocalToRemoteName(false, RootDirectory, NewItem.AssociatedPath);
 					break;
 				}
+#else
+				NewItem.AssociatedPath = Location.Source;
+#endif
 			}
 
-			TypeWidth = std::max(TypeWidth, visual_string_length(NewItem.Type));
-			LabelWidth = std::max(LabelWidth, visual_string_length(NewItem.Label));
-			FsWidth = std::max(FsWidth, visual_string_length(NewItem.Fs));
-			TotalSizeWidth = std::max(TotalSizeWidth, visual_string_length(NewItem.TotalSize));
-			FreeSizeWidth = std::max(FreeSizeWidth, visual_string_length(NewItem.FreeSize));
-			PathWidth = std::max(PathWidth, visual_string_length(NewItem.AssociatedPath));
+			Widths.update(NewItem);
 
 			Items.emplace_back(NewItem);
 		};
+
+#ifndef _WIN32
+		for (const auto& i: AllDrives)
+			process_location(i);
+#else
 
 		for (const auto& i: os::fs::enum_drives(AllDrives))
 		{
@@ -691,6 +819,7 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 				process_location(i);
 			}
 		}
+#endif
 
 		int MenuLine = 0;
 
@@ -706,6 +835,7 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 		{
 			menu_item_ex ChDiskItem;
 
+#ifdef _WIN32
 			const auto IsDisk = is_disk(i.RootDirectory);
 
 			if (FirstCall)
@@ -721,6 +851,7 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 				}
 			}
 			else
+#endif
 			{
 				if (Pos < static_cast<int>(Items.size()))
 				{
@@ -731,38 +862,9 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 				}
 			}
 
-			string ItemName{ IsDisk? dos_drive_name(i.RootDirectory) : L"  "sv };
-
-			separator Separator;
-
-			if (DriveMode & DRIVE_SHOW_TYPE)
-			{
-				append(ItemName, Separator(), fit_to_left(i.Type, TypeWidth));
-			}
-			if (DriveMode & DRIVE_SHOW_LABEL)
-			{
-				append(ItemName, Separator(), fit_to_left(i.Label, LabelWidth));
-			}
-			if (DriveMode & DRIVE_SHOW_FILESYSTEM)
-			{
-				append(ItemName, Separator(), fit_to_left(i.Fs, FsWidth));
-			}
-			if (DriveMode & (DRIVE_SHOW_SIZE | DRIVE_SHOW_SIZE_FLOAT))
-			{
-				append(ItemName, Separator(), fit_to_right(i.TotalSize, TotalSizeWidth));
-				append(ItemName, Separator(), fit_to_right(i.FreeSize, FreeSizeWidth));
-			}
-			if (DriveMode & DRIVE_SHOW_ASSOCIATED_PATH && PathWidth)
-			{
-				append(ItemName, Separator(), i.AssociatedPath);
-			}
-
 			disk_menu_item item{ disk_item{i.RootDirectory, i.AssociatedPath, i.DriveType, i.Flags} };
 
-			inplace::escape_ampersands(ItemName);
-			ItemName.insert(0, 1, L'&');
-
-			ChDiskItem.set_name(std::move(ItemName));
+			ChDiskItem.set_name(GetDiskMenuItemName(i, MenuLine, Widths, DriveMode));
 			ChDiskItem.ComplexUserData = item;
 			ChDisk->AddItem(ChDiskItem);
 
@@ -826,6 +928,7 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 					ChDisk->Close(-1);
 				break;
 
+#ifdef _WIN32
 			// Т.к. нет способа получить состояние "открытости" устройства,
 			// то добавим обработку Ins для CD - "закрыть диск"
 			case KEY_INS:
@@ -905,6 +1008,7 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 				},
 				[](plugin_item const&) {} }, *MenuItem);
 				break;
+#endif
 
 			case KEY_F3:
 				if (!MenuItem)
@@ -984,6 +1088,9 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 
 			case KEY_CTRL3:
 			case KEY_RCTRL3:
+#ifndef _WIN32
+				DriveMode ^= DRIVE_SHOW_LABEL;
+#else
 				if (DriveMode & DRIVE_SHOW_LABEL)
 				{
 					if (DriveMode & DRIVE_SHOW_LABEL_USE_SHELL)
@@ -995,6 +1102,7 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 				{
 					DriveMode |= DRIVE_SHOW_LABEL;
 				}
+#endif
 				RetCode = SelPos;
 				break;
 
@@ -1097,6 +1205,7 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 				RetCode = SelPos;
 				break;
 
+#ifdef _WIN32
 			case KEY_SHIFTF6:
 				if (!MenuItem)
 					break;
@@ -1108,6 +1217,7 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 				},
 				[](plugin_item const&){}}, *MenuItem);
 				break;
+#endif
 
 			default:
 				KeyProcessed = 0;
@@ -1145,6 +1255,7 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 		}
 	} // эта скобка надо, см. M#605
 
+#ifdef _WIN32
 	if (mitem)
 	{
 		std::visit(overload{[&](disk_item const& item)
@@ -1174,6 +1285,7 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 		},
 		[](plugin_item const&){}}, *mitem);
 	}
+#endif
 
 	if (Owner->ProcessPluginEvent(FE_CLOSE, nullptr))
 		return -1;
@@ -1193,7 +1305,11 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 
 		while (!(FarChDir(dos_drive_name(item.RootDirectory)) || (IsDisk && FarChDir(dos_drive_root_directory(item.RootDirectory)))))
 		{
+#ifdef _WIN32
 			error_state_ex const ErrorState = os::last_error();
+#else
+			error_state_ex const ErrorState(os::error_state{}, {}, errno);
+#endif
 
 			DialogBuilder Builder(lng::MError);
 
@@ -1217,6 +1333,10 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 
 			if (ErrorState.Win32Error)
 				Builder.AddTextWrap(ErrorState.system_error(), true);
+#ifndef _WIN32
+			else if (ErrorState.Errno)
+				Builder.AddTextWrap(ErrorState.ErrnoStr(), true);
+#endif
 
 			Builder.AddOKCancel(lng::MRetry, lng::MCancel);
 			Builder.SetDialogMode(DMODE_WARNINGSTYLE);
@@ -1237,7 +1357,7 @@ static int ChangeDiskMenu(panel_ptr Owner, int Pos, bool FirstCall)
 
 		if ((Owner->GetMode() == panel_mode::NORMAL_PANEL) &&
 			(Owner->GetType() == panel_type::FILE_PANEL) &&
-			equal_icase(Owner->GetCurDir(), strNewCurDir) &&
+			equal_paths(Owner->GetCurDir(), strNewCurDir) &&
 			Owner->IsVisible())
 		{
 			// А нужно ли делать здесь Update????
@@ -1290,11 +1410,13 @@ void ChangeDisk(panel_ptr Owner)
 	int Pos = 0;
 	bool FirstCall = true;
 
+#ifdef _WIN32
 	const auto& CurDir = Owner->GetCurDir();
 	if (!CurDir.empty() && CurDir[1] == L':' && os::fs::drive::is_standard_letter(CurDir[0]))
 	{
 		Pos = static_cast<int>(os::fs::drive::get_number(CurDir[0]));
 	}
+#endif
 
 	while (Pos != -1)
 	{
@@ -1307,3 +1429,75 @@ void ChangeDisk(panel_ptr Owner)
 	if (!Owner->IsFocused())
 		Owner->Parent()->ActivePanel()->SetCurPath();
 }
+
+#if defined ENABLE_TESTS && !defined _WIN32
+
+#include "testing.hpp"
+
+TEST_CASE("diskmenu.posix.names")
+{
+	DiskMenuItem Root, Disk, Long;
+
+	Root.RootDirectory = L"/"s;
+	Root.Type = L"fixed"s;
+	Root.Fs = L"ext4"s;
+	Root.AssociatedPath = L"/dev/sda1"s;
+
+	Disk.RootDirectory = L"/media/A & B"s;
+	Disk.Type = L"removable"s;
+	Disk.Label = L"A & B"s;
+	Disk.Fs = L"vfat"s;
+	Disk.TotalSize = L"10 G"s;
+	Disk.FreeSize = L"5 G"s;
+
+	const auto names = [](std::span<DiskMenuItem const> const Items, unsigned long long const DriveMode)
+	{
+		DiskMenuWidths Widths;
+		for (const auto& i: Items)
+			Widths.update(i);
+
+		std::vector<string> Result;
+		for (const auto& i: Items)
+			Result.emplace_back(GetDiskMenuItemName(i, Result.size(), Widths, DriveMode));
+
+		return Result;
+	};
+
+	{
+		const DiskMenuItem Items[]{ Root, Disk };
+
+		const auto Names = names(Items, 0);
+		REQUIRE(Names[0] == L"&/  /           "sv);
+		REQUIRE(Names[1] == L"&1  /media/A && B"sv);
+
+		// The columns are aligned, "&&" is shown as one character
+		const auto Full = names(Items, DRIVE_SHOW_TYPE | DRIVE_SHOW_LABEL | DRIVE_SHOW_FILESYSTEM | DRIVE_SHOW_SIZE | DRIVE_SHOW_ASSOCIATED_PATH);
+		const auto Separator = Full[0].find(L"fixed"sv);
+		REQUIRE(Separator != string::npos);
+		REQUIRE(Full[1].find(L"removable"sv) == Separator + 1);
+		REQUIRE(Full[1].find(L"vfat"sv) == Full[0].find(L"ext4"sv) + 2);
+		REQUIRE(Full[0].ends_with(L"/dev/sda1"sv));
+		REQUIRE(Full[1].contains(L"10 G"sv));
+	}
+
+	{
+		Long.RootDirectory = L"/media/"s + string(100, L'x');
+		const DiskMenuItem Items[]{ Root, Long };
+		const auto Names = names(Items, 0);
+		REQUIRE(Names[0].size() == Names[1].size());
+		REQUIRE(Names[1].size() == 4 + 40u);
+	}
+
+	{
+		const std::vector Items(13, Root);
+		const auto Names = names(Items, 0);
+		string Hotkeys;
+		for (const auto& i: Names)
+			Hotkeys += i.starts_with(L'&')? i[1] : L' ';
+
+		REQUIRE(Hotkeys == L"/1234567890  "sv);
+		// The same position without a hotkey
+		REQUIRE(Names[11] == L"   /"sv);
+	}
+}
+#endif

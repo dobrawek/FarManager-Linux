@@ -41,6 +41,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // Platform:
 
 // Common:
+#include "common/function_ref.hpp"
 #include "common/preprocessor.hpp"
 #include "common/string_utils.hpp"
 #include "common/utility.hpp"
@@ -154,6 +155,9 @@ string_view ExtractPathPrefix(string_view Path);
 bool PathStartsWith(string_view Path, string_view Start);
 // Same as the file system does: case-insensitive in Windows, exact in POSIX
 bool equal_paths(string_view Path1, string_view Path2);
+// Returns the index of Name. If there is no exact match, returns the first one for which equal_paths is true.
+[[nodiscard]]
+std::optional<size_t> find_file_name(string_view Name, size_t Count, function_ref<string_view(size_t)> GetName);
 bool PathCanHoldRegularFile(string_view Path);
 std::optional<string_view> GetPluginPrefixPath(string_view Path);
 bool CutToSlash(string& Str, bool RemoveSlash = false); // BUGBUG, deprecated. Use CutToParent.

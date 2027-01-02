@@ -737,6 +737,25 @@ bool equal_paths(string_view const Path1, string_view const Path2)
 #endif
 }
 
+std::optional<size_t> find_file_name(string_view const Name, size_t const Count, function_ref<string_view(size_t)> const GetName)
+{
+	std::optional<size_t> Result;
+
+	for (const auto i: std::views::iota(0uz, Count))
+	{
+		const auto CurName = GetName(i);
+
+		if (Name == CurName)
+			return i;
+
+		// In POSIX there is nothing else to look for: a name in a different case is a different file
+		if (!Result && equal_paths(Name, CurName))
+			Result = i;
+	}
+
+	return Result;
+}
+
 void use_forward_slashes([[maybe_unused]] string& Path)
 {
 #ifdef _WIN32
@@ -773,6 +792,40 @@ TEST_CASE("path.equal_paths")
 	REQUIRE(!equal_paths(L"/tmp/A"sv, L"/tmp/A/b"sv));
 	REQUIRE(equal_paths(L"/tmp/A"sv, L"/tmp/a"sv) == IgnoreCase);
 	REQUIRE(equal_paths(L"/tmp/\x141"sv, L"/tmp/\x142"sv) == IgnoreCase);
+}
+
+TEST_CASE("path.find_file_name")
+{
+#ifdef _WIN32
+	const auto IgnoreCase = true;
+#else
+	const auto IgnoreCase = false;
+#endif
+
+	static constexpr string_view Names[]{ L".."sv, L"README"sv, L"Readme"sv, L"file"sv, L"file"sv, L"\x141"sv };
+
+	const auto find = [&](string_view const Name)
+	{
+		return find_file_name(Name, std::size(Names), [&](size_t const Index){ return Names[Index]; });
+	};
+
+	using result = std::optional<size_t>;
+
+	// The exact match always wins, even if it is not the first one
+	REQUIRE(find(L".."sv) == result(0));
+	REQUIRE(find(L"README"sv) == result(1));
+	REQUIRE(find(L"Readme"sv) == result(2));
+	REQUIRE(find(L"file"sv) == result(3));
+
+	// E.g. "readme" was current or selected and has been deleted or renamed
+	REQUIRE(find(L"readme"sv) == (IgnoreCase? result(1) : result{}));
+	REQUIRE(find(L"FILE"sv) == (IgnoreCase? result(3) : result{}));
+	REQUIRE(find(L"\x142"sv) == (IgnoreCase? result(5) : result{}));
+
+	REQUIRE(!find(L"fil"sv));
+	REQUIRE(!find(L"files"sv));
+	REQUIRE(!find({}));
+	REQUIRE(!find_file_name(L"file"sv, 0, [&](size_t const Index){ return Names[Index]; }));
 }
 
 #ifdef _WIN32

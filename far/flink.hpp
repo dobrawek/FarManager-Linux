@@ -76,6 +76,8 @@ bool GetVHDInfo(string_view RootDirectory, string &strVolumePath, VIRTUAL_STORAG
 bool detach_vhd(string_view RootDirectory, bool& IsVhd);
 #endif
 
+// The root directory of the volume where Path really is, links are resolved.
+// In POSIX it is the mount point, e.g. "/", "/home/" or "/mnt/server/".
 string GetPathRoot(string_view Path);
 
 // перечислятель для EnumNTFSStreams

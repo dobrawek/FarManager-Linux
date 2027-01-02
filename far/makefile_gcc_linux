@@ -143,8 +143,10 @@ READY_SRCS = \
 	desktop.cpp \
 	dialog.cpp \
 	dirmix.cpp \
+	diskmenu.cpp \
 	dizlist.cpp \
 	dlgedit.cpp \
+	drivemix.cpp \
 	edit.cpp \
 	encoding.cpp \
 	eol.cpp \
@@ -153,9 +155,12 @@ READY_SRCS = \
 	fastfind.cpp \
 	filefilter.cpp \
 	filefilterparams.cpp \
+	filelist.cpp \
 	filemasks.cpp \
 	filepanels.cpp \
 	filetype.cpp \
+	fileview.cpp \
+	flink.cpp \
 	fnparse.cpp \
 	foldtree.cpp \
 	format.cpp \
@@ -181,6 +186,7 @@ READY_SRCS = \
 	mkdir.cpp \
 	modal.cpp \
 	namelist.cpp \
+	network.cpp \
 	palette.cpp \
 	panel.cpp \
 	panelmix.cpp \
@@ -209,6 +215,7 @@ READY_SRCS = \
 	sqlitedb.cpp \
 	string_sort.cpp \
 	string_utils.cpp \
+	strmix.cpp \
 	tinyxml.cpp \
 	tvar.cpp \
 	uchardet.cpp \
@@ -233,10 +240,14 @@ TEST_SRCS = \
 	console.cpp \
 	cvtname.cpp \
 	dirmix.cpp \
+	diskmenu.cpp \
+	drivemix.cpp \
 	edit.cpp \
 	encoding.cpp \
 	filepanels.cpp \
+	flink.cpp \
 	keyboard.cpp \
+	network.cpp \
 	pathmix.cpp \
 	platform.chrono.cpp \
 	platform.concurrency.cpp \
@@ -254,7 +265,7 @@ TEST_SRCS += $(EXTRA_TEST_SRCS)
 # The tested units also need these, but their usual objects cannot be linked yet:
 # - The tests in *.no_tests.o need the units that are not ported, so here they are compiled without them.
 # - format.cpp adds the thousands separator from locale.cpp, so here it is the same fmt without that addition.
-TEST_DEPS = $(patsubst %,$(OBJDIR)%.no_tests.o,char_width colormix datetime interf locale scrbuf) $(OBJDIR)fmt.o
+TEST_DEPS = $(patsubst %,$(OBJDIR)%.no_tests.o,char_width colormix datetime interf locale scrbuf strmix) $(OBJDIR)fmt.o
 
 $(OBJDIR)%.no_tests.o: %.cpp
 	@echo "$< (without tests)"

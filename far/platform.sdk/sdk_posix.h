@@ -59,6 +59,8 @@ using LONG = int32_t;
 using ULONG = uint32_t;
 using WCHAR = wchar_t;
 
+#define MAXSIZE_T (~size_t{})
+
 // 0x00BBGGRR
 using COLORREF = DWORD;
 #define RGB(r, g, b) (COLORREF{static_cast<BYTE>(r)} | COLORREF{static_cast<BYTE>(g)} << 8 | COLORREF{static_cast<BYTE>(b)} << 16)
@@ -201,6 +203,18 @@ using LPSECURITY_ATTRIBUTES = SECURITY_ATTRIBUTES*;
 
 // os::fs::CreateSymbolicLink
 #define SYMBOLIC_LINK_FLAG_DIRECTORY 0x00000001
+
+// os::fs::drive::get_type, also exposed to macros
+#define DRIVE_UNKNOWN     0
+#define DRIVE_NO_ROOT_DIR 1
+#define DRIVE_REMOVABLE   2
+#define DRIVE_FIXED       3
+#define DRIVE_REMOTE      4
+#define DRIVE_CDROM       5
+#define DRIVE_RAMDISK     6
+
+// os::fs::GetVolumeInformation, FileSystemFlags. Only what is really detected.
+#define FILE_SUPPORTS_HARD_LINKS 0x00400000
 
 // Geometry
 struct POINT

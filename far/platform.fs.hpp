@@ -134,6 +134,38 @@ namespace os::fs
 
 	[[nodiscard]]
 	string from_native(std::string_view Str);
+
+	// A mounted file system. Together they are what the drives are in Windows.
+	struct mount
+	{
+		unsigned Id{};
+		unsigned ParentId{};
+		// Of the device. Major is 0 if there is no real one behind it.
+		unsigned Major{};
+		unsigned Minor{};
+		// Where it is
+		string Path;
+		// What it is, e.g. ext4
+		string FileSystem;
+		// A device, network resource etc. Can be anything, including an empty string.
+		string Source;
+	};
+
+	// The format of /proc/self/mountinfo. Malformed lines are skipped.
+	[[nodiscard]]
+	std::vector<mount> parse_mounts(std::string_view Data);
+
+	[[nodiscard]]
+	bool get_mounts(std::vector<mount>& Mounts);
+
+	// Returns the mount that the system uses for Path, or nullptr if it is unknown.
+	// Path must be absolute, without links and dots. It is not accessed.
+	[[nodiscard]]
+	const mount* find_mount(std::span<mount const> Mounts, string_view Path);
+
+	// Returns false if it does not exist or not accessible
+	[[nodiscard]]
+	bool get_real_path(string_view Path, string& RealPath);
 #endif
 
 	using attributes = DWORD;
@@ -185,8 +217,13 @@ namespace os::fs
 		[[nodiscard]]
 		string get_win32nt_root_directory(wchar_t Letter);
 
-#ifdef _WIN32
+		// Returns DRIVE_*
 		unsigned get_type(string_view Path);
+
+#ifndef _WIN32
+		// Does not access the file system, so it cannot hang if the server is not available
+		[[nodiscard]]
+		unsigned get_type(mount const& Mount);
 #endif
 	}
 
@@ -666,10 +703,13 @@ namespace os::fs
 
 	[[nodiscard]]
 	bool GetShortPathName(string_view LongPath, string& ShortPath);
+#endif
 
+	// In POSIX RootPathName can be any existing path, serial numbers are not supported
 	[[nodiscard]]
 	bool GetVolumeInformation(string_view RootPathName, string *VolumeName, DWORD* VolumeSerialNumber, DWORD* MaximumComponentLength, DWORD* FileSystemFlags, string* FileSystemName);
 
+#ifdef _WIN32
 	[[nodiscard]]
 	bool GetVolumeNameForVolumeMountPoint(string_view VolumeMountPoint, string& VolumeName);
 
@@ -698,10 +738,13 @@ namespace os::fs
 #ifdef _WIN32
 	[[nodiscard]]
 	security::descriptor get_file_security(string_view Object, SECURITY_INFORMATION RequestedInformation);
+#endif
 
+	// In POSIX Computer must be empty
 	[[nodiscard]]
 	bool get_file_owner(string_view Object, string const& Computer, string& Owner);
 
+#ifdef _WIN32
 	[[nodiscard]]
 	bool set_file_security(string_view Object, SECURITY_INFORMATION RequestedInformation, const security::descriptor& SecurityDescriptor);
 

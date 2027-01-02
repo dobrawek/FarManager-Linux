@@ -185,6 +185,10 @@ static message_result MessageImpl(
 
 		if (Context.ErrorState->Win32Error)
 			SystemErrorMessage = Context.ErrorState->system_error();
+#ifndef _WIN32
+		else if (Context.ErrorState->Errno)
+			SystemErrorMessage = Context.ErrorState->ErrnoStr();
+#endif
 
 		if (!SystemErrorMessage.empty())
 		{

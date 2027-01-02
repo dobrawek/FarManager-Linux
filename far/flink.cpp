@@ -49,15 +49,19 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "reparse_tags.hpp"
 #include "stddlg.hpp"
 #include "string_utils.hpp"
+#ifdef _WIN32
 #include "log.hpp"
+#endif
 #include "exception.hpp"
 #include "encoding.hpp"
 
 // Platform:
 #include "platform.hpp"
 #include "platform.fs.hpp"
+#ifdef _WIN32
 #include "platform.imports.hpp"
 #include "platform.security.hpp"
+#endif
 
 // Common:
 #include "common/enum_substrings.hpp"
@@ -68,6 +72,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 //----------------------------------------------------------------------------
 
+// TODO: Only GetPathRoot is ported, so using anything else is a linker error.
+
+#ifdef _WIN32
 bool CreateVolumeMountPoint(string_view const TargetVolume, const string& Object)
 {
 	string VolumeName;
@@ -649,11 +656,34 @@ bool detach_vhd(string_view const RootDirectory, bool& IsVhd)
 	return os::fs::detach_virtual_disk(VhdFileName, VirtualStorageType);
 }
 
+#endif
+
 string GetPathRoot(string_view const Path)
 {
-	return extract_root_directory(ConvertNameToReal(Path));
+	const auto RealPath = ConvertNameToReal(Path);
+
+#ifndef _WIN32
+	// It is always "/" in the path itself, but the callers need to know which volume it is:
+	// whether it is remote, whether two files are on the same one etc.
+	if (std::vector<os::fs::mount> Mounts; os::fs::get_mounts(Mounts))
+	{
+		if (const auto Mount = os::fs::find_mount(Mounts, RealPath))
+		{
+			auto Root = Mount->Path;
+
+			// Files can be mount points too
+			if (!os::fs::is_file(Root))
+				AddEndSlash(Root);
+
+			return Root;
+		}
+	}
+#endif
+
+	return extract_root_directory(RealPath);
 }
 
+#ifdef _WIN32
 bool ModifyReparsePoint(string_view const Object, string_view const Target)
 {
 	const block_ptr<REPARSE_DATA_BUFFER> rdb(MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
@@ -934,11 +964,75 @@ bool reparse_tag_to_string(DWORD ReparseTag, string& Str, bool const ShowUnknown
 
 	return false;
 }
+#endif
 
 #ifdef ENABLE_TESTS
 
 #include "testing.hpp"
 
+#ifndef _WIN32
+#include <sys/stat.h>
+
+TEST_CASE("flink.posix.GetPathRoot")
+{
+	std::vector<os::fs::mount> Mounts;
+	REQUIRE(os::fs::get_mounts(Mounts));
+
+	REQUIRE(GetPathRoot(L"/"sv) == L"/"sv);
+	REQUIRE(GetPathRoot(L"/proc"sv) == L"/proc/"sv);
+	REQUIRE(GetPathRoot(L"/proc/"sv) == L"/proc/"sv);
+	REQUIRE(GetPathRoot(L"/proc/self/status"sv) == L"/proc/"sv);
+	// Does not have to exist, e.g. the destination of copying
+	REQUIRE(GetPathRoot(L"/proc/missing/file"sv) == L"/proc/"sv);
+	// Not "/proc"
+	REQUIRE(GetPathRoot(L"/proc_missing"sv) == L"/"sv);
+
+	const auto Current = GetPathRoot(os::fs::get_current_directory());
+	REQUIRE(GetPathRoot(L"missing"sv) == Current);
+	// Just strange names, there are no drives or network paths
+	REQUIRE(GetPathRoot(L"C:\\dir"sv) == Current);
+	REQUIRE(GetPathRoot(L"\\\\server\\share\\dir"sv) == Current);
+	// The same as /server/share
+	REQUIRE(GetPathRoot(L"//missing_server/share"sv) == L"/"sv);
+
+	string Temp;
+	REQUIRE(os::fs::GetTempPath(Temp));
+
+	// The volume of the target, not of the link
+	auto Directory = os::fs::to_native(Temp + L"far_flink_test_XXXXXX"sv);
+	REQUIRE(mkdtemp(Directory.data()));
+	const auto Link = Directory + "/link";
+	SCOPE_EXIT
+	{
+		unlink(Link.c_str());
+		rmdir(Directory.c_str());
+	};
+	REQUIRE(symlink("/proc", Link.c_str()) == 0);
+	REQUIRE(GetPathRoot(os::fs::from_native(Link)) == L"/proc/"sv);
+	REQUIRE(GetPathRoot(os::fs::from_native(Link) + L"/self/status"sv) == L"/proc/"sv);
+
+	for (const auto& i: { L"/"s, L"/proc"s, L"/sys"s, L"/dev"s, L"/dev/pts"s, L"/dev/shm"s, L"/run"s, L"/tmp"s, L"/home"s, L"/usr/bin"s, Temp })
+	{
+		if (!os::fs::is_directory(i))
+			continue;
+
+		const auto Root = GetPathRoot(i);
+		CAPTURE(os::fs::to_native(i), os::fs::to_native(Root));
+
+		REQUIRE(Root.ends_with(L'/'));
+		REQUIRE(PathStartsWith(ConvertNameToReal(i), Root));
+		REQUIRE(GetPathRoot(Root) == Root);
+
+		// What the callers use it for
+		REQUIRE(os::fs::drive::get_type(Root) == os::fs::drive::get_type(i));
+
+		string RootFileSystem, FileSystem;
+		REQUIRE(os::fs::GetVolumeInformation(Root, {}, {}, {}, {}, &RootFileSystem));
+		REQUIRE(os::fs::GetVolumeInformation(i, {}, {}, {}, {}, &FileSystem));
+		REQUIRE(RootFileSystem == FileSystem);
+	}
+}
+#else
 TEST_CASE("flink.fill.reparse.buffer")
 {
 	const auto BufferSize = 100;
@@ -1054,4 +1148,5 @@ TEST_CASE("reparse_tag_to_string")
 		REQUIRE(Str == i.Str);
 	}
 }
+#endif
 #endif
