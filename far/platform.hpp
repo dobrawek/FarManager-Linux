@@ -332,6 +332,11 @@ namespace os
 	[[nodiscard]]
 	string GetPrivateProfileString(string_view AppName, string_view KeyName, string_view Default, string_view FileName);
 
+#ifndef _WIN32
+	[[nodiscard]]
+	int GetPrivateProfileInt(string_view AppName, string_view KeyName, int Default, string_view FileName);
+#endif
+
 	bool GetWindowText(HWND Hwnd, string& Text);
 
 	[[nodiscard]]

@@ -155,6 +155,13 @@ User interface and settings on Linux:
 - Key codes have only 16 bits for a character, so characters above U+FFFF cannot be keys yet. In the highlighting settings they are stored in `Mark`, and the legacy `MarkChar` is 0.
 - The `S` modifier of list files (`!@S!`) does not change `\`: it is a part of the name.
 - Plugin adapters are `Adapters/*.so`.
+- `config` is only compiled: the options cannot be loaded or saved yet. The defaults that differ from Windows:
+  - `System.Executor`: `~` is `%HOME%`, `Comspec` is `%SHELL%`, `ComspecArguments` is `-c {0}`. `execute` is not ported, so nothing uses the last two yet. It has to pass `{0}` as one separate argument.
+  - `System.QuotedSymbols` also has `$*?|<>#~"\`, tab and newline. Names are still only enclosed in `"`, which does not disable `$`, `` ` ``, `"` and `\` in the shell.
+  - The `exec` mask group is `*.sh,*.run,*.appimage`. The executable permission is not considered.
+  - `System.Sort.DigitsAsNumbers` is on, as in Windows 7+. The sorting itself (`adjust_comparer`) is still a linker error.
+  - There are no `Panel.Info.InfoComputerNameFormat` and `InfoUserNameFormat`: these are Windows name formats.
+- The global settings (`GetFarIniString`, `GetFarIniInt`) are in `<path of the executable>.ini`, see `Far.exe.example.ini`. Names ignore the case, the first section and the first key win, `;` starts a comment only at the beginning of a line. The file is UTF-8, or UTF-16LE with the BOM. If it cannot be read, the defaults are used silently. The reader (`os::GetPrivateProfileString`, `os::GetPrivateProfileInt`) is tested.
 
 Plugins on Linux. Run in the `plugins` directory:
 

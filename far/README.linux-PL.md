@@ -155,6 +155,13 @@ Interfejs użytkownika i ustawienia w Linuksie:
 - Kody klawiszy mają tylko 16 bitów na znak, więc znaki powyżej U+FFFF nie mogą być jeszcze klawiszami. W ustawieniach kolorowania plików są zapisywane w `Mark`, a dawne `MarkChar` ma wartość 0.
 - Modyfikator `S` plików listy (`!@S!`) nie zmienia `\`: jest to część nazwy.
 - Adaptery wtyczek to `Adapters/*.so`.
+- `config` jest tylko kompilowany: opcji nie da się jeszcze wczytać ani zapisać. Wartości domyślne inne niż w Windows:
+  - `System.Executor`: `~` to `%HOME%`, `Comspec` to `%SHELL%`, `ComspecArguments` to `-c {0}`. `execute` nie jest przeniesiony, więc dwóch ostatnich nic jeszcze nie używa. Musi on przekazywać `{0}` jako jeden osobny argument.
+  - `System.QuotedSymbols` zawiera dodatkowo `$*?|<>#~"\`, tabulator i znak nowego wiersza. Nazwy są nadal tylko ujmowane w `"`, co nie wyłącza w powłoce znaków `$`, `` ` ``, `"` i `\`.
+  - Grupa masek `exec` to `*.sh,*.run,*.appimage`. Prawo do wykonywania nie jest brane pod uwagę.
+  - `System.Sort.DigitsAsNumbers` jest włączone, jak w Windows 7+. Samo sortowanie (`adjust_comparer`) jest nadal błędem linkera.
+  - Nie ma `Panel.Info.InfoComputerNameFormat` ani `InfoUserNameFormat`: to formaty nazw Windows.
+- Ustawienia globalne (`GetFarIniString`, `GetFarIniInt`) są w pliku `<ścieżka pliku wykonywalnego>.ini`, zob. `Far.exe.example.ini`. Wielkość liter w nazwach nie ma znaczenia, liczy się pierwsza sekcja i pierwszy klucz, `;` zaczyna komentarz tylko na początku wiersza. Plik jest w UTF-8 albo w UTF-16LE z BOM. Jeśli nie da się go odczytać, bez komunikatu używane są wartości domyślne. Kod odczytu (`os::GetPrivateProfileString`, `os::GetPrivateProfileInt`) jest przetestowany.
 
 Wtyczki w Linuksie. Polecenia należy uruchamiać w katalogu `plugins`:
 

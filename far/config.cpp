@@ -365,6 +365,8 @@ void Options::AutoCompleteSettings()
 
 void Options::InfoPanelSettings()
 {
+	// In POSIX there are no such name formats
+#ifdef _WIN32
 	static const DialogBuilderListItem UNListItems[]
 	{
 		{ lng::MConfigInfoPanelUNLogon,             NameUnknown },
@@ -391,14 +393,17 @@ void Options::InfoPanelSettings()
 		{ lng::MConfigInfoPanelCNPhysicalDnsDomain,          ComputerNamePhysicalDnsDomain },
 		{ lng::MConfigInfoPanelCNPhysicalDnsFullyQualified,  ComputerNamePhysicalDnsFullyQualified },
 	};
+#endif
 
 	DialogBuilder Builder(lng::MConfigInfoPanelTitle, L"InfoPanelSettings"sv);
 	Builder.AddCheckbox(lng::MConfigInfoPanelShowPowerStatus, InfoPanel.ShowPowerStatus);
 	Builder.AddCheckbox(lng::MConfigInfoPanelShowCDInfo, InfoPanel.ShowCDInfo);
+#ifdef _WIN32
 	Builder.AddText(lng::MConfigInfoPanelCNTitle);
 	Builder.AddComboBox(InfoPanel.ComputerNameFormat, 50, CNListItems);
 	Builder.AddText(lng::MConfigInfoPanelUNTitle);
 	Builder.AddComboBox(InfoPanel.UserNameFormat, 50, UNListItems);
+#endif
 	Builder.AddOKCancel();
 
 	if (Builder.ShowDialog())
@@ -428,7 +433,11 @@ static void ApplyDefaultMaskGroups()
 	{
 		{ L"arc"sv,  L"*.zip,*.rar,*.[7bgxl]z,*.[bg]zip,*.tar,*.t[agbxl]z,*.z,*.ar[cj],*.r[0-9][0-9],*.a[0-9][0-9],*.bz2,*.cab,*.jar,*.lha,*.lzh,*.ha,*.ac[bei],*.pa[ck],*.rk,*.cpio,*.rpm,*.zoo,*.hqx,*.sit,*.ice,*.uc2,*.ain,*.imp,*.777,*.ufa,*.boa,*.bs[2a],*.sea,*.[ah]pk,*.ddi,*.x2,*.rkv,*.[lw]sz,*.h[ay]p,*.lim,*.sqz,*.chz,*.aa[br],*.zst"sv },
 		{ L"temp"sv, L"*.bak,*.tmp"sv },
+#ifdef _WIN32
 		{ L"exec"sv, L"*.exe,*.cmd,*.bat,*.com,%PATHEXT%"sv },
+#else
+		{ L"exec"sv, L"*.sh,*.run,*.appimage"sv },
+#endif
 	};
 
 	for (const auto& [Name, Value]: Sets)
@@ -1896,6 +1905,26 @@ void Options::InitConfigsData()
 
 	static_assert(DefaultBoxSymbols.size() == BS_COUNT);
 
+#ifdef _WIN32
+	static constexpr auto
+		DefaultQuotedSymbols = L" &()[]{}^=;!'+,`\xA0"sv,
+		DefaultHomeDir = L"%FARHOME%"sv,
+		DefaultComspec = L"%COMSPEC%"sv,
+		DefaultComspecArguments = L"/S /C \"{0}\""sv;
+
+	const auto DefaultDigitsAsNumbers = IsWindows7OrGreater();
+#else
+	static constexpr auto
+		// Also everything else that is special for the shell
+		DefaultQuotedSymbols = L" &()[]{}^=;!'+,`\xA0$*?|<>#~\"\\\t\n"sv,
+		DefaultHomeDir = L"%HOME%"sv,
+		DefaultComspec = L"%SHELL%"sv,
+		// No quotes: the command is a separate argument, not a part of a string to parse
+		DefaultComspecArguments = L"-c {0}"sv;
+
+	static constexpr auto DefaultDigitsAsNumbers = true;
+#endif
+
 	const auto strDefaultLanguage = GetFarIniString(L"General"sv, L"DefaultLanguage"sv, L"English"sv);
 
 	static const FARConfigItem RoamingData[]
@@ -2042,8 +2071,10 @@ void Options::InitConfigsData()
 		{FSSF_PANEL,             NKeyPanel,                  L"ShortcutAlwaysChdir"sv,           ShortcutAlwaysChdir, false},
 		{FSSF_PRIVATE,           NKeyPanel,                  L"SortFolderExt"sv,                 SortFolderExt, false},
 		{FSSF_PRIVATE,           NKeyPanel,                  L"RightClickSelect"sv,              RightClickSelect, false},
+#ifdef _WIN32
 		{FSSF_PRIVATE,           NKeyPanelInfo,              L"InfoComputerNameFormat"sv,        InfoPanel.ComputerNameFormat, ComputerNamePhysicalNetBIOS},
 		{FSSF_PRIVATE,           NKeyPanelInfo,              L"InfoUserNameFormat"sv,            InfoPanel.UserNameFormat, NameUnknown },
+#endif
 		{FSSF_PRIVATE,           NKeyPanelInfo,              L"ShowCDInfo"sv,                    InfoPanel.ShowCDInfo, true},
 		{FSSF_PRIVATE,           NKeyPanelInfo,              L"ShowPowerStatus"sv,               InfoPanel.ShowPowerStatus, false},
 		{FSSF_PANELLAYOUT,       NKeyPanelLayout,            L"ColumnTitles"sv,                  ShowColumnTitles, true},
@@ -2128,7 +2159,7 @@ void Options::InitConfigsData()
 #endif // NO_WRAPPER
 		{FSSF_SYSTEM,            NKeySystem,                 L"PluginMaxReadData"sv,             PluginMaxReadData, 0x20000},
 		{FSSF_PRIVATE,           NKeySystem,                 L"QuotedName"sv,                    QuotedName, QUOTEDNAME_INSERT},
-		{FSSF_PRIVATE,           NKeySystem,                 L"QuotedSymbols"sv,                 strQuotedSymbols, L" &()[]{}^=;!'+,`\xA0"sv},
+		{FSSF_PRIVATE,           NKeySystem,                 L"QuotedSymbols"sv,                 strQuotedSymbols, DefaultQuotedSymbols},
 		{FSSF_PRIVATE,           NKeySystem,                 L"SaveHistory"sv,                   SaveHistory, true},
 		{FSSF_PRIVATE,           NKeySystem,                 L"SaveFoldersHistory"sv,            SaveFoldersHistory, true},
 		{FSSF_PRIVATE,           NKeySystem,                 L"SaveViewHistory"sv,               SaveViewHistory, true},
@@ -2152,7 +2183,7 @@ void Options::InitConfigsData()
 		{FSSF_PRIVATE,           NKeySystem,                 L"WipeSymbol"sv,                    WipeSymbol, 0},
 		{FSSF_SYSTEM,            NKeySystem,                 L"WordDiv"sv,                       strWordDiv, WordDiv0},
 		{FSSF_PRIVATE,           NKeySystemSort,             L"Collation"sv,                     Sort.Collation, std::to_underlying(SortingOptions::collation::linguistic)},
-		{FSSF_PRIVATE,           NKeySystemSort,             L"DigitsAsNumbers"sv,               Sort.DigitsAsNumbers, IsWindows7OrGreater()},
+		{FSSF_PRIVATE,           NKeySystemSort,             L"DigitsAsNumbers"sv,               Sort.DigitsAsNumbers, DefaultDigitsAsNumbers},
 		{FSSF_PRIVATE,           NKeySystemSort,             L"CaseSensitive"sv,                 Sort.CaseSensitive, false},
 		{FSSF_PRIVATE,           NKeySystemKnownIDs,         L"EMenu"sv,                         KnownIDs.Emenu.StrId, KnownIDs.Emenu.Default},
 		{FSSF_PRIVATE,           NKeySystemKnownIDs,         L"Network"sv,                       KnownIDs.Network.StrId, KnownIDs.Network.Default},
@@ -2160,12 +2191,12 @@ void Options::InitConfigsData()
 		{FSSF_PRIVATE,           NKeySystemKnownIDs,         L"Luamacro"sv,                      KnownIDs.Luamacro.StrId, KnownIDs.Luamacro.Default},
 		{FSSF_PRIVATE,           NKeySystemKnownIDs,         L"Netbox"sv,                        KnownIDs.Netbox.StrId, KnownIDs.Netbox.Default},
 		{FSSF_PRIVATE,           NKeySystemNowell,           L"MoveRO"sv,                        Nowell.MoveRO, true},
-		{FSSF_PRIVATE,           NKeySystemExecutor,         L"~"sv,                             Exec.strHomeDir, L"%FARHOME%"sv},
+		{FSSF_PRIVATE,           NKeySystemExecutor,         L"~"sv,                             Exec.strHomeDir, DefaultHomeDir},
 		{FSSF_PRIVATE,           NKeySystemExecutor,         L"ExcludeCmds"sv,                   Exec.strExcludeCmds, L""sv},
 		{FSSF_PRIVATE,           NKeySystemExecutor,         L"RestoreCP"sv,                     Exec.RestoreCPAfterExecute, true},
 		{FSSF_PRIVATE,           NKeySystemExecutor,         L"UseHomeDir"sv,                    Exec.UseHomeDir, true},
-		{FSSF_PRIVATE,           NKeySystemExecutor,         L"Comspec"sv,                       Exec.Comspec, L"%COMSPEC%"sv},
-		{FSSF_PRIVATE,           NKeySystemExecutor,         L"ComspecArguments"sv,              Exec.ComspecArguments, L"/S /C \"{0}\""sv},
+		{FSSF_PRIVATE,           NKeySystemExecutor,         L"Comspec"sv,                       Exec.Comspec, DefaultComspec},
+		{FSSF_PRIVATE,           NKeySystemExecutor,         L"ComspecArguments"sv,              Exec.ComspecArguments, DefaultComspecArguments},
 		{FSSF_PRIVATE,           NKeySystemExecutor,         L"ComspecCondition"sv,              Exec.ComspecCondition, L""sv},
 		{FSSF_PRIVATE,           NKeySystemExecutor,         L"UseAssociations"sv,               Exec.UseAssociations, false},
 		{FSSF_PRIVATE,           NKeyViewer,                 L"AutoDetectCodePage"sv,            ViOpt.AutoDetectCodePage, true},
@@ -3539,7 +3570,11 @@ string GetFarIniString(string_view const AppName, string_view const KeyName, str
 
 int GetFarIniInt(string_view const AppName, string_view const KeyName, int Default)
 {
+#ifdef _WIN32
 	return GetPrivateProfileInt(null_terminated(AppName).c_str(), null_terminated(KeyName).c_str(), Default, Global->g_strFarINI.c_str());
+#else
+	return os::GetPrivateProfileInt(AppName, KeyName, Default, Global->g_strFarINI);
+#endif
 }
 
 std::chrono::milliseconds GetRedrawTimeout() noexcept

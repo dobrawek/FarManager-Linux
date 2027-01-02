@@ -699,8 +699,10 @@ public:
 
 	struct InfoPanelOptions
 	{
+#ifdef _WIN32
 		IntOption ComputerNameFormat;
 		IntOption UserNameFormat;
+#endif
 		BoolOption ShowPowerStatus;
 		StringOption strShowStatusInfo;
 		StringOption strFolderInfoFiles;

@@ -43,6 +43,8 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "exception.hpp"
 #ifdef _WIN32
 #include "log.hpp"
+#else
+#include "plugin.hpp" // CP_UTF16LE
 #endif
 #include "encoding.hpp"
 
@@ -715,6 +717,120 @@ handle inhibit_sleep()
 
 	const bus_ptr Bus(BusPtr);
 	return inhibit_sleep(Bus.get());
+}
+
+static std::optional<string> read_profile(string_view const FileName)
+{
+	const auto Name = fs::to_native(FileName);
+	if (Name.empty())
+		return {};
+
+	// O_NONBLOCK: do not wait for the other side if it is a FIFO
+	const fs::detail::file_descriptor File(open(Name.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+	if (!File)
+		return {};
+
+	struct stat Status;
+	if (fstat(File.native_handle(), &Status) == -1 || !S_ISREG(Status.st_mode))
+		return {};
+
+	std::string Data;
+
+	for (;;)
+	{
+		char Buffer[4096];
+		const auto Size = read(File.native_handle(), Buffer, std::size(Buffer));
+		if (!Size)
+			break;
+
+		if (Size == -1)
+		{
+			if (errno == EINTR)
+				continue;
+
+			return {};
+		}
+
+		Data.append(Buffer, Size);
+	}
+
+	std::string_view View = Data;
+
+	// The only Unicode format that Windows supports here
+	if (View.starts_with("\xFF\xFE"sv))
+		return encoding::get_chars(CP_UTF16LE, View.substr(2));
+
+	if (View.starts_with("\xEF\xBB\xBF"sv))
+		View.remove_prefix(3);
+
+	// The values can be paths, which are not necessarily valid UTF-8
+	return fs::from_native(View);
+}
+
+// The same rules as in Windows: the case is ignored, the first section and the first key win,
+// spaces around the key and the value and one pair of quotes around the value are removed.
+// A comment is a line that starts with ';'. If the file cannot be read, it is the default value.
+string GetPrivateProfileString(string_view const AppName, string_view const KeyName, string_view const Default, string_view const FileName)
+{
+	SCOPED_ACTION(last_error_guard);
+
+	const auto Data = read_profile(FileName);
+	if (!Data)
+		return string(Default);
+
+	auto InSection = false;
+
+	for (string_view Rest = *Data; !Rest.empty();)
+	{
+		const auto LineEnd = Rest.find(L'\n');
+		const auto Line = trim(Rest.substr(0, LineEnd));
+		Rest.remove_prefix(LineEnd == Rest.npos? Rest.size() : LineEnd + 1);
+
+		if (Line.empty() || Line.front() == L';')
+			continue;
+
+		if (Line.front() == L'[')
+		{
+			if (const auto SectionEnd = Line.rfind(L']'); SectionEnd != Line.npos)
+			{
+				if (InSection)
+					break;
+
+				InSection = equal_icase(Line.substr(1, SectionEnd - 1), AppName);
+				continue;
+			}
+		}
+
+		if (!InSection)
+			continue;
+
+		const auto Separator = Line.find(L'=');
+		if (Separator == Line.npos || !equal_icase(trim(Line.substr(0, Separator)), KeyName))
+			continue;
+
+		auto Value = trim(Line.substr(Separator + 1));
+		if (Value.size() > 1 && Value.front() == Value.back() && any_of(Value.front(), L'"', L'\''))
+			Value = Value.substr(1, Value.size() - 2);
+
+		return string(Value);
+	}
+
+	return string(Default);
+}
+
+// The decimal number at the beginning. If the value is missing or empty, it is the default one, if it is not a number - 0.
+int GetPrivateProfileInt(string_view const AppName, string_view const KeyName, int const Default, string_view const FileName)
+{
+	const auto Str = GetPrivateProfileString(AppName, KeyName, {}, FileName);
+	if (Str.empty())
+		return Default;
+
+	auto Number = trim(string_view(Str));
+	if (Number.starts_with(L'+'))
+		Number.remove_prefix(1);
+
+	int Value;
+	return from_string(Number, Value)? Value : 0;
 }
 #endif
 
@@ -1910,6 +2026,135 @@ TEST_CASE("platform.posix.last_error")
 		Guard.dismiss();
 	}
 	REQUIRE(errno == EIO);
+}
+
+TEST_CASE("platform.posix.private_profile")
+{
+	string Temp;
+	REQUIRE(os::fs::GetTempPath(Temp));
+	auto Directory = os::fs::to_native(Temp + L"far_ini_test_XXXXXX"sv);
+	REQUIRE(mkdtemp(Directory.data()));
+	SCOPE_EXIT{ rmdir(Directory.c_str()); };
+
+	const auto File = Directory + "/far.ini";
+	SCOPE_EXIT{ unlink(File.c_str()); };
+	const auto FileName = os::fs::from_native(File);
+
+	const auto write = [&](std::string_view const Data)
+	{
+		const os::fs::file Output(FileName, GENERIC_WRITE, os::fs::file_share_all, nullptr, CREATE_ALWAYS);
+		REQUIRE(Output);
+		REQUIRE(Output.Write(Data.data(), Data.size()));
+	};
+
+	const auto get = [&](string_view const Key, string_view const Section = L"General"sv)
+	{
+		return os::GetPrivateProfileString(Section, Key, L"default"sv, FileName);
+	};
+
+	const auto get_int = [&](string_view const Key)
+	{
+		return os::GetPrivateProfileInt(L"General"sv, Key, 42, FileName);
+	};
+
+	SECTION("no file")
+	{
+		errno = E2BIG;
+		REQUIRE(get(L"Key"sv) == L"default"sv);
+		REQUIRE(get_int(L"Key"sv) == 42);
+		REQUIRE(errno == E2BIG);
+	}
+
+	SECTION("not a file")
+	{
+		REQUIRE(os::GetPrivateProfileString(L"General"sv, L"Key"sv, L"default"sv, os::fs::from_native(Directory)) == L"default"sv);
+		REQUIRE(mkfifo(File.c_str(), 0600) == 0);
+		REQUIRE(get(L"Key"sv) == L"default"sv);
+	}
+
+	SECTION("empty")
+	{
+		write({});
+		REQUIRE(get(L"Key"sv) == L"default"sv);
+	}
+
+	SECTION("strings")
+	{
+		write(
+			"Key=outside\n"
+			"[Other]\r\n"
+			"Key=other\r\n"
+			"[general]\r\n"
+			";Key=comment\r\n"
+			"  ; Key=comment\r\n"
+			"NoValue\r\n"
+			" kEY \t= /home/a b;c=d \t\r\n"
+			"Key=second\r\n"
+			"Empty=\r\n"
+			"Double=\" a \"\r\n"
+			"Single=' b '\r\n"
+			"Unpaired=\"c'\r\n"
+			"Quote=\"\r\n"
+			"Unicode=\xC5\xBC\xC3\xB3\xC5\x82\xC4\x87\r\n"
+			"Bytes=/a\xFF\r\n"
+			"[Last]\n"
+			"Key=last\n"
+			"[General]\n"
+			"Duplicate=1\n"
+			"[Tail]\n"
+			"Key=tail"sv
+		);
+
+		REQUIRE(get(L"Key"sv) == L"/home/a b;c=d"sv);
+		REQUIRE(get(L"KEY"sv, L"OTHER"sv) == L"other"sv);
+		REQUIRE(get(L"Key"sv, L"Last"sv) == L"last"sv);
+		REQUIRE(get(L"Key"sv, L"Tail"sv) == L"tail"sv);
+		REQUIRE(get(L"Key"sv, L"Missing"sv) == L"default"sv);
+		REQUIRE(get(L"Missing"sv) == L"default"sv);
+		REQUIRE(get(L"NoValue"sv) == L"default"sv);
+		REQUIRE(get(L"Duplicate"sv) == L"default"sv);
+		REQUIRE(get(L"Empty"sv).empty());
+		REQUIRE(get(L"Double"sv) == L" a "sv);
+		REQUIRE(get(L"Single"sv) == L" b "sv);
+		REQUIRE(get(L"Unpaired"sv) == L"\"c'"sv);
+		REQUIRE(get(L"Quote"sv) == L"\""sv);
+		REQUIRE(get(L"Unicode"sv) == L"żółć"sv);
+		REQUIRE(os::fs::to_native(get(L"Bytes"sv)) == "/a\xFF"sv);
+	}
+
+	SECTION("integers")
+	{
+		write(
+			"[General]\n"
+			"Zero=0\n"
+			"One=1\n"
+			"Negative=-2\n"
+			"Positive=+3\n"
+			"Quoted=\"4\"\n"
+			"Trailing=5 ; comment\n"
+			"Empty=\n"
+			"Text=yes\n"sv
+		);
+
+		REQUIRE(get_int(L"Zero"sv) == 0);
+		REQUIRE(get_int(L"One"sv) == 1);
+		REQUIRE(get_int(L"Negative"sv) == -2);
+		REQUIRE(get_int(L"Positive"sv) == 3);
+		REQUIRE(get_int(L"Quoted"sv) == 4);
+		REQUIRE(get_int(L"Trailing"sv) == 5);
+		REQUIRE(get_int(L"Empty"sv) == 42);
+		REQUIRE(get_int(L"Text"sv) == 0);
+		REQUIRE(get_int(L"Missing"sv) == 42);
+	}
+
+	SECTION("BOM")
+	{
+		write("\xEF\xBB\xBF[General]\nKey=utf8\n"sv);
+		REQUIRE(get(L"Key"sv) == L"utf8"sv);
+
+		write("\xFF\xFE"s + encoding::get_bytes(CP_UTF16LE, L"[General]\r\nKey=ł\r\n"sv));
+		REQUIRE(get(L"Key"sv) == L"ł"sv);
+	}
 }
 
 #include <sys/socket.h>
