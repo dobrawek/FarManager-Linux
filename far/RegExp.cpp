@@ -4759,7 +4759,7 @@ TEST_CASE("regex.posix.invalid")
 	}
 
 	// Anything can be in the text
-	for (const auto Char: { std::numeric_limits<wchar_t>::min(), wchar_t{-1}, wchar_t{0x110000}, std::numeric_limits<wchar_t>::max() })
+	for (const auto Char: { std::numeric_limits<wchar_t>::min(), static_cast<wchar_t>(-1), wchar_t{0x110000}, std::numeric_limits<wchar_t>::max() })
 	{
 		for (const int Flags: { +OP_NONE, +OP_OPTIMIZE, OP_OPTIMIZE | OP_IGNORECASE })
 		{
