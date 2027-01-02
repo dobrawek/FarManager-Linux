@@ -42,6 +42,8 @@ Przetestowane w działającym Farze, w izolowanym terminalu VTE:
 
 Pasek klawiszy reaguje na Ctrl, Alt i Shift tylko w terminalach, które zgłaszają ich naciśnięcie i zwolnienie przez protokół klawiatury kitty. Nie robi tego każdy terminal oparty na VTE ani konsola wirtualna Linuksa. Sprawdzono to, wstrzykując sekwencje klawiszy.
 
+Wiele terminali wysyła te same znaki `+` i `-` dla klawiatury numerycznej i głównej. Dlatego gdy panel plików jest widoczny, a wiersz poleceń pusty, zarówno klawisze numeryczne, jak i główne otwierają okno zaznaczania (`+`) lub usuwania zaznaczenia (`-`). Aby zacząć polecenie od znaku `+` lub `-`, należy najpierw wpisać spację: Far usunie ją przy wykonaniu. Nie dotyczy to makr ani terminali z protokołem klawiatury kitty, który rozróżnia te klawisze.
+
 Najważniejsze ograniczenia:
 - Natywne wersje `arclite`, `luamacro`, `network`, `proclist`, `farcmds` i `emenu` nie oferują wszystkiego, co wersje dla Windows. Szczegóły są niżej, w części o wtyczkach.
 - Sam Far niczego nie montuje, nie odmontowuje ani nie wysuwa. Wtyczki `network` i `emenu` mogą zlecić systemowi odmontowanie.

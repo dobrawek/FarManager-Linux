@@ -170,6 +170,10 @@ namespace console_detail
 
 		// Terminals do not tell if the window is maximized and if they are going to do anything at all
 		bool RequestMaximized(bool Maximized) const;
+
+		// The terminal uses the kitty keyboard protocol, see os::terminal::input_decoder
+		[[nodiscard]]
+		bool AreKeyReleasesReported() const;
 #endif
 
 		bool GetAlias(string_view Name, string& Value, string_view ExeName) const;

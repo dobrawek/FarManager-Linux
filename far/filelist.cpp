@@ -1176,6 +1176,19 @@ private:
 	bool IsValid{};
 };
 
+#ifdef __linux__
+// Many terminals send plain '+' and '-' for the numeric keypad, exactly as for the main keys
+static constexpr unsigned int raw_character_to_keypad(unsigned int const Key)
+{
+	switch (Key)
+	{
+	case L'+': return KEY_ADD;
+	case L'-': return KEY_SUBTRACT;
+	default:   return Key;
+	}
+}
+#endif
+
 // This function is ~1500 lines long /o
 bool FileList::ProcessKey(const Manager::Key& Key)
 {
@@ -1306,6 +1319,19 @@ bool FileList::ProcessKey(const Manager::Key& Key)
 		else if (any_of(LocalKey, KEY_SHIFTRIGHT, KEY_SHIFTNUMPAD6))
 			LocalKey=KEY_SHIFTPGDN;
 	}
+
+#ifdef __linux__
+	// In macros, including the ones being recorded, these are always characters. The kitty protocol can tell the keys apart.
+	if (
+		const auto KeypadKey = raw_character_to_keypad(LocalKey);
+		KeypadKey != LocalKey &&
+		IsEmptyCmdline &&
+		IsVisible() &&
+		Global->CtrlObject->Macro.GetState() == MACROSTATE_NOMACRO &&
+		!console.AreKeyReleasesReported()
+	)
+		LocalKey = KeypadKey;
+#endif
 
 	switch (LocalKey)
 	{
@@ -9320,6 +9346,19 @@ void FileList::MoveSelection(direction Direction)
 #ifdef ENABLE_TESTS
 
 #include "testing.hpp"
+
+#ifdef __linux__
+TEST_CASE("filelist.raw_keypad")
+{
+	REQUIRE(raw_character_to_keypad(L'+') == KEY_ADD);
+	REQUIRE(raw_character_to_keypad(L'-') == KEY_SUBTRACT);
+
+	static constexpr unsigned int Unchanged[]{ L'=', L'_', L'l', KEY_ALT | L'+', KEY_CTRL | L'-', KEY_ADD, KEY_SHIFTADD };
+
+	for (const auto i: Unchanged)
+		REQUIRE(raw_character_to_keypad(i) == i);
+}
+#endif
 
 TEST_CASE("fat_time")
 {

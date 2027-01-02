@@ -42,6 +42,8 @@ Tested in the running Far, in an isolated VTE terminal:
 
 The key bar follows Ctrl, Alt and Shift only in terminals that report their press and release through the kitty keyboard protocol. Not every VTE-based terminal does, and the Linux virtual console does not. This was tested with injected key sequences.
 
+Many terminals send the same `+` and `-` characters for the numeric keypad and the main keys. So, when the file panel is visible and the command line is empty, both the keypad and the main keys open the Select (`+`) or Deselect (`-`) dialog. To start a command with a literal `+` or `-`, type a space first: Far removes it on execution. Macros and terminals with the kitty keyboard protocol, which distinguishes the keys, are not affected.
+
 Main limitations:
 - The native `arclite`, `luamacro`, `network`, `proclist`, `farcmds` and `emenu` do not offer everything the Windows versions do. See the plugin notes below.
 - Far itself does not mount, unmount or eject anything. The `network` and `emenu` plugins can ask the system to unmount.

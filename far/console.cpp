@@ -1371,6 +1371,11 @@ protected:
 	{
 		return m_Terminal->request_maximized(Maximized);
 	}
+
+	bool console::AreKeyReleasesReported() const
+	{
+		return m_Terminal->are_releases_reported();
+	}
 #endif
 
 	bool console::GetWindowRect(rectangle& ConsoleWindow) const

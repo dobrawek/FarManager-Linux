@@ -977,6 +977,11 @@ namespace os::terminal
 		return std::exchange(m_Reports, {});
 	}
 
+	bool input_decoder::are_releases_reported() const
+	{
+		return m_ReleasesReported;
+	}
+
 	static bool is_ambiguous(std::string_view const Data)
 	{
 		return any_of(Data, "\x1B"sv, "\x1B["sv, "\x1BO"sv, "\x1B]"sv, "\x1BP"sv, "\x1B\x1B"sv, "\x1B\x1B["sv, "\x1B\x1BO"sv);
@@ -2668,6 +2673,12 @@ namespace os::terminal
 		return true;
 	}
 
+	bool device::are_releases_reported()
+	{
+		SCOPED_ACTION(std::scoped_lock)(m_Lock);
+		return m_Decoder.are_releases_reported();
+	}
+
 	std::vector<INPUT_RECORD> device::snapshot()
 	{
 		SCOPED_ACTION(std::scoped_lock)(m_Lock);
@@ -3232,13 +3243,18 @@ TEST_CASE("terminal.decoder.kitty")
 	};
 
 	os::terminal::input_decoder Decoder;
+	REQUIRE(!Decoder.are_releases_reported());
 
 	for (const auto& i: Tests)
 	{
 		CAPTURE(i.Input);
 		Decoder.feed(i.Input, Now);
 		REQUIRE(take(Decoder) == i.Expected);
+		REQUIRE(Decoder.are_releases_reported());
 	}
+
+	Decoder.feed("\x1B[?0u", Now);
+	REQUIRE(!Decoder.are_releases_reported());
 }
 
 TEST_CASE("terminal.decoder.reports")

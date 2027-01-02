@@ -129,6 +129,10 @@ namespace os::terminal
 		[[nodiscard]]
 		std::optional<std::string> take_reports();
 
+		// The kitty protocol is on, so the numeric keypad has its own codes
+		[[nodiscard]]
+		bool are_releases_reported() const;
+
 		std::deque<INPUT_RECORD> Records;
 
 	private:
@@ -248,6 +252,8 @@ namespace os::terminal
 		bool flush();
 		[[nodiscard]]
 		bool count(size_t& Count);
+		[[nodiscard]]
+		bool are_releases_reported();
 		[[nodiscard]]
 		std::vector<INPUT_RECORD> snapshot();
 
