@@ -255,6 +255,9 @@ namespace console_detail
 	private:
 		class implementation;
 		friend class implementation;
+#ifndef _WIN32
+		friend class consolebuf;
+#endif
 
 		[[nodiscard]]
 		bool ScrollScreenBuffer(rectangle const& ScrollRectangle, point DestinationOrigin, const FAR_CHAR_INFO& Fill) const;
@@ -274,8 +277,16 @@ namespace console_detail
 		mutable string m_Title;
 
 #ifndef _WIN32
+		// False if there is no screen to draw on, see os::terminal::device::screen_id
+		bool sync_screen() const;
+		bool write_text(HANDLE Output, string_view Str) const;
+
 		// Before the streams: they use it
 		std::unique_ptr<os::terminal::device> m_Terminal;
+
+		// Terminals do not tell what is on the screen, so this is what we have put there ourselves
+		struct screen_state;
+		std::unique_ptr<screen_state> m_Screen;
 #endif
 
 		std::unique_ptr<std::wstreambuf> m_StreamBuf;

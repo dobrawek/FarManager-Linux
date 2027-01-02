@@ -65,7 +65,7 @@ Directories (`dirmix`) on Linux:
 - Not ported: `drivemix`. `drives_set` can contain only the letters A - Z, and an empty set would silently disable the drive menu and the search on all drives. Linux mount points need a different type there and in the code that uses it.
 
 Terminal (`console`, `platform.terminal`) on Linux:
-- The input, modes, size, title and shell integration of the original `console` class work. The screen output and everything that uses it do not yet, see below.
+- The input, screen output, cursor, colours, modes, size, title and shell integration of the original `console` class work. What does not is listed below.
 - The terminal is standard input and output. Nothing changes until the mode is set, in the same way as in Windows:
 
   ```cpp
@@ -83,12 +83,19 @@ Terminal (`console`, `platform.terminal`) on Linux:
 - `PeekOneInput` and `GetNumberOfInputEvents` never block, `ReadOneInput` does. Errors are in `errno`, a closed terminal is `EIO`. Unsupported modes are `ENOTSUP`.
 - Esc is reported after 100 ms without any other bytes: until then it can be Alt+key or the beginning of a sequence. Incomplete sequences are dropped after 1 second.
 - Enabled on enter: focus reports, SGR mouse, xterm `modifyOtherKeys` and the kitty keyboard protocol. Ctrl+Enter requires one of the last two. Separate press and release events, including Ctrl, Alt and Shift themselves, require the kitty one. Without it a release follows each press immediately.
-- kitty keeps the keyboard mode separately for the alternate screen, so switch to it before entering.
-- `TERM=dumb`: no sequences, only the keys. `TERM=linux`: no keyboard protocols.
+- Enter also switches to the alternate screen and clears it, leave returns to the main one with the default colours and a visible cursor. So shell commands run on the main screen, and their output cannot be seen behind the panels.
+- `WriteOutput` uses the original `make_vt_sequence`. The region is clipped to the screen and the buffer, `EINVAL` if nothing is left. Line wrapping is off while drawing, so nothing can scroll, even if the window has just become smaller. Without our mode it is `ENXIO`.
+- Control characters in cells are replaced with the same symbols as in Windows. Whatever `wcwidth` considers zero-width or unprintable (combining, bidi, invalid bytes of file names) is shown as U+FFFD, and so are wide characters if `char_width` is off. The widths are from glibc, the terminal can disagree.
+- Terminals do not tell what is on the screen, so `ReadOutput` returns what `WriteOutput` has put there. After a resize, a suspend or `console.Write` it is unknown: `ENODATA` until it is drawn again.
+- After `console.Write` the cursor position is requested from the terminal. If there is no answer in 1 second, it is `ETIMEDOUT`, and it is not requested again until the next enter. Keys pressed in the meantime are kept.
+- The cursor size is a shape: 25 is the default one of the terminal, up to 50 - underline, above - block.
+- After `SIGCONT` there is a `WINDOW_BUFFER_SIZE_EVENT` even if the size is the same (0x0 in this case): everything must be redrawn.
+- `TERM=dumb`: no sequences, only the keys, drawing is `ENOTSUP`. `TERM=linux`: no keyboard protocols or cursor shapes.
 - Terminals do not expose the keyboard layout: virtual key codes are from the US one, and characters that are not there, e.g. Alt+ą, have the code 0 and the right `UnicodeChar`. Combinations with Win are ignored.
 - Control characters in titles are replaced, directories (`OSC 7`) are percent-encoded, so neither can inject a sequence.
-- The tests use real pseudoterminals, but not real terminal emulators.
-- Not ported, linker errors: the screen and its contents, cursor, colours and palette, window size changes, scrolling, aliases, code pages, keyboard layouts, `SetControlHandler`, character width detection. The test `console.vt_sequence` is Windows only for the same reason.
+- The tests use real pseudoterminals, but not real terminal emulators: the output is checked by a minimal one in `platform.terminal.cpp`. The original `console.vt_*` tests run too. `ScreenBuf` is tested without `Flush`, which needs the macros and the window manager and cannot be linked yet.
+- Not ported, linker errors: the palette, window size changes, scrolling, `unstash_output`, aliases, code pages, keyboard layouts, `SetControlHandler`, grapheme cluster detection. `wAttributes` in `get_console_screen_buffer_info` is always 0, because it needs the palette: use `GetTextAttributes`.
+- `encoding`: only the surrogates and `swap_bytes` are ported, the rest is a linker error.
 
 Keyboard (`keyboard`) on Linux:
 - Key calculations and conversions are the original ones: `InputRecordToKey`, `KeyToInputRecord`, `TranslateKeyToVK`, `FarKeyToInputRecord`, `KeyNameToKey`, `KeyToText`, `KeyToKeyLayout`.
@@ -106,7 +113,7 @@ Text, time and waiting on Linux:
 - Not ported, linker errors: threads, mutexes, timers, `wait_all`, linguistic and invariant sorting, fuzzy search, the locale of the user. Named events fail with `ENOTSUP`.
 
 User interface and settings on Linux:
-- Dialogs, menus, edit controls, filters, highlighting, history, macros, the plugin manager and the databases compile, but the screen output and most of `interf` are not ported yet, so none of them can be run.
+- Dialogs, menus, edit controls, filters, highlighting, history, macros, the plugin manager and the databases compile, but most of `interf` and the units they need are not ported yet, so none of them can be run.
 - The tests cover the edit controls, `use_forward_slashes`, `open_stream`, `copy_file` and the hotkey reservation in menus. `configdb`, `fnparse`, `hilight`, `map_file`, `plugins` and `sqlitedb` are only compiled: their tests cannot be linked until `log` and others are ported.
 - The double click time is 500 ms, the default one in Windows: terminals do not expose it.
 - Key codes have only 16 bits for a character, so characters above U+FFFF cannot be keys yet. In the highlighting settings they are stored in `Mark`, and the legacy `MarkChar` is 0.

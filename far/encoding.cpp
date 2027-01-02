@@ -56,6 +56,10 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 //----------------------------------------------------------------------------
 
+// In POSIX only the surrogates and swap_bytes are ported: the rest needs codepages and assumes that wchar_t is UTF-16.
+// Any attempt to use it is a linker error.
+
+#ifdef _WIN32
 static std::optional<size_t> mismatch(std::ranges::random_access_range auto const& Range1, std::ranges::random_access_range auto const& Range2)
 {
 	const auto [Mismatch1, Mismatch2] = std::ranges::mismatch(Range1, Range2);
@@ -981,6 +985,7 @@ static size_t utf7_get_chars(std::string_view const Str, std::span<wchar_t> cons
 {
 	return BytesToUnicode(Str, Buffer, Utf7_GetChar, Diagnostics);
 }
+#endif
 
 namespace utf16
 {
@@ -1000,6 +1005,7 @@ namespace utf16
 		storage_last         = invalid_last;
 }
 
+#ifdef _WIN32
 namespace utf8
 {
 	// https://en.wikipedia.org/wiki/UTF-8
@@ -1346,15 +1352,16 @@ static size_t utf8_get_bytes(string_view const Str, std::span<char> const Buffer
 
 	return RequiredCapacity;
 }
+#endif
 
 bool encoding::utf16::is_high_surrogate(wchar_t const Char)
 {
-	return in_closed_range(::utf16::surrogate_high_first, Char, ::utf16::surrogate_high_last);
+	return in_closed_range(::utf16::surrogate_high_first, static_cast<unsigned>(Char), ::utf16::surrogate_high_last);
 }
 
 bool encoding::utf16::is_low_surrogate(wchar_t const Char)
 {
-	return in_closed_range(::utf16::surrogate_low_first, Char, ::utf16::surrogate_low_last);
+	return in_closed_range(::utf16::surrogate_low_first, static_cast<unsigned>(Char), ::utf16::surrogate_low_last);
 }
 
 bool encoding::utf16::is_valid_surrogate_pair(wchar_t const First, wchar_t const Second)
@@ -1362,17 +1369,15 @@ bool encoding::utf16::is_valid_surrogate_pair(wchar_t const First, wchar_t const
 	return is_high_surrogate(First) && is_low_surrogate(Second);
 }
 
+// In POSIX one wchar_t is a whole codepoint, but it is possible to put there a pair as well.
+// So a codepoint above U+FFFF does not mean that there are two characters, use is_valid_surrogate_pair to find out.
 char32_t encoding::utf16::extract_codepoint(wchar_t const First, wchar_t const Second)
 {
-	static_assert(sizeof(wchar_t) == 2);
-
 	return 0b1'00000000'00000000u + ((First - ::utf16::surrogate_high_first) << 10) + (Second - ::utf16::surrogate_low_first);
 }
 
 char32_t encoding::utf16::extract_codepoint(string_view const Str)
 {
-	static_assert(sizeof(wchar_t) == 2);
-
 	return Str.size() > 1 && is_valid_surrogate_pair(Str[0], Str[1])?
 		extract_codepoint(Str[0], Str[1]) :
 		Str.front();
@@ -1462,6 +1467,7 @@ void swap_bytes(void const* Src, void* const Dst, size_t const SizeInBytes, size
 	     ^^^   ^^^^^^   ^^^^^^   ^^^^^^
 */
 
+#ifdef _WIN32
 encoding::is_utf8 encoding::is_valid_utf8(std::string_view const Str, bool const PartialContent)
 {
 	bool Ascii = true;
@@ -1531,11 +1537,13 @@ encoding::is_utf8 encoding::is_valid_utf8(std::string_view const Str, bool const
 
 	return is_utf8::no;
 }
+#endif
 
 #ifdef ENABLE_TESTS
 
 #include "testing.hpp"
 
+#ifdef _WIN32
 TEST_CASE("encoding.basic")
 {
 	static const struct
@@ -1885,6 +1893,8 @@ TEST_CASE("encoding.raw_eol")
 	}
 }
 
+#endif
+
 TEST_CASE("encoding.utf16.surrogate")
 {
 	static const struct
@@ -1911,6 +1921,7 @@ TEST_CASE("encoding.utf16.surrogate")
 	}
 }
 
+#ifdef _WIN32
 TEST_CASE("encoding.utf8.AccidentalSurrogate")
 {
 	const auto Bytes = "\xED\xAD\xB7\xD3"sv;
@@ -2022,6 +2033,8 @@ TEST_CASE("encoding.utf16.incomplete_chars")
 		}
 	}
 }
+
+#endif
 
 TEST_CASE("encoding.swap_bytes")
 {

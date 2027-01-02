@@ -146,6 +146,7 @@ READY_SRCS = \
 	dizlist.cpp \
 	dlgedit.cpp \
 	edit.cpp \
+	encoding.cpp \
 	eol.cpp \
 	FarDlgBuilder.cpp \
 	farversion.cpp \
@@ -233,6 +234,7 @@ TEST_SRCS = \
 	cvtname.cpp \
 	dirmix.cpp \
 	edit.cpp \
+	encoding.cpp \
 	filepanels.cpp \
 	keyboard.cpp \
 	pathmix.cpp \
@@ -252,7 +254,7 @@ TEST_SRCS += $(EXTRA_TEST_SRCS)
 # The tested units also need these, but their usual objects cannot be linked yet:
 # - The tests in *.no_tests.o need the units that are not ported, so here they are compiled without them.
 # - format.cpp adds the thousands separator from locale.cpp, so here it is the same fmt without that addition.
-TEST_DEPS = $(patsubst %,$(OBJDIR)%.no_tests.o,colormix datetime interf locale scrbuf) $(OBJDIR)fmt.o
+TEST_DEPS = $(patsubst %,$(OBJDIR)%.no_tests.o,char_width colormix datetime interf locale scrbuf) $(OBJDIR)fmt.o
 
 $(OBJDIR)%.no_tests.o: %.cpp
 	@echo "$< (without tests)"

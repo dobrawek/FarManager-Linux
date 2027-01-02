@@ -234,6 +234,7 @@ bool sanitise_pair(FAR_CHAR_INFO& First, FAR_CHAR_INFO& Second)
 // In POSIX:
 // - Errors are in errno, the logger is not ported yet.
 // - What is under _WIN32 only is not ported either. Any attempt to use it is a linker error.
+// - The scrollback is not accessible, so the window and the buffer are the same thing.
 
 #ifdef _WIN32
 bool get_console_screen_buffer_info(HANDLE ConsoleOutput, CONSOLE_SCREEN_BUFFER_INFO* ConsoleScreenBufferInfo)
@@ -313,6 +314,92 @@ static string sanitise_vt_string(string_view const Str)
 	string Result(Str);
 	std::ranges::transform(Result, Result.begin(), ReplaceControlCharacter);
 	return Result;
+}
+
+// What to show in the given number of cells. Whatever does not fit there would shift the rest of the line.
+static wchar_t visible_character(wchar_t const Char, size_t const Cells)
+{
+	const auto Result = ReplaceControlCharacter(Char);
+	return in_closed_range(1uz, os::terminal::character_width(Result), Cells)? Result : encoding::replace_char;
+}
+
+static void append_cells(string& Str, wchar_t const Char, size_t const Cells)
+{
+	const auto Visible = visible_character(Char, Cells);
+	Str += Visible;
+
+	if (os::terminal::character_width(Visible) < Cells)
+		Str += bad_char_replacement;
+}
+
+// Without the cursor position, which can be unknown
+static bool get_window_info(CONSOLE_SCREEN_BUFFER_INFO& Info)
+{
+	point Size;
+	if (!os::terminal::device::get_size(Size))
+		return false;
+
+	if (!in_closed_range(1, Size.x, std::numeric_limits<SHORT>::max()) || !in_closed_range(1, Size.y, std::numeric_limits<SHORT>::max()))
+	{
+		errno = ERANGE;
+		return false;
+	}
+
+	Info = {};
+	Info.dwSize = Info.dwMaximumWindowSize = { static_cast<SHORT>(Size.x), static_cast<SHORT>(Size.y) };
+	Info.srWindow = { 0, 0, static_cast<SHORT>(Size.x - 1), static_cast<SHORT>(Size.y - 1) };
+	return true;
+}
+
+bool get_console_screen_buffer_info(HANDLE const ConsoleOutput, CONSOLE_SCREEN_BUFFER_INFO* const ConsoleScreenBufferInfo)
+{
+	DWORD Mode;
+	point Position;
+
+	if (
+		!console.GetMode(ConsoleOutput, Mode) ||
+		!get_window_info(*ConsoleScreenBufferInfo) ||
+		!console.GetCursorPosition(Position)
+	)
+		return false;
+
+	ConsoleScreenBufferInfo->dwCursorPosition = { static_cast<SHORT>(Position.x), static_cast<SHORT>(Position.y) };
+	// wAttributes is not filled: the conversion to 16 colours needs the palette, which is not ported yet. Use GetTextAttributes.
+	return true;
+}
+
+// Leaves only the part that is both on the screen and in the buffer
+static bool clip_region(point& BufferCoord, rectangle& Region, matrix<FAR_CHAR_INFO> const& Buffer, point const ScreenSize)
+{
+	const auto clip = [](int& BufferStart, int& First, int& Last, size_t const BufferSize, int const Size)
+	{
+		// The coordinates can be anything, so int is not enough for the intermediate values
+		if (!std::in_range<int>(BufferSize))
+			return false;
+
+		const auto Skip = std::max({ int64_t{}, -int64_t{ First }, -int64_t{ BufferStart } });
+		const auto NewFirst = First + Skip;
+		const auto NewBufferStart = BufferStart + Skip;
+		const auto NewLast = std::min({ int64_t{ Last }, int64_t{ Size } - 1, NewFirst + static_cast<int64_t>(BufferSize) - NewBufferStart - 1 });
+
+		if (NewFirst > NewLast)
+			return false;
+
+		// Now 0 <= NewFirst <= NewLast < Size and 0 <= NewBufferStart < BufferSize
+		First = static_cast<int>(NewFirst);
+		Last = static_cast<int>(NewLast);
+		BufferStart = static_cast<int>(NewBufferStart);
+		return true;
+	};
+
+	if (
+		clip(BufferCoord.x, Region.left, Region.right, Buffer.width(), ScreenSize.x) &&
+		clip(BufferCoord.y, Region.top, Region.bottom, Buffer.height(), ScreenSize.y)
+	)
+		return true;
+
+	errno = EINVAL;
+	return false;
 }
 #endif
 
@@ -548,15 +635,19 @@ protected:
 			if (Str.empty())
 				return true;
 
-			const auto Descriptor = os::terminal::to_descriptor(m_Handle);
+			if (m_Redirected)
+				return os::terminal::write(os::terminal::to_descriptor(m_Handle), Str);
 
-			if (m_Redirected || !m_Colour || !::console.IsVtSupported())
-				return os::terminal::write(Descriptor, Str);
+			if (!m_Colour || !::console.IsVtSupported())
+				return ::console.write_text(m_Handle, Str);
+
+			// The default color can be different there
+			(void)::console.sync_screen();
 
 			string ColoredStr;
 			make_vt_attributes(*m_Colour, ColoredStr, colors::default_color());
 			append(ColoredStr, Str, sDefaultVtColorStr);
-			return os::terminal::write(Descriptor, ColoredStr);
+			return ::console.write_text(m_Handle, ColoredStr);
 		}
 
 		static void flush()
@@ -664,11 +755,22 @@ protected:
 		return ::console.GetMode(::console.GetOutputHandle(), Mode) && Mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING;
 	}
 
+	// For the sequences that do not write any text
+	static bool write_vt(string_view const Str)
+	{
+#ifdef _WIN32
+		return ::console.Write(Str);
+#else
+		// Unlike after console.Write, we still know what is on the screen
+		return os::terminal::write(STDOUT_FILENO, Str);
+#endif
+	}
+
 	static bool send_vt_command(string_view const Command)
 	{
 		// Happy path
 		if (IsVtEnabled())
-			return ::console.Write(Command);
+			return write_vt(Command);
 
 		// Legacy console
 		if (!::console.IsVtSupported())
@@ -676,7 +778,7 @@ protected:
 
 		// If VT is not enabled, we enable it temporarily
 		if ([[maybe_unused]] scoped_vt_output const VtOutput{})
-			return ::console.Write(Command);
+			return write_vt(Command);
 
 		return false;
 	}
@@ -820,10 +922,30 @@ protected:
 	}
 #endif
 
+#ifndef _WIN32
+	struct console::screen_state
+	{
+		int Id{};
+		point Size{};
+		// Empty: unknown
+		matrix<std::optional<FAR_CHAR_INFO>> Cells;
+		std::optional<point> Cursor;
+		// The size is the default one in Windows. Here it means "whatever the user has in the terminal".
+		static constexpr CONSOLE_CURSOR_INFO DefaultCursorInfo{ 25, TRUE };
+		CONSOLE_CURSOR_INFO CursorInfo{ DefaultCursorInfo };
+
+		void fill(std::optional<FAR_CHAR_INFO> const& Cell)
+		{
+			std::ranges::fill(Cells.vector(), Cell);
+		}
+	};
+#endif
+
 	console::console():
 		m_OriginalInputHandle(get_std_handle(std_handle::input)),
 #ifndef _WIN32
 		m_Terminal(std::make_unique<os::terminal::device>()),
+		m_Screen(std::make_unique<screen_state>()),
 #endif
 		m_StreamBuf(std::make_unique<consolebuf>(get_std_handle(std_handle::output))),
 		m_StreamBuffersOverrider(std::make_unique<stream_buffers_overrider>())
@@ -832,6 +954,91 @@ protected:
 
 #ifndef _WIN32
 	console::~console() = default;
+
+	bool console::sync_screen() const
+	{
+		auto& Screen = *m_Screen;
+
+		// If it fails, there is no size and nothing is known, so the next call will try again
+		const auto resize = [&](point const Size)
+		{
+			Screen.Size = {};
+			Screen.Cells = matrix<std::optional<FAR_CHAR_INFO>>{};
+
+			// The size comes from the outside and can be up to 65535x65535, i.e. hundreds of gigabytes.
+			// This is several times more than an 8K display with a tiny font.
+			if (int64_t{ Size.x } * Size.y > 4 * 1024 * 1024)
+			{
+				errno = ERANGE;
+				return false;
+			}
+
+			try
+			{
+				Screen.Cells.allocate(Size.y, Size.x);
+			}
+			catch (std::bad_alloc const&)
+			{
+				errno = ENOMEM;
+				return false;
+			}
+
+			Screen.Size = Size;
+			return true;
+		};
+
+		if (const auto Id = os::terminal::device::screen_id(); Id != Screen.Id)
+		{
+			// Both entering and leaving reset everything
+			Screen = {};
+			Screen.Id = Id;
+
+			sDefaultVtColor = colors::default_color();
+			*std::ranges::copy(CSI "m"sv, sDefaultVtColorStr).out = L'\0';
+
+			if (point Size; Id && os::terminal::device::get_size(Size) && resize(Size))
+			{
+				Screen.fill(FAR_CHAR_INFO{ L' ', {}, {}, colors::default_color() });
+				Screen.Cursor = point{};
+			}
+		}
+
+		if (!Screen.Id)
+		{
+			errno = ENXIO;
+			return false;
+		}
+
+		point Size;
+		if (!os::terminal::device::get_size(Size))
+			return false;
+
+		if (Size == Screen.Size)
+			return true;
+
+		// Every terminal crops or reflows the contents in its own way
+		const auto Cursor = std::exchange(Screen.Cursor, {});
+
+		if (!resize(Size))
+			return false;
+
+		if (Cursor && Size.x && Size.y)
+			(void)SetCursorRealPosition({ std::min(Cursor->x, Size.x - 1), std::min(Cursor->y, Size.y - 1) });
+
+		return true;
+	}
+
+	bool console::write_text(HANDLE const Output, string_view const Str) const
+	{
+		// It can wrap, scroll and contain anything, so we do not know what will be on the screen and where the cursor will be
+		if (sync_screen())
+		{
+			m_Screen->fill({});
+			m_Screen->Cursor.reset();
+		}
+
+		return os::terminal::write(os::terminal::to_descriptor(Output), Str);
+	}
 #endif
 
 #ifdef _WIN32
@@ -1053,16 +1260,23 @@ protected:
 		return true;
 	}
 
+#endif
+
 	bool console::GetWindowRect(rectangle& ConsoleWindow) const
 	{
 		CONSOLE_SCREEN_BUFFER_INFO ConsoleScreenBufferInfo;
+#ifdef _WIN32
 		if (!get_console_screen_buffer_info(GetOutputHandle(), &ConsoleScreenBufferInfo))
+#else
+		if (!get_window_info(ConsoleScreenBufferInfo))
+#endif
 			return false;
 
 		ConsoleWindow = ConsoleScreenBufferInfo.srWindow;
 		return true;
 	}
 
+#ifdef _WIN32
 	bool console::SetWindowRect(rectangle const& ConsoleWindow) const
 	{
 		const auto Rect = make_rect(ConsoleWindow);
@@ -1075,10 +1289,16 @@ protected:
 		return true;
 	}
 
+#endif
+
 	bool console::GetWorkingRect(rectangle& WorkingRect) const
 	{
 		CONSOLE_SCREEN_BUFFER_INFO csbi;
+#ifdef _WIN32
 		if (!get_console_screen_buffer_info(GetOutputHandle(), &csbi))
+#else
+		if (!get_window_info(csbi))
+#endif
 			return false;
 
 		WorkingRect.bottom = csbi.dwSize.Y - 1;
@@ -1088,6 +1308,7 @@ protected:
 		return true;
 	}
 
+#ifdef _WIN32
 	string console::GetPhysicalTitle() const
 	{
 		// Don't use GetConsoleTitle here, it's buggy.
@@ -1674,6 +1895,34 @@ protected:
 		return true;
 	}
 
+#else
+	bool console::ReadOutput(matrix<FAR_CHAR_INFO>& Buffer, point const BufferCoord, rectangle const& ReadRegionRelative) const
+	{
+		if (!sync_screen())
+			return false;
+
+		auto From = BufferCoord;
+		auto ReadRegion = ReadRegionRelative;
+		if (!clip_region(From, ReadRegion, Buffer, m_Screen->Size))
+			return false;
+
+		auto IsKnown = true;
+		for_submatrix(m_Screen->Cells, ReadRegion, [&](std::optional<FAR_CHAR_INFO> const& Cell){ IsKnown = IsKnown && Cell; });
+
+		// It was written by someone else or as a plain text
+		if (!IsKnown)
+		{
+			errno = ENODATA;
+			return false;
+		}
+
+		for_submatrix(m_Screen->Cells, ReadRegion, [&](std::optional<FAR_CHAR_INFO> const& Cell, point const Point)
+		{
+			Buffer[From.y + Point.y, From.x + Point.x] = *Cell;
+		});
+
+		return true;
+	}
 #endif
 
 	static constexpr uint8_t vt_color_index(uint8_t const Index)
@@ -1887,7 +2136,6 @@ protected:
 		Str += L'm';
 	}
 
-#ifdef _WIN32
 	static bool is_same_color(FarColor const& a, FarColor const& b)
 	{
 		// FCF_RAWATTR_MASK contains non-VT stuff we don't care about.
@@ -1978,6 +2226,10 @@ protected:
 				LastColor = Cell.Attributes;
 			}
 
+#ifndef _WIN32
+			// One wchar_t is always enough for any character, but it can have any width, e.g. in a file name
+			append_cells(Str, Cell.Char, LeadingChar && Cell.Char != encoding::replace_char? 2 : 1);
+#else
 			if (CharWidthEnabled && Cell.Char == encoding::replace_char && Cell.Reserved1 > std::numeric_limits<wchar_t>::max())
 			{
 				const auto Pair = encoding::utf16::to_surrogate(Cell.Reserved1);
@@ -1990,11 +2242,68 @@ protected:
 			{
 				Str += ReplaceControlCharacter(Cell.Char);
 			}
+#endif
 		}
 	}
 
 	class console::implementation
 	{
+#ifndef _WIN32
+		// The same rules as in make_vt_sequence, which has already sanitised the cells
+		static void remember_output(matrix<FAR_CHAR_INFO> const& Buffer, rectangle const& SubRect, rectangle const& WriteRegion)
+		{
+			auto& Cells = ::console.m_Screen->Cells;
+			const auto CharWidthEnabled = char_width::is_enabled();
+
+			for (const auto Row: std::views::iota(0, SubRect.height()))
+			{
+				const auto From = Buffer[SubRect.top + Row].subspan(SubRect.left, SubRect.width());
+				const auto To = Cells[WriteRegion.top + Row];
+
+				for (size_t i = 0; i != From.size(); ++i)
+				{
+					const auto IsPair =
+						CharWidthEnabled &&
+						i + 1 != From.size() &&
+						From[i].Attributes.Flags & COMMON_LVB_LEADING_BYTE &&
+						From[i + 1].Attributes.Flags & COMMON_LVB_TRAILING_BYTE &&
+						From[i].Char == From[i + 1].Char;
+
+					const auto put = [&](FAR_CHAR_INFO const& Cell, wchar_t const Char, FARCOLORFLAGS const PairFlag)
+					{
+						FAR_CHAR_INFO Result{ Char, {}, {}, Cell.Attributes };
+						// The transparency and the origin are for the code that draws, on the screen there are only real colors
+						flags::clear(Result.Attributes.Flags, COMMON_LVB_LEADING_BYTE | COMMON_LVB_TRAILING_BYTE | FCF_FOREIGN);
+						flags::set(Result.Attributes.Flags, PairFlag);
+						colors::make_opaque(Result.Attributes.ForegroundColor);
+						colors::make_opaque(Result.Attributes.BackgroundColor);
+						To[WriteRegion.left + i] = Result;
+					};
+
+					if (!IsPair)
+					{
+						put(From[i], visible_character(From[i].Char, 1), 0);
+						continue;
+					}
+
+					const auto Char = visible_character(From[i].Char, 2);
+					put(From[i], Char, COMMON_LVB_LEADING_BYTE);
+					++i;
+					put(From[i], Char, COMMON_LVB_TRAILING_BYTE);
+				}
+
+				// If a half of a wide character has been overwritten, the terminal erases the other one
+				const auto sanitise_border = [&](int const Left)
+				{
+					if (Left >= 0 && Left + 1 < ::console.m_Screen->Size.x && To[Left] && To[Left + 1])
+						sanitise_pair(*To[Left], *To[Left + 1]);
+				};
+
+				sanitise_border(WriteRegion.left - 1);
+				sanitise_border(WriteRegion.right);
+			}
+		}
+#else
 		class foreign_blocks_list
 		{
 		public:
@@ -2051,6 +2360,7 @@ protected:
 			std::vector<rectangle> m_ForeignBlocks;
 			std::optional<rectangle> m_ForeignBlock;
 		};
+#endif
 
 	public:
 		static bool WriteOutputVT(matrix<FAR_CHAR_INFO>& Buffer, point const BufferCoord, rectangle const& WriteRegion)
@@ -2063,15 +2373,29 @@ protected:
 				BufferCoord.y + WriteRegion.height() - 1
 			};
 
+			CONSOLE_SCREEN_BUFFER_INFO csbi;
+			point SavedCursorPosition;
+#ifdef _WIN32
 			const auto Out = ::console.GetOutputHandle();
 
-			CONSOLE_SCREEN_BUFFER_INFO csbi;
 			if (!get_console_screen_buffer_info(Out, &csbi))
 				return false;
 
-			point SavedCursorPosition;
 			if (!::console.GetCursorRealPosition(SavedCursorPosition))
 				return false;
+#else
+			// The region corresponds to these. Anything below can change them.
+			auto& Screen = *::console.m_Screen;
+			const auto ScreenId = Screen.Id;
+			const auto ScreenSize = Screen.Size;
+
+			if (!get_window_info(csbi))
+				return false;
+
+			// The terminal did not answer. The screen is more important.
+			if (!::console.GetCursorRealPosition(SavedCursorPosition))
+				SavedCursorPosition = { 0, csbi.dwSize.Y - 1 };
+#endif
 
 			// Ideally this should be filtered out earlier
 			if (WriteRegion.left > csbi.dwSize.X - 1 || WriteRegion.top > csbi.dwSize.Y - 1)
@@ -2093,9 +2417,11 @@ protected:
 				::console.SetCursorRealPosition({ 0, csbi.dwSize.Y - 1 });
 				// Restore cursor position within the viewport
 				::console.SetCursorRealPosition(SavedCursorPosition);
+#ifdef _WIN32
 				// Restore buffer relative position
 				if (csbi.srWindow.Left || csbi.srWindow.Bottom != csbi.dwSize.Y - 1)
 					::console.SetWindowRect(csbi.srWindow);
+#endif
 			};
 
 			string Str;
@@ -2135,11 +2461,18 @@ protected:
 				// Words cannot describe how much I despise VT.
 
 				Str =
+#ifndef _WIN32
+					// The terminal can become smaller at any moment, even before it gets this.
+					// Whatever does not fit must be lost rather than wrapped, otherwise the last line scrolls the screen.
+					CSI "?7l"
+#endif
 					CSI "m"         // Reset colors
 					ESC "#5"        // Anyone can screw up line dimensions at any time
 					ANSISYSSC ""sv; // Save cursor position
 
+#ifdef _WIN32
 				foreign_blocks_list ForeignBlocksList;
+#endif
 
 				for (const auto i: std::views::iota(SubRect.top + SubrectOffset, std::min(SubRect.top + SubrectOffset + ViewportSize.y, SubRect.bottom + 1)))
 				{
@@ -2162,6 +2495,7 @@ protected:
 					const auto BlockRow = Buffer[i].subspan(SubRect.left, SubRect.width());
 					make_vt_sequence(BlockRow, Str, LastColor);
 
+#ifdef _WIN32 // For the same reason as above there must be nothing that can scroll. The alternate screen is usually not reflowed anyway.
 					if (SubRect.right == ScrX && i != ScrY)
 					{
 						// Explicitly ending rows with \n should (hopefully) give a hint to the host
@@ -2175,19 +2509,44 @@ protected:
 					{
 						ForeignBlocksList.queue(Cell, { static_cast<int>(&Cell - BlockRow.data()), i - (SubRect.top + SubrectOffset) }, SubRect);
 					}
+#endif
 				}
 
-				if (!::console.Write(Str))
-					return false;
+#ifndef _WIN32
+				Str += CSI L"?7h"sv;
 
+				// It will be set on exit
+				Screen.Cursor.reset();
+#endif
+
+				if (!write_vt(Str))
+				{
+#ifndef _WIN32
+					Screen.fill({});
+#endif
+					return false;
+				}
+
+#ifdef _WIN32
 				ForeignBlocksList.unstash();
+#endif
 
 				Str.clear();
 			}
 
-			return ::console.Write(sDefaultVtColorStr);
+#ifndef _WIN32
+			// If the terminal has been resized or we have been stopped in the process, nobody knows what is there now.
+			// It is not an error: the corresponding event is already in the queue, so everything will be redrawn.
+			if (::console.sync_screen() && Screen.Id == ScreenId && Screen.Size == ScreenSize)
+				remember_output(Buffer, SubRect, WriteRegion);
+			else
+				Screen.fill({});
+#endif
+
+			return write_vt(sDefaultVtColorStr);
 		}
 
+#ifdef _WIN32
 		class cursor_suppressor: hide_cursor
 		{
 		public:
@@ -2328,19 +2687,27 @@ protected:
 			return true;
 		}
 
+#endif
 		static bool SetTextAttributesVT(const FarColor& Attributes)
 		{
+#ifdef _WIN32
 			string Str;
 			make_vt_attributes(Attributes, Str, {});
+#else
+			// Including the styles that are not there anymore
+			string Str = CSI L"m"s;
+			make_vt_attributes(Attributes, Str, colors::default_color());
+#endif
 
 			// Make sure it sticks like in NT mode
 			sDefaultVtColor = Attributes;
 			assert(Str.size() < std::size(sDefaultVtColorStr));
 			*std::ranges::copy(Str, sDefaultVtColorStr).out = L'\0';
 
-			return ::console.Write(Str);
+			return write_vt(Str);
 		}
 
+#ifdef _WIN32
 		static bool SetTextAttributesNT(const FarColor& Attributes)
 		{
 			if (!SetConsoleTextAttribute(::console.GetOutputHandle(), colors::FarColorToConsoleColor(Attributes)))
@@ -2562,11 +2929,25 @@ protected:
 
 			return true;
 		}
-
+#endif
 	};
 
 	bool console::WriteOutput(matrix<FAR_CHAR_INFO>& Buffer, point BufferCoord, const rectangle& WriteRegionRelative) const
 	{
+#ifndef _WIN32
+		if (!IsVtActive())
+		{
+			errno = ENOTSUP;
+			return false;
+		}
+
+		if (!sync_screen())
+			return false;
+
+		// Terminals do not do that: anything beyond the edge goes to the last row or column
+		auto WriteRegion = WriteRegionRelative;
+		return clip_region(BufferCoord, WriteRegion, Buffer, m_Screen->Size) && implementation::WriteOutputVT(Buffer, BufferCoord, WriteRegion);
+#else
 		if (IsVtActive())
 		{
 			const int Delta = sWindowMode? GetDelta() : 0;
@@ -2589,10 +2970,15 @@ protected:
 		WriteRegion.bottom += Delta;
 
 		return implementation::WriteOutputNT(Buffer, BufferCoord, WriteRegion);
+#endif
 	}
 
 	static bool is_synchronized_output_supported()
 	{
+#ifndef _WIN32
+		// Terminals ignore unknown modes, no need to ask
+		return true;
+#else
 		static const auto Result = []
 		{
 			const auto Response = decrqm(L"2026"sv);
@@ -2615,6 +3001,7 @@ protected:
 		}();
 
 		return Result;
+#endif
 	}
 
 	static void begin_synchronized_update()
@@ -2644,8 +3031,6 @@ protected:
 		return true;
 	}
 
-#endif
-
 	bool console::Read(std::span<wchar_t> const Buffer, size_t& Size) const
 	{
 #ifndef _WIN32
@@ -2666,7 +3051,7 @@ protected:
 	bool console::Write(const string_view Str) const
 	{
 #ifndef _WIN32
-		return os::terminal::write(STDOUT_FILENO, Str);
+		return write_text(GetOutputHandle(), Str);
 #else
 		DWORD NumberOfCharsWritten;
 		if (!WriteConsole(GetOutputHandle(), Str.data(), static_cast<DWORD>(Str.size()), &NumberOfCharsWritten, {}))
@@ -2690,9 +3075,21 @@ protected:
 		return true;
 	}
 
-#ifdef _WIN32
 	bool console::GetTextAttributes(FarColor& Attributes) const
 	{
+#ifndef _WIN32
+		if (!IsVtActive())
+		{
+			errno = ENOTSUP;
+			return false;
+		}
+
+		(void)sync_screen();
+
+		// Real colors, same as in Windows
+		Attributes = colors::resolve_defaults(sDefaultVtColor);
+		return true;
+#else
 		if (const auto GetTextAttributesExternal = get_external(&external_console::ModuleImports::pGetTextAttributes))
 			return GetTextAttributesExternal(&Attributes) != FALSE;
 
@@ -2702,18 +3099,42 @@ protected:
 
 		Attributes = colors::NtColorToFarColor(ConsoleScreenBufferInfo.wAttributes);
 		return true;
+#endif
 	}
 
 	bool console::SetTextAttributes(const FarColor& Attributes) const
 	{
+#ifndef _WIN32
+		if (!IsVtActive())
+		{
+			errno = ENOTSUP;
+			return false;
+		}
+
+		(void)sync_screen();
+		return implementation::SetTextAttributesVT(Attributes);
+#else
 		if (const auto SetTextAttributesExternal = get_external(&external_console::ModuleImports::pSetTextAttributes))
 			return SetTextAttributesExternal(&Attributes) != FALSE;
 
 		return (IsVtActive()? implementation::SetTextAttributesVT : implementation::SetTextAttributesNT)(Attributes);
+#endif
 	}
 
 	bool console::GetCursorInfo(CONSOLE_CURSOR_INFO& ConsoleCursorInfo) const
 	{
+#ifndef _WIN32
+		if (!IsVtActive())
+		{
+			errno = ENOTSUP;
+			return false;
+		}
+
+		// Nobody changes it outside of our screen, so there it is the default one
+		(void)sync_screen();
+		ConsoleCursorInfo = m_Screen->CursorInfo;
+		return true;
+#else
 		if (!GetConsoleCursorInfo(GetOutputHandle(), &ConsoleCursorInfo))
 		{
 			LOGERROR(L"GetConsoleCursorInfo(): {}"sv, os::last_error());
@@ -2721,10 +3142,52 @@ protected:
 		}
 
 		return true;
+#endif
 	}
 
 	bool console::SetCursorInfo(const CONSOLE_CURSOR_INFO& ConsoleCursorInfo) const
 	{
+#ifndef _WIN32
+		if (!in_closed_range(1u, ConsoleCursorInfo.dwSize, 100u))
+		{
+			errno = EINVAL;
+			return false;
+		}
+
+		CONSOLE_CURSOR_INFO Current;
+		if (!GetCursorInfo(Current))
+			return false;
+
+		const auto
+			IsSizeChanged = ConsoleCursorInfo.dwSize != Current.dwSize,
+			IsVisibilityChanged = !ConsoleCursorInfo.bVisible != !Current.bVisible;
+
+		if (!IsSizeChanged && !IsVisibilityChanged)
+			return true;
+
+		if (!sync_screen())
+			return false;
+
+		string Str;
+
+		if (IsSizeChanged && os::terminal::device::is_cursor_shape_supported())
+		{
+			// There are only two shapes that make sense: the underline and the block
+			Str +=
+				ConsoleCursorInfo.dwSize == screen_state::DefaultCursorInfo.dwSize? CSI L"0 q"sv :
+				ConsoleCursorInfo.dwSize <= 50? CSI L"3 q"sv :
+				CSI L"1 q"sv;
+		}
+
+		if (IsVisibilityChanged)
+			Str += ConsoleCursorInfo.bVisible? CSI L"?25h"sv : CSI L"?25l"sv;
+
+		if (!write_vt(Str))
+			return false;
+
+		m_Screen->CursorInfo = ConsoleCursorInfo;
+		return true;
+#else
 		if (!SetConsoleCursorInfo(GetOutputHandle(), &ConsoleCursorInfo))
 		{
 			LOGERROR(L"SetConsoleCursorInfo(): {}"sv, os::last_error());
@@ -2732,6 +3195,7 @@ protected:
 		}
 
 		return true;
+#endif
 	}
 
 	bool console::GetCursorPosition(point& Position) const
@@ -2757,8 +3221,6 @@ protected:
 		}
 		return SetCursorRealPosition(Position);
 	}
-
-#endif
 
 	bool console::FlushInputBuffer() const
 	{
@@ -3052,15 +3514,23 @@ protected:
 		}
 		return true;
 	}
+#endif
 
 	bool console::Clear(const FarColor& Color) const
 	{
+#ifdef _WIN32
 		ClearExtraRegions(Color, CR_BOTH);
+#endif
 
 		point ViewportSize;
 		if (!GetSize(ViewportSize, false))
 			return false;
 
+#ifndef _WIN32
+		matrix<FAR_CHAR_INFO> Buffer(ViewportSize.y, ViewportSize.x);
+		std::ranges::fill(Buffer.vector(), FAR_CHAR_INFO{ L' ', {}, {}, Color });
+		return WriteOutput(Buffer, { 0, 0, ViewportSize.x - 1, ViewportSize.y - 1 });
+#else
 		const auto ConColor = colors::FarColorToConsoleColor(Color);
 		const DWORD Size = ViewportSize.x * ViewportSize.y;
 
@@ -3070,8 +3540,10 @@ protected:
 		FillConsoleOutputAttribute(GetOutputHandle(), ConColor, Size, Coord, &CharsWritten);
 
 		return true;
+#endif
 	}
 
+#ifdef _WIN32
 	bool console::ScrollWindow(int Lines, int Columns) const
 	{
 		bool process = false;
@@ -3194,16 +3666,19 @@ protected:
 #endif
 	}
 
-#ifdef _WIN32
 	short console::GetDelta() const
 	{
+#ifndef _WIN32
+		// See IsViewportShifted
+		return 0;
+#else
 		CONSOLE_SCREEN_BUFFER_INFO csbi;
 		if (!get_console_screen_buffer_info(GetOutputHandle(), &csbi))
 			return 0;
 
 		return ::GetDelta(csbi);
-	}
 #endif
+	}
 
 	bool console::input_queue_inspector::search(function_ref<bool(INPUT_RECORD const&)> Predicate)
 	{
@@ -3296,8 +3771,14 @@ protected:
 		return true;
 	}
 
+#endif
+
 	bool console::IsViewportVisible() const
 	{
+#ifndef _WIN32
+		// See IsViewportShifted
+		return true;
+#else
 		CONSOLE_SCREEN_BUFFER_INFO csbi;
 		if (!get_console_screen_buffer_info(GetOutputHandle(), &csbi))
 			return false;
@@ -3306,8 +3787,8 @@ protected:
 		const auto Width = csbi.srWindow.Right - csbi.srWindow.Left + 1;
 
 		return csbi.srWindow.Bottom >= csbi.dwSize.Y - Height && csbi.srWindow.Left < Width;
-	}
 #endif
+	}
 
 	bool console::IsViewportShifted() const
 	{
@@ -3327,9 +3808,12 @@ protected:
 #endif
 	}
 
-#ifdef _WIN32
 	bool console::IsPositionVisible(point const Position) const
 	{
+#ifndef _WIN32
+		rectangle Window;
+		return GetWindowRect(Window) && Window.contains(Position);
+#else
 		CONSOLE_SCREEN_BUFFER_INFO csbi;
 		if (!get_console_screen_buffer_info(GetOutputHandle(), &csbi))
 			return false;
@@ -3339,25 +3823,52 @@ protected:
 
 		const auto RealY = Position.y + (sWindowMode? ::GetDelta(csbi) : 0);
 		return in_closed_range(csbi.srWindow.Top, RealY, csbi.srWindow.Bottom);
+#endif
 	}
 
 	bool console::IsScrollbackPresent() const
 	{
 		return GetDelta() != 0;
 	}
-#endif
 
 	bool console::IsVtActive() const
 	{
+#ifdef _WIN32
 		return sEnableVirtualTerminal && IsVtEnabled();
+#else
+		// There is no other way to draw, so this is not a matter of settings
+		return IsVtEnabled();
+#endif
 	}
 
-#ifdef _WIN32
 	bool console::ExternalRendererLoaded() const
 	{
+#ifdef _WIN32
 		return get_external(&external_console::ModuleImports::pWriteOutput) != nullptr;
+#else
+		// It is a Windows DLL
+		return false;
+#endif
 	}
 
+#ifndef _WIN32
+	// Windows measures it on a hidden screen. Here there is only the visible one.
+	size_t console::GetWidthPreciseExpensive(string_view const Str)
+	{
+		return std::ranges::fold_left(Str, 0uz, [](size_t const Width, wchar_t const Char){ return Width + os::terminal::character_width(Char); });
+	}
+
+	size_t console::GetWidthPreciseExpensive(char32_t const Codepoint)
+	{
+		// Something will be there anyway, see visible_character
+		return std::max(os::terminal::character_width(static_cast<wchar_t>(Codepoint)), 1uz);
+	}
+
+	void console::ClearWideCache()
+	{
+		// There is no screen to forget, see above
+	}
+#else
 	size_t console::GetWidthPreciseExpensive(string_view const Str)
 	{
 		// It ain't stupid if it works
@@ -3523,6 +4034,12 @@ protected:
 	}
 
 #undef SERVICE_PAGE_NUMBER
+#else
+	void console::stash_output() const
+	{
+		// In Windows this is a way to get back what ReadOutput cannot return: the colors outside of the 16-color palette.
+		// Here ReadOutput returns everything as is, so nothing is lost.
+	}
 #endif
 
 	void console::start_prompt() const
@@ -3622,18 +4139,53 @@ protected:
 		}
 	}
 
+#endif
+
 	bool console::GetCursorRealPosition(point& Position) const
 	{
+#ifndef _WIN32
+		if (!sync_screen())
+			return false;
+
+		if (!m_Screen->Cursor)
+		{
+			point Actual;
+			if (!m_Terminal->query_cursor(Actual))
+				return false;
+
+			m_Screen->Cursor = Actual;
+		}
+
+		Position = *m_Screen->Cursor;
+		return true;
+#else
 		CONSOLE_SCREEN_BUFFER_INFO ConsoleScreenBufferInfo;
 		if (!get_console_screen_buffer_info(GetOutputHandle(), &ConsoleScreenBufferInfo))
 			return false;
 
 		Position = ConsoleScreenBufferInfo.dwCursorPosition;
 		return true;
+#endif
 	}
 
 	bool console::SetCursorRealPosition(point const Position) const
 	{
+#ifndef _WIN32
+		if (!sync_screen())
+			return false;
+
+		if (!rectangle{ 0, 0, m_Screen->Size.x - 1, m_Screen->Size.y - 1 }.contains(Position))
+		{
+			errno = EINVAL;
+			return false;
+		}
+
+		if (!write_vt(far::format(CSI L"{};{}H"sv, Position.y + 1, Position.x + 1)))
+			return false;
+
+		m_Screen->Cursor = Position;
+		return true;
+#else
 		if (!SetConsoleCursorPosition(GetOutputHandle(), make_coord(Position)))
 		{
 			LOGERROR(L"SetConsoleCursorPosition(): {}"sv, os::last_error());
@@ -3641,8 +4193,8 @@ protected:
 		}
 
 		return true;
-	}
 #endif
+	}
 }
 
 NIFTY_DEFINE(console_detail::console, console);
@@ -3746,7 +4298,6 @@ TEST_CASE("console.vt_style")
 	REQUIRE(AllOff == Off);
 }
 
-#ifdef _WIN32 // The screen output is not ported yet: it needs char_width, which needs the logger and the cursor position
 TEST_CASE("console.vt_sequence")
 {
 	FAR_CHAR_INFO const def{ L' ', {}, {}, colors::default_color() };
@@ -3867,6 +4418,5 @@ TEST_CASE("console.vt_sequence")
 #undef VTSTR
 #undef SGR
 }
-#endif
 
 #endif

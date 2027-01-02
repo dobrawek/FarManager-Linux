@@ -39,7 +39,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // Internal:
 #include "console.hpp"
 #include "locale.hpp"
+#ifdef _WIN32
 #include "log.hpp"
+#endif
 
 // Platform:
 
@@ -150,7 +152,11 @@ namespace
 #endif
 
 		// FW works in VT (Win10+) and in classic grid mode with CJK locales (LVB)
+#ifdef _WIN32
 		return console.IsVtSupported() || locale.is_cjk();
+#else
+		return console.IsVtSupported();
+#endif
 	}
 
 	[[nodiscard]]
@@ -235,6 +241,7 @@ namespace char_width
 		return Result > 1;
 	}
 
+#ifdef _WIN32 // The VT queries and the logger are not ported yet
 	bool is_grapheme_clusters_on()
 	{
 		static const auto Result = []
@@ -252,4 +259,5 @@ namespace char_width
 
 		return Result;
 	}
+#endif
 }

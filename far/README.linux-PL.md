@@ -65,7 +65,7 @@ Katalogi (`dirmix`) w Linuksie:
 - Nieprzeniesione: `drivemix`. `drives_set` mieści tylko litery A - Z, a pusty zbiór po cichu wyłączyłby menu dysków i wyszukiwanie na wszystkich dyskach. Punkty montowania Linuksa wymagają innego typu tam i w kodzie, który z niego korzysta.
 
 Terminal (`console`, `platform.terminal`) w Linuksie:
-- Działają wejście, tryby, rozmiar, tytuł i integracja z powłoką oryginalnej klasy `console`. Wyświetlanie na ekranie i wszystko, co z niego korzysta, jeszcze nie działa, patrz niżej.
+- Działają wejście, wyświetlanie na ekranie, kursor, kolory, tryby, rozmiar, tytuł i integracja z powłoką oryginalnej klasy `console`. To, co nie działa, jest wymienione niżej.
 - Terminal to standardowe wejście i wyjście. Nic się nie zmienia, dopóki nie zostanie ustawiony tryb, tak samo jak w Windows:
 
   ```cpp
@@ -83,12 +83,19 @@ Terminal (`console`, `platform.terminal`) w Linuksie:
 - `PeekOneInput` i `GetNumberOfInputEvents` nigdy nie czekają, `ReadOneInput` czeka. Błędy są w `errno`, zamknięty terminal to `EIO`, a nieobsługiwane tryby to `ENOTSUP`.
 - Esc jest zgłaszany po 100 ms bez kolejnych bajtów: do tego czasu może to być Alt+klawisz lub początek sekwencji. Niedokończone sekwencje są odrzucane po 1 sekundzie.
 - Przy wejściu włączane są: zgłaszanie fokusu, mysz SGR, `modifyOtherKeys` z xterma i protokół klawiatury kitty. Ctrl+Enter wymaga jednego z dwóch ostatnich. Osobne zdarzenia naciśnięcia i zwolnienia, także samych Ctrl, Alt i Shift, wymagają protokołu kitty. Bez niego zwolnienie następuje od razu po naciśnięciu.
-- kitty przechowuje tryb klawiatury osobno dla ekranu alternatywnego, więc należy przełączyć się na niego przed wejściem.
-- `TERM=dumb`: żadnych sekwencji, tylko klawisze. `TERM=linux`: bez protokołów klawiatury.
+- Wejście przełącza też na ekran alternatywny i go czyści, a wyjście wraca na główny z domyślnymi kolorami i widocznym kursorem. Polecenia powłoki działają więc na ekranie głównym, a ich wyników nie widać pod panelami.
+- `WriteOutput` używa oryginalnego `make_vt_sequence`. Obszar jest przycinany do ekranu i bufora, a jeśli nic nie zostaje, jest to `EINVAL`. Podczas rysowania zawijanie wierszy jest wyłączone, więc nic nie może przewinąć ekranu, nawet gdy okno właśnie się zmniejszyło. Poza naszym trybem jest to `ENXIO`.
+- Znaki sterujące w komórkach są zastępowane tymi samymi symbolami co w Windows. Wszystko, co `wcwidth` uznaje za niedrukowalne lub o zerowej szerokości (znaki łączące, bidi, niepoprawne bajty nazw plików), jest pokazywane jako U+FFFD, podobnie jak szerokie znaki przy wyłączonym `char_width`. Szerokości pochodzą z glibc, terminal może mieć inne.
+- Terminale nie mówią, co jest na ekranie, więc `ReadOutput` zwraca to, co umieściło tam `WriteOutput`. Po zmianie rozmiaru, wstrzymaniu lub `console.Write` zawartość jest nieznana: `ENODATA`, dopóki nie zostanie narysowana ponownie.
+- Po `console.Write` pozycja kursora jest pobierana z terminala. Brak odpowiedzi przez 1 sekundę to `ETIMEDOUT` i do następnego wejścia nie ma kolejnych zapytań. Klawisze naciśnięte w tym czasie nie giną.
+- Rozmiar kursora to kształt: 25 to domyślny kształt terminala, do 50 - podkreślenie, powyżej - blok.
+- Po `SIGCONT` pojawia się `WINDOW_BUFFER_SIZE_EVENT`, nawet jeśli rozmiar się nie zmienił (wtedy 0x0): wszystko trzeba narysować od nowa.
+- `TERM=dumb`: żadnych sekwencji, tylko klawisze, rysowanie to `ENOTSUP`. `TERM=linux`: bez protokołów klawiatury i kształtów kursora.
 - Terminale nie udostępniają układu klawiatury: kody klawiszy pochodzą z układu US, a znaki spoza niego, np. Alt+ą, mają kod 0 i właściwy `UnicodeChar`. Kombinacje z Win są ignorowane.
 - Znaki sterujące w tytułach są zastępowane, a katalogi (`OSC 7`) kodowane procentowo, więc nie da się w nich przemycić sekwencji.
-- Testy używają prawdziwych pseudoterminali, ale nie prawdziwych emulatorów terminala.
-- Nieprzeniesione, błędy linkera: ekran i jego zawartość, kursor, kolory i paleta, zmiana rozmiaru okna, przewijanie, aliasy, strony kodowe, układy klawiatury, `SetControlHandler`, wykrywanie szerokości znaków. Z tego samego powodu test `console.vt_sequence` działa tylko w Windows.
+- Testy używają prawdziwych pseudoterminali, ale nie prawdziwych emulatorów terminala: wyjście sprawdza minimalny emulator w `platform.terminal.cpp`. Działają też oryginalne testy `console.vt_*`. `ScreenBuf` jest testowany bez `Flush`, który wymaga makr i menedżera okien i nie da się go jeszcze zlinkować.
+- Nieprzeniesione, błędy linkera: paleta, zmiana rozmiaru okna, przewijanie, `unstash_output`, aliasy, strony kodowe, układy klawiatury, `SetControlHandler`, wykrywanie klastrów grafemów. `wAttributes` w `get_console_screen_buffer_info` ma zawsze wartość 0, bo wymaga palety: należy używać `GetTextAttributes`.
+- `encoding`: przeniesione są tylko surogaty i `swap_bytes`, reszta to błąd linkera.
 
 Klawiatura (`keyboard`) w Linuksie:
 - Obliczanie i konwersja klawiszy są oryginalne: `InputRecordToKey`, `KeyToInputRecord`, `TranslateKeyToVK`, `FarKeyToInputRecord`, `KeyNameToKey`, `KeyToText`, `KeyToKeyLayout`.
@@ -106,7 +113,7 @@ Tekst, czas i oczekiwanie w Linuksie:
 - Nieprzeniesione, błędy linkera: wątki, muteksy, timery, `wait_all`, sortowanie językowe i niezmienne (invariant), wyszukiwanie rozmyte, locale użytkownika. Nazwane zdarzenia kończą się błędem `ENOTSUP`.
 
 Interfejs użytkownika i ustawienia w Linuksie:
-- Dialogi, menu, pola edycji, filtry, kolorowanie plików, historia, makra, menedżer wtyczek i bazy danych kompilują się, ale wyświetlanie na ekranie i większość `interf` nie są jeszcze przeniesione, więc niczego z tego nie da się uruchomić.
+- Dialogi, menu, pola edycji, filtry, kolorowanie plików, historia, makra, menedżer wtyczek i bazy danych kompilują się, ale większość `interf` i potrzebnych im plików nie jest jeszcze przeniesiona, więc niczego z tego nie da się uruchomić.
 - Testy obejmują pola edycji, `use_forward_slashes`, `open_stream`, `copy_file` i rezerwowanie skrótów w menu. `configdb`, `fnparse`, `hilight`, `map_file`, `plugins` i `sqlitedb` są tylko kompilowane: ich testów nie da się zlinkować, dopóki nie zostaną przeniesione `log` i inne.
 - Czas podwójnego kliknięcia to 500 ms, czyli wartość domyślna w Windows: terminale go nie udostępniają.
 - Kody klawiszy mają tylko 16 bitów na znak, więc znaki powyżej U+FFFF nie mogą być jeszcze klawiszami. W ustawieniach kolorowania plików są zapisywane w `Mark`, a dawne `MarkChar` ma wartość 0.

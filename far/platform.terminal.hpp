@@ -82,6 +82,11 @@ namespace os::terminal
 	// Control sequences are written as is. Whatever cannot be represented in UTF-8 is replaced with U+FFFD.
 	bool write(int Descriptor, string_view Str);
 
+	// How many cells the character takes: 1 or 2. 0 if it is not visible on its own: control, combining, formatting etc.
+	// This is what glibc thinks. Terminals can have a different opinion, especially on new emojis.
+	[[nodiscard]]
+	size_t character_width(wchar_t Char);
+
 	// file://host/path with everything unsafe percent-encoded. Empty if the path is not absolute.
 	[[nodiscard]]
 	string file_uri(string_view Path);
@@ -107,6 +112,11 @@ namespace os::terminal
 
 		// Forget everything except the records
 		void reset();
+
+		// The position of the cursor, CSI <row> ; <column> R. Recognized only if expected.
+		void expect_cursor_report();
+		[[nodiscard]]
+		std::optional<point> take_cursor_report();
 
 		std::deque<INPUT_RECORD> Records;
 
@@ -136,6 +146,8 @@ namespace os::terminal
 		clock::time_point m_Now;
 		bool m_DiscardCsi{};
 		bool m_ReleasesReported{};
+		bool m_CursorReportExpected{};
+		std::optional<point> m_CursorReport;
 		char m_EraseCharacter{ '\x7F' };
 
 		bool m_LeftCtrl{}, m_RightCtrl{}, m_LeftAlt{}, m_RightAlt{};
@@ -167,6 +179,7 @@ namespace os::terminal
 		[[nodiscard]]
 		bool get_input_mode(DWORD& Mode) const;
 		// Without ENABLE_LINE_INPUT it is the raw mode: keys, mouse and focus changes are reported as they happen.
+		// It also switches to the alternate screen, so whatever was in the terminal before us stays there.
 		// With the mode that was there initially everything is restored exactly as it was.
 		bool set_input_mode(DWORD Mode);
 
@@ -176,6 +189,18 @@ namespace os::terminal
 
 		[[nodiscard]]
 		static bool get_size(point& Size);
+
+		// A new one each time the alternate screen is entered or reset. Initially it is empty and the cursor is at the top left.
+		// 0: we are not there, so nothing is known about the screen.
+		[[nodiscard]]
+		static int screen_id();
+
+		[[nodiscard]]
+		static bool is_cursor_shape_supported();
+
+		// Asks the terminal. The input that comes before the answer is not lost.
+		[[nodiscard]]
+		bool query_cursor(point& Position);
 
 		// Never blocks
 		[[nodiscard]]
@@ -212,6 +237,7 @@ namespace os::terminal
 		void queue_size_event();
 		void leave();
 
+		std::mutex m_QueryLock;
 		std::mutex m_Lock;
 		input_decoder m_Decoder;
 		DWORD m_InputMode{};
@@ -220,6 +246,7 @@ namespace os::terminal
 		std::optional<termios> m_Initial;
 		point m_Size;
 		bool m_HungUp{};
+		bool m_NoCursorReports{};
 
 		std::string m_TextBytes;
 		string m_Text;

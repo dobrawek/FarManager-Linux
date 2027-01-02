@@ -1325,6 +1325,10 @@ static DWORD GetInputRecordImpl(INPUT_RECORD *rec,bool ExcludeMacro,bool Process
 			IsInternalEvent || IsConsoleViewportSizeChanged()
 		)
 		{
+#ifndef _WIN32
+			// It is also how the terminal tells that the screen has been lost, e.g. after Ctrl+Z and fg
+			Global->ScrBuf->Invalidate();
+#endif
 			// Do not use rec->Event.WindowBufferSizeEvent.dwSize here - we need a 'virtual' size
 			point Size;
 			return console.GetSize(Size)? ProcessBufferSizeEvent(Size) : static_cast<DWORD>(KEY_CONSOLE_BUFFER_RESIZE);

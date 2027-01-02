@@ -840,7 +840,7 @@ static void string_to_cells_full_width_aware(string_view Str, size_t& CharsConsu
 
 		const auto Codepoint = encoding::utf16::extract_codepoint(Str);
 
-		if (Codepoint > std::numeric_limits<char16_t>::max())
+		if (is_valid_surrogate_pair(Str))
 		{
 			Char[1] = Str[1];
 			Str.remove_prefix(2);
@@ -1423,9 +1423,9 @@ size_t string_pos_to_visual_pos(string_view Str, size_t const StringPos, size_t 
 		}
 		else if (CharWidthEnabled)
 		{
-			const auto Codepoint = encoding::utf16::extract_codepoint(Str.substr(State.StringIndex));
-			CharStringIncrement = Codepoint > std::numeric_limits<char16_t>::max()? 2 : 1;
-			CharVisualIncrement = char_width::get(Codepoint);
+			const auto Tail = Str.substr(State.StringIndex);
+			CharStringIncrement = is_valid_surrogate_pair(Tail)? 2 : 1;
+			CharVisualIncrement = char_width::get(encoding::utf16::extract_codepoint(Tail));
 		}
 		else
 		{
@@ -1481,9 +1481,9 @@ size_t visual_pos_to_string_pos(string_view Str, size_t const VisualPos, size_t 
 		}
 		else if (CharWidthEnabled)
 		{
-			const auto Codepoint = encoding::utf16::extract_codepoint(Str.substr(State.StringIndex));
-			CharVisualIncrement = char_width::get(Codepoint);
-			CharStringIncrement = Codepoint > std::numeric_limits<char16_t>::max()? 2 : 1;
+			const auto Tail = Str.substr(State.StringIndex);
+			CharVisualIncrement = char_width::get(encoding::utf16::extract_codepoint(Tail));
+			CharStringIncrement = is_valid_surrogate_pair(Tail)? 2 : 1;
 		}
 		else
 		{

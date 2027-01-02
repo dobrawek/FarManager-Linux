@@ -50,6 +50,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "format.hpp"
 
 #include <fcntl.h>
+#include <langinfo.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/eventfd.h>
@@ -216,9 +217,76 @@ namespace os::terminal
 		return Size;
 	}
 
+	namespace
+	{
+		// If we are stopped in the middle of a sequence, the rest of it becomes visible garbage when we are back.
+		// So SIGTSTP has to wait until everything is written. Blocking the signal would not help: another thread would get it.
+		std::atomic<int> s_Writing;
+		std::atomic<bool> s_StopPending;
+		static_assert(std::atomic<int>::is_always_lock_free && std::atomic<bool>::is_always_lock_free);
+
+		class uninterrupted_write
+		{
+		public:
+			NONCOPYABLE(uninterrupted_write);
+
+			uninterrupted_write()
+			{
+				++s_Writing;
+			}
+
+			~uninterrupted_write()
+			{
+				const auto Errno = errno;
+
+				if (!--s_Writing && s_StopPending.exchange(false))
+					raise(SIGTSTP);
+
+				errno = Errno;
+			}
+		};
+	}
+
 	bool write(int const Descriptor, string_view const Str)
 	{
-		return write_bytes(Descriptor, to_utf8(Str));
+		const auto Bytes = to_utf8(Str);
+		SCOPED_ACTION(uninterrupted_write);
+		return write_bytes(Descriptor, Bytes);
+	}
+
+	size_t character_width(wchar_t const Char)
+	{
+		if (in_closed_range(L' ', Char, L'~'))
+			return 1;
+
+		// The soft hyphen. glibc considers it visible, some terminals do not.
+		if (Char == L'\xAD')
+			return 0;
+
+		static const auto Locale = []
+		{
+			for (const auto& Name: { "C.UTF-8", "" })
+			{
+				const auto Result = newlocale(LC_CTYPE_MASK, Name, {});
+				if (!Result)
+					continue;
+
+				if (nl_langinfo_l(CODESET, Result) == "UTF-8"sv)
+					return Result;
+
+				freelocale(Result);
+			}
+
+			return locale_t{};
+		}();
+
+		// Nobody to ask. Everything that is not a character for sure is still excluded.
+		if (!Locale)
+			return Char < L'\xA0' || in_closed_range(L'\xD800', Char, L'\xDFFF') || Char > L'\x10FFFF'? 0 : 1;
+
+		const auto Previous = uselocale(Locale);
+		SCOPE_EXIT{ uselocale(Previous); };
+		return static_cast<size_t>(std::max(wcwidth(Char), 0));
 	}
 
 	string file_uri(string_view const Path)
@@ -736,6 +804,17 @@ namespace os::terminal
 		*this = std::move(New);
 	}
 
+	void input_decoder::expect_cursor_report()
+	{
+		m_CursorReportExpected = true;
+		m_CursorReport.reset();
+	}
+
+	std::optional<point> input_decoder::take_cursor_report()
+	{
+		return std::exchange(m_CursorReport, {});
+	}
+
 	static bool is_ambiguous(std::string_view const Data)
 	{
 		return any_of(Data, "\x1B"sv, "\x1B["sv, "\x1BO"sv, "\x1B]"sv, "\x1BP"sv, "\x1B\x1B"sv, "\x1B\x1B["sv, "\x1B\x1BO"sv);
@@ -1120,6 +1199,14 @@ namespace os::terminal
 		if (!Values.is_valid())
 			return;
 
+		// In the first row it looks exactly like F3 with modifiers, so the only way to tell is to know that we are waiting for it
+		if (Final == 'R' && m_CursorReportExpected && Values.size() == 2 && Values.get(0) && Values.get(1))
+		{
+			m_CursorReportExpected = false;
+			m_CursorReport = point{ static_cast<int>(Values.get(1)) - 1, static_cast<int>(Values.get(0)) - 1 };
+			return;
+		}
+
 		const auto Modifiers = Values.modifiers();
 
 		switch (Final)
@@ -1368,6 +1455,15 @@ namespace os::terminal
 			// Save the title, report focus changes
 			enter_basic = "\x1B[22;2t\x1B[?1004h"sv,
 			leave_basic = "\x1B[?1004l\x1B[23;2t"sv,
+			// The contents and the cursor of the main screen stay as they are
+			enter_alternate_screen = "\x1B[?1049h"sv,
+			leave_alternate_screen = "\x1B[?1049l"sv,
+			// A known state: no attributes, no margins, nothing on the screen, the cursor is at the top left
+			reset_screen = "\x1B[m\x1B[r\x1B[2J\x1B[H"sv,
+			// We can be killed in the middle of anything: cancel the incomplete sequence and the synchronized update,
+			// enable the wrapping and show the cursor
+			cancel_output = "\x18\x1B[?2026l\x1B[?7h\x1B[?25h"sv,
+			reset_cursor_shape = "\x1B[0 q"sv,
 			// xterm: distinguish Ctrl+Enter etc. kitty: report everything, including releases and modifiers; tell if it worked.
 			enter_keyboard = "\x1B[>4;1m\x1B[>31u\x1B[?u"sv,
 			leave_keyboard = "\x1B[<u\x1B[>4m"sv,
@@ -1384,6 +1480,9 @@ namespace os::terminal
 			// It was until we were stopped
 			volatile sig_atomic_t Suspended;
 			volatile sig_atomic_t Resized;
+			// Whatever was on the screen is not there anymore
+			volatile sig_atomic_t Redraw;
+			volatile sig_atomic_t ScreenId;
 			volatile sig_atomic_t Vt;
 			volatile sig_atomic_t Keyboard;
 			volatile sig_atomic_t Mouse;
@@ -1433,12 +1532,22 @@ namespace os::terminal
 				write_bytes(STDOUT_FILENO, Enable? enter_mouse : leave_mouse);
 		}
 
+		void write_reset_screen()
+		{
+			write_bytes(STDOUT_FILENO, reset_screen);
+			s_Session.ScreenId = s_Session.ScreenId == std::numeric_limits<sig_atomic_t>::max()? 1 : s_Session.ScreenId + 1;
+		}
+
 		void write_enter_sequences()
 		{
 			if (!s_Session.Vt)
 				return;
 
 			write_bytes(STDOUT_FILENO, enter_basic);
+
+			// Before the keyboard: kitty keeps its mode separately for each screen
+			write_bytes(STDOUT_FILENO, enter_alternate_screen);
+			write_reset_screen();
 
 			if (s_Session.Keyboard)
 				write_bytes(STDOUT_FILENO, enter_keyboard);
@@ -1456,11 +1565,18 @@ namespace os::terminal
 
 			if (s_Session.Vt)
 			{
+				write_bytes(STDOUT_FILENO, cancel_output);
 				write_mouse_sequence(false);
 
 				if (s_Session.Keyboard)
+				{
 					write_bytes(STDOUT_FILENO, leave_keyboard);
+					write_bytes(STDOUT_FILENO, reset_cursor_shape);
+				}
 
+				// If the terminal has no alternate screen, at least do not leave a mess
+				write_bytes(STDOUT_FILENO, reset_screen);
+				write_bytes(STDOUT_FILENO, leave_alternate_screen);
 				write_bytes(STDOUT_FILENO, leave_basic);
 			}
 
@@ -1483,10 +1599,15 @@ namespace os::terminal
 			}
 			else if (s_Session.Active)
 			{
-				// It was SIGSTOP. Nobody could prepare for that, but the shell could have changed the mode.
+				// It was SIGSTOP. Nobody could prepare for that, but the shell could have changed the mode and written something.
 				set_attributes(TCSANOW, s_Session.Raw);
+
+				// If it was in the middle of a sequence, that one has to be finished first
+				if (s_Session.Vt && !s_Writing)
+					write_reset_screen();
 			}
 
+			s_Session.Redraw = true;
 			s_Session.Resized = true;
 			set_event();
 		}
@@ -1508,6 +1629,12 @@ namespace os::terminal
 
 		void on_stop(int const Signal)
 		{
+			if (s_Writing)
+			{
+				s_StopPending = true;
+				return;
+			}
+
 			const auto Errno = errno;
 
 			if (s_Session.Active && s_Session.Owner == getpid())
@@ -1865,6 +1992,7 @@ namespace os::terminal
 			m_Decoder.reset();
 			m_Decoder.set_erase_character(static_cast<char>(Initial.c_cc[VERASE]));
 			m_HungUp = false;
+			m_NoCursorReports = false;
 			m_Size = {};
 			(void)get_size(m_Size);
 
@@ -1917,6 +2045,85 @@ namespace os::terminal
 		return true;
 	}
 
+	int device::screen_id()
+	{
+		return s_Session.Active && s_Session.Vt && s_Session.Owner == getpid()? s_Session.ScreenId : 0;
+	}
+
+	bool device::is_cursor_shape_supported()
+	{
+		return s_Session.Keyboard;
+	}
+
+	bool device::query_cursor(point& Position)
+	{
+		SCOPED_ACTION(std::scoped_lock)(m_QueryLock);
+
+		if (!screen_id())
+		{
+			errno = ENXIO;
+			return false;
+		}
+
+		// Do not wait in vain every time
+		if (m_NoCursorReports)
+		{
+			errno = ETIMEDOUT;
+			return false;
+		}
+
+		{
+			SCOPED_ACTION(std::scoped_lock)(m_Lock);
+
+			// Whatever is already there is not the answer
+			if (!pump())
+				return false;
+
+			m_Decoder.expect_cursor_report();
+		}
+
+		if (!terminal::write(STDOUT_FILENO, L"\x1B[6n"sv))
+			return false;
+
+		const auto End = clock::now() + 1s;
+
+		for (;;)
+		{
+			{
+				SCOPED_ACTION(std::scoped_lock)(m_Lock);
+
+				if (!pump())
+					return false;
+
+				if (const auto Report = m_Decoder.take_cursor_report())
+				{
+					Position = *Report;
+					return true;
+				}
+
+				if (m_HungUp)
+				{
+					errno = EIO;
+					return false;
+				}
+			}
+
+			const auto Now = clock::now();
+			if (Now >= End)
+				break;
+
+			// In small steps: another thread can read the answer first
+			const auto Step = std::min(std::chrono::ceil<std::chrono::milliseconds>(End - Now), std::chrono::milliseconds{ 50 });
+			pollfd Poll{ STDIN_FILENO, POLLIN, 0 };
+			if (poll(&Poll, 1, static_cast<int>(Step.count())) < 0 && errno != EINTR)
+				return false;
+		}
+
+		m_NoCursorReports = true;
+		errno = ETIMEDOUT;
+		return false;
+	}
+
 	void device::queue_size_event()
 	{
 		if (!s_Session.Resized)
@@ -1924,8 +2131,15 @@ namespace os::terminal
 
 		s_Session.Resized = false;
 
+		const auto Redraw = s_Session.Redraw != 0;
+		s_Session.Redraw = false;
+
 		point Size;
-		if (!get_size(Size) || Size == m_Size)
+		if (!get_size(Size))
+			return;
+
+		const auto IsChanged = Size != m_Size;
+		if (!IsChanged && !Redraw)
 			return;
 
 		m_Size = Size;
@@ -1940,7 +2154,9 @@ namespace os::terminal
 
 		INPUT_RECORD Record{};
 		Record.EventType = WINDOW_BUFFER_SIZE_EVENT;
-		Record.Event.WindowBufferSizeEvent.dwSize = { to_short(Size.x), to_short(Size.y) };
+		// Empty: the same as in GenerateWINDOW_BUFFER_SIZE_EVENT, i.e. everything must be redrawn even though the size is the same
+		if (IsChanged)
+			Record.Event.WindowBufferSizeEvent.dwSize = { to_short(Size.x), to_short(Size.y) };
 		m_Decoder.Records.emplace_back(Record);
 	}
 
@@ -2195,11 +2411,18 @@ namespace os::terminal
 
 #include "testing.hpp"
 
+#include "char_width.hpp"
+#include "colormix.hpp"
 #include "console.hpp"
+#include "farcolor.hpp"
+#include "interf.hpp"
+#include "palette.hpp"
+#include "scrbuf.hpp"
 
 #include <source_location>
 
 #include <pty.h>
+#include <sys/resource.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 
@@ -2769,6 +2992,20 @@ namespace
 			return Result;
 		}
 
+		// Everything until the process reports something. It can be writing all the time before that.
+		std::string output_until_report()
+		{
+			const auto End = os::terminal::clock::now() + pty_timeout;
+
+			while (m_Reported.empty() && !read_some(m_Report, m_Reported, os::terminal::clock::now()))
+			{
+				REQUIRE(os::terminal::clock::now() < End);
+				read_some(m_Master, m_Output, os::terminal::clock::now() + 10ms);
+			}
+
+			return output();
+		}
+
 		int wait()
 		{
 			const auto End = os::terminal::clock::now() + pty_timeout;
@@ -3322,6 +3559,1007 @@ TEST_CASE("terminal.pty.output")
 	REQUIRE(Directory.ends_with("/tmp/a%20b%1B%07%25%C4%85\x1B\\"sv));
 
 	REQUIRE(Process.output() == "\xC4\x85|");
+}
+
+namespace
+{
+	// Just enough of a terminal to see what the user would see. Anything unexpected is an error.
+	class test_screen
+	{
+	public:
+		struct cell
+		{
+			// 0: the second half of a wide character
+			wchar_t Char{ L' ' };
+			std::string Attributes;
+		};
+
+		explicit test_screen(point const Size = { 80, 25 })
+		{
+			resize(Size);
+		}
+
+		void resize(point const Size)
+		{
+			m_Size = Size;
+			m_Cells.assign(Size.y, std::vector<cell>(Size.x));
+			m_Cursor = m_Saved = {};
+			IsWrapPending = false;
+		}
+
+		void feed(std::string_view const Data)
+		{
+			m_Data += Data;
+			std::string_view Rest = m_Data;
+
+			while (!Rest.empty())
+			{
+				if (Rest.front() == '\x1B')
+				{
+					if (!escape(Rest))
+						break;
+					continue;
+				}
+
+				wchar_t Char;
+				const auto Size = os::terminal::decode_utf8(Rest, Char);
+				if (!Size)
+					break;
+
+				Rest.remove_prefix(Size);
+
+				// Cancel
+				if (Char == L'\x18')
+					continue;
+
+				put(Char);
+			}
+
+			m_Data.erase(0, m_Data.size() - Rest.size());
+		}
+
+		std::wstring line(int const Row) const
+		{
+			std::wstring Result;
+			for (const auto& i: m_Cells[Row])
+			{
+				if (i.Char)
+					Result += i.Char;
+			}
+			return Result;
+		}
+
+		cell const& at(int const X, int const Y) const { return m_Cells[Y][X]; }
+
+		bool is_empty() const
+		{
+			return std::ranges::all_of(m_Cells, [](auto const& Row)
+			{
+				return std::ranges::all_of(Row, [](cell const& i){ return i.Char == L' ' && i.Attributes.empty(); });
+			});
+		}
+
+		point m_Cursor;
+		std::string Shape;
+		size_t Scrolls{}, Enters{}, Leaves{};
+		bool IsAlternate{}, IsCursorVisible{ true }, IsWrapping{ true }, IsSynchronized{}, IsWrapPending{};
+
+	private:
+		void next_line()
+		{
+			if (m_Cursor.y == m_Size.y - 1)
+				++Scrolls;
+			else
+				++m_Cursor.y;
+		}
+
+		void put(wchar_t const Char)
+		{
+			if (Char == L'\r')
+			{
+				m_Cursor.x = 0;
+				IsWrapPending = false;
+				return;
+			}
+
+			if (Char == L'\n')
+			{
+				next_line();
+				IsWrapPending = false;
+				return;
+			}
+
+			const auto Width = static_cast<int>(os::terminal::character_width(Char));
+			if (!Width)
+				FAIL("Unexpected character " << static_cast<unsigned>(Char));
+
+			if (IsWrapPending || m_Cursor.x + Width > m_Size.x)
+			{
+				if (IsWrapping)
+				{
+					m_Cursor.x = 0;
+					next_line();
+				}
+				else
+					m_Cursor.x = m_Size.x - Width;
+
+				IsWrapPending = false;
+			}
+
+			auto& Row = m_Cells[m_Cursor.y];
+
+			if (!Row[m_Cursor.x].Char)
+				Row[m_Cursor.x - 1].Char = L' ';
+
+			if (const auto End = m_Cursor.x + Width; End != m_Size.x && !Row[End].Char)
+				Row[End].Char = L' ';
+
+			Row[m_Cursor.x] = { Char, m_Attributes };
+			if (Width == 2)
+				Row[m_Cursor.x + 1] = { L'\0', m_Attributes };
+
+			m_Cursor.x += Width;
+
+			if (m_Cursor.x == m_Size.x)
+			{
+				--m_Cursor.x;
+				IsWrapPending = true;
+			}
+		}
+
+		bool escape(std::string_view& Data)
+		{
+			if (Data.size() < 3)
+				return false;
+
+			if (Data.starts_with("\x1B#5"sv))
+			{
+				Data.remove_prefix(3);
+				return true;
+			}
+
+			if (Data[1] != '[')
+				FAIL("Unexpected sequence " << Catch::Detail::stringify(std::string(Data.substr(0, 32))));
+
+			const auto End = std::ranges::find_if(Data.begin() + 2, Data.end(), [](char const Char){ return !in_closed_range(' ', Char, '?'); });
+			if (End == Data.end())
+				return false;
+
+			const std::string Parameters(Data.begin() + 2, End);
+			const auto Final = *End;
+			Data.remove_prefix(End + 1 - Data.begin());
+
+			// Cancelled
+			if (Final == '\x18')
+				return true;
+
+			csi(Parameters, Final);
+			return true;
+		}
+
+		void csi(std::string const& Parameters, char const Final)
+		{
+			if (Parameters.starts_with('?') && (Final == 'h' || Final == 'l'))
+			{
+				const auto Mode = Parameters.substr(1);
+				const auto IsOn = Final == 'h';
+
+				if (Mode == "1049"sv)
+				{
+					REQUIRE(IsAlternate != IsOn);
+					IsAlternate = IsOn;
+					++(IsOn? Enters : Leaves);
+				}
+				else if (Mode == "25"sv)
+					IsCursorVisible = IsOn;
+				else if (Mode == "7"sv)
+					IsWrapping = IsOn;
+				else if (Mode == "2026"sv)
+					IsSynchronized = IsOn;
+				else
+					REQUIRE(std::ranges::contains(std::array{ "1000"sv, "1002"sv, "1003"sv, "1004"sv, "1006"sv }, Mode));
+
+				return;
+			}
+
+			switch (Final)
+			{
+			case 'H':
+				{
+					int X = 1, Y = 1;
+					if (!Parameters.empty())
+						REQUIRE(sscanf(Parameters.c_str(), "%d;%d", &Y, &X) == 2);
+					m_Cursor = { std::min(X, m_Size.x) - 1, std::min(Y, m_Size.y) - 1 };
+					IsWrapPending = false;
+				}
+				return;
+
+			case 'B':
+				REQUIRE(Parameters == "1"sv);
+				m_Cursor.y = std::min(m_Cursor.y + 1, m_Size.y - 1);
+				IsWrapPending = false;
+				return;
+
+			case 's':
+				REQUIRE(Parameters.empty());
+				m_Saved = m_Cursor;
+				return;
+
+			case 'u':
+				if (Parameters.empty())
+				{
+					m_Cursor = m_Saved;
+					IsWrapPending = false;
+				}
+				else
+					REQUIRE(std::ranges::contains(std::array{ ">31"sv, "?"sv, "<"sv }, Parameters));
+				return;
+
+			case 'J':
+				REQUIRE(Parameters == "2"sv);
+				m_Cells.assign(m_Size.y, std::vector<cell>(m_Size.x));
+				return;
+
+			case 'r':
+				REQUIRE(Parameters.empty());
+				m_Cursor = {};
+				return;
+
+			case 'm':
+				if (Parameters.starts_with('>'))
+					return;
+				if (Parameters.empty())
+					m_Attributes.clear();
+				else
+					m_Attributes += '[' + Parameters + ']';
+				return;
+
+			case 'q':
+				REQUIRE(Parameters.ends_with(' '));
+				Shape = Parameters;
+				return;
+
+			case 'n':
+				REQUIRE(Parameters == "6"sv);
+				return;
+
+			case 't':
+				return;
+
+			default:
+				FAIL("Unexpected sequence " << Catch::Detail::stringify(Parameters + Final));
+			}
+		}
+
+		point m_Size, m_Saved;
+		std::vector<std::vector<cell>> m_Cells;
+		std::string m_Data, m_Attributes;
+	};
+
+	FAR_CHAR_INFO make_cell(wchar_t const Char, FarColor const& Color = colors::default_color())
+	{
+		return { Char, {}, {}, Color };
+	}
+
+	matrix<FAR_CHAR_INFO> make_cells(size_t const Width, size_t const Height, wchar_t const Char)
+	{
+		matrix<FAR_CHAR_INFO> Result(Height, Width);
+		std::ranges::fill(Result.vector(), make_cell(Char));
+		return Result;
+	}
+
+	void wait_key()
+	{
+		INPUT_RECORD Record;
+		do
+			verify(console.ReadOneInput(Record));
+		while (Record.EventType != KEY_EVENT || !Record.Event.KeyEvent.bKeyDown);
+	}
+
+	void wait_size_event(point const Size)
+	{
+		INPUT_RECORD Record;
+		do
+			verify(console.ReadOneInput(Record));
+		while (Record.EventType != WINDOW_BUFFER_SIZE_EVENT);
+
+		const auto EventSize = Record.Event.WindowBufferSizeEvent.dwSize;
+		verify(point{ EventSize.X, EventSize.Y } == Size);
+	}
+
+	// Tell that everything is drawn and wait until it is checked
+	void checkpoint()
+	{
+		terminal_process::child_report("."sv);
+		wait_key();
+	}
+
+	void reach_checkpoint(terminal_process& Process, test_screen& Screen)
+	{
+		const auto Report = Process.report(1);
+		INFO("Report: " << Report << Process.report(Report == "."? 0 : 100));
+		REQUIRE(Report == ".");
+		Screen.feed(Process.output());
+		REQUIRE(!Screen.Scrolls);
+		REQUIRE(!Screen.IsSynchronized);
+		REQUIRE(Screen.IsWrapping);
+	}
+}
+
+TEST_CASE("terminal.width")
+{
+	static const struct
+	{
+		wchar_t Char;
+		size_t Width;
+	}
+	Tests[]
+	{
+		{ L' ',       1 },
+		{ L'~',       1 },
+		{ L'\x105',   1 },
+		{ L'\x2551',  1 },
+		{ L'\xFFFD',  1 },
+		{ L'\x6F22',  2 },
+		{ L'\x1F600', 2 },
+		// Control, soft hyphen, combining, zero width joiner, RTL override, byte order mark
+		{ L'\0',      0 },
+		{ L'\x1B',    0 },
+		{ L'\x7F',    0 },
+		{ L'\x9B',    0 },
+		{ L'\xAD',    0 },
+		{ L'\x301',   0 },
+		{ L'\x200D',  0 },
+		{ L'\x202E',  0 },
+		{ L'\xFEFF',  0 },
+		// A byte that is not UTF-8, see os::fs
+		{ L'\xDC80',  0 },
+	};
+
+	for (const auto& i: Tests)
+	{
+		CAPTURE(static_cast<unsigned>(i.Char));
+		REQUIRE(os::terminal::character_width(i.Char) == i.Width);
+	}
+}
+
+TEST_CASE("terminal.pty.screen.write")
+{
+	terminal_process Process([]
+	{
+		point Position;
+		verify(!console.GetCursorPosition(Position) && errno == ENXIO);
+		auto Cells = make_cells(80, 25, L'#');
+		verify(!console.WriteOutput(Cells, { 0, 0, 79, 24 }) && errno == ENXIO);
+
+		const auto Mode = enter_terminal();
+
+		// The initial state is known
+		verify(console.GetCursorPosition(Position) && Position == point{});
+		matrix<FAR_CHAR_INFO> Read(25, 80);
+		verify(console.ReadOutput(Read, { 0, 0, 79, 24 }));
+		verify(Read.vector() == make_cells(80, 25, L' ').vector());
+
+		// Everything, including the bottom right corner. The cursor stays where it is.
+		verify(console.SetCursorPosition({ 7, 5 }));
+		verify(console.WriteOutput(Cells, { 0, 0, 79, 24 }));
+		verify(console.Commit());
+		verify(console.GetCursorPosition(Position) && Position == point{ 7, 5 });
+		verify(console.ReadOutput(Read, { 0, 0, 79, 24 }) && Read.vector() == Cells.vector());
+
+		// Extreme coordinates
+		{
+			constexpr auto Min = std::numeric_limits<int>::min(), Max = std::numeric_limits<int>::max();
+			rectangle const Screen{ 0, 0, 79, 24 }, Everything{ Min, Min, Max, Max };
+
+			struct
+			{
+				point BufferCoord;
+				rectangle Region;
+			}
+			const Invalid[]
+			{
+				{ {}, Everything },
+				{ {}, { Min, 0, 79, 24 } },
+				{ {}, { 0, Min, 79, 24 } },
+				{ {}, { Min, Min, Min, Min } },
+				{ {}, { Max, Max, Max, Max } },
+				{ {}, { 0, 0, Min, Min } },
+				{ { Min, 0 }, Screen },
+				{ { 0, Min }, Screen },
+				{ { Max, 0 }, Screen },
+				{ { 0, Max }, Screen },
+				{ { Max, Max }, Everything },
+				{ { Min, Min }, { Max, Max, Max, Max } },
+			};
+
+			for (const auto& i: Invalid)
+			{
+				errno = 0;
+				verify(!console.WriteOutput(Cells, i.BufferCoord, i.Region) && errno == EINVAL);
+				errno = 0;
+				verify(!console.ReadOutput(Read, i.BufferCoord, i.Region) && errno == EINVAL);
+			}
+
+			// These are fine: what is left is exactly the whole screen
+			Read = make_cells(80, 25, L'?');
+			verify(console.WriteOutput(Cells, { Min, Min }, Everything));
+			verify(console.ReadOutput(Read, { Min, Min }, Everything) && Read.vector() == Cells.vector());
+			Read = make_cells(80, 25, L'?');
+			verify(console.WriteOutput(Cells, {}, { 0, 0, Max, Max }));
+			verify(console.ReadOutput(Read, {}, { 0, 0, Max, Max }) && Read.vector() == Cells.vector());
+		}
+
+		checkpoint();
+
+		// A file name that wants to be a command
+		const auto Evil = L"\x1B[2J\x1B]0;x\x07\r\n\x9B" L"31m\x7F\x85\xDC9B"sv;
+		for (size_t i = 0; i != Evil.size(); ++i)
+			Cells[0, i] = make_cell(Evil[i]);
+		verify(console.WriteOutput(Cells, { 0, 0 }, { 3, 2, static_cast<int>(3 + Evil.size() - 1), 2 }));
+		verify(console.ReadOutput(Read, { 3, 2, 4, 2 }) && Read[0, 0].Char == L'\x2190' && Read[0, 1].Char == L'[');
+
+		// Partially or completely outside
+		Cells = make_cells(10, 4, L'@');
+		verify(console.WriteOutput(Cells, { -6, -2, 3, 1 }));
+		verify(console.WriteOutput(Cells, { 76, 22, 85, 25 }));
+		errno = 0;
+		verify(!console.WriteOutput(Cells, { 80, 0, 89, 3 }) && errno == EINVAL);
+		verify(!console.WriteOutput(Cells, { 0, -4, 9, -1 }));
+		// The buffer is smaller than the region
+		verify(console.WriteOutput(Cells, { 8, 3 }, { 20, 10, 40, 20 }));
+
+		// The part that is not on the screen is not touched
+		Read = make_cells(4, 1, L'?');
+		verify(console.ReadOutput(Read, { -2, 0, 1, 0 }));
+		verify(Read[0, 0].Char == L'?' && Read[0, 1].Char == L'?' && Read[0, 2].Char == L'@' && Read[0, 3].Char == L'@');
+
+		verify(!console.SetCursorPosition({ 80, 0 }) && errno == EINVAL);
+		verify(console.GetCursorPosition(Position) && Position == point{ 7, 5 });
+		checkpoint();
+
+		CONSOLE_CURSOR_INFO Initial, Info;
+		verify(console.GetCursorInfo(Initial) && Initial.bVisible);
+		verify(console.SetCursorInfo({ 99, FALSE }));
+		verify(console.GetCursorInfo(Info) && Info.dwSize == 99 && !Info.bVisible);
+		verify(!console.SetCursorInfo({ 0, TRUE }) && errno == EINVAL);
+		// It was hidden before, so must be hidden after
+		verify(console.WriteOutput(Cells, { 0, 24, 9, 24 }));
+		checkpoint();
+		verify(console.SetCursorInfo(Initial));
+		checkpoint();
+
+		rectangle Window;
+		verify(console.GetWindowRect(Window) && Window == rectangle{ 0, 0, 79, 24 });
+		verify(console.IsPositionVisible({ 79, 24 }) && !console.IsPositionVisible({ 79, 25 }));
+
+		CONSOLE_SCREEN_BUFFER_INFO csbi;
+		verify(get_console_screen_buffer_info(console.GetOutputHandle(), &csbi));
+		verify(csbi.dwSize.X == 80 && csbi.dwSize.Y == 25 && csbi.dwCursorPosition.X == 7 && csbi.dwCursorPosition.Y == 5);
+
+		FarColor Color = colors::NtColorToFarColor(F_YELLOW | B_BLUE);
+		verify(console.Clear(Color));
+		verify(console.ReadOutput(Read, { 0, 24, 3, 24 }) && Read[0, 3] == make_cell(L' ', Color));
+		checkpoint();
+
+		leave_terminal(Mode);
+		verify(!console.ReadOutput(Read, { 0, 0, 3, 0 }) && errno == ENXIO);
+	});
+
+	test_screen Screen;
+
+	reach_checkpoint(Process, Screen);
+	REQUIRE(Screen.IsAlternate);
+	for (const auto i: std::views::iota(0, 25))
+		REQUIRE(Screen.line(i) == std::wstring(80, L'#'));
+	REQUIRE(Screen.m_Cursor == point{ 7, 5 });
+	REQUIRE(Screen.IsCursorVisible);
+	Process.send("x"sv);
+
+	reach_checkpoint(Process, Screen);
+	REQUIRE(Screen.line(2).substr(0, 30) == L"###\x2190[2J\x2190]0;x\x2022\x266A\x25D9\xFFFD" L"31m\x2302\xFFFD\xFFFD########"sv);
+	REQUIRE(Screen.line(0).starts_with(L"@@@@#"));
+	REQUIRE(Screen.line(1).starts_with(L"@@@@#"));
+	REQUIRE(Screen.line(21).ends_with(L"#"));
+	REQUIRE(Screen.line(22).ends_with(L"#@@@@"));
+	REQUIRE(Screen.line(24).ends_with(L"#@@@@"));
+	REQUIRE(Screen.line(10).substr(19, 4) == L"#@@#");
+	REQUIRE(Screen.line(11).substr(19, 4) == L"####");
+	REQUIRE(Screen.m_Cursor == point{ 7, 5 });
+	Process.send("x"sv);
+
+	reach_checkpoint(Process, Screen);
+	REQUIRE(!Screen.IsCursorVisible);
+	REQUIRE(Screen.Shape == "1 ");
+	REQUIRE(Screen.line(24).starts_with(L"@@@@@@@@@@#"));
+	Process.send("x"sv);
+
+	reach_checkpoint(Process, Screen);
+	REQUIRE(Screen.IsCursorVisible);
+	REQUIRE(Screen.Shape == "0 ");
+	Process.send("x"sv);
+
+	reach_checkpoint(Process, Screen);
+	REQUIRE(Screen.at(79, 24).Char == L' ');
+	REQUIRE(Screen.at(79, 24).Attributes == "[93;44]");
+	Process.send("x"sv);
+
+	Process.wait_success();
+	REQUIRE(Process.is_restored());
+	Screen.feed(Process.output());
+	REQUIRE(!Screen.IsAlternate);
+	REQUIRE(Screen.Enters == 1);
+	REQUIRE(Screen.Leaves == 1);
+	REQUIRE(Screen.is_empty());
+}
+
+TEST_CASE("terminal.pty.screen.wide")
+{
+	terminal_process Process([]
+	{
+		enter_terminal();
+
+		// e + acute accent, RTL override
+		const auto Str = L"a\x6F22\x1F600" L"e\x301\x202E|"sv;
+		matrix<FAR_CHAR_INFO> Buffer(1, 16), Read(1, 16);
+
+		const auto write = [&](int const Row)
+		{
+			const auto Cells = text_to_char_info(Str, Buffer.width());
+			std::ranges::fill(Buffer.vector(), make_cell(L'.'));
+			for (size_t i = 0; i != Cells.size(); ++i)
+				Buffer[0, i] = make_cell(Cells[i].Char), Buffer[0, i].Attributes.Flags |= Cells[i].Attributes.Flags & (COMMON_LVB_LEADING_BYTE | COMMON_LVB_TRAILING_BYTE);
+
+			verify(console.WriteOutput(Buffer, { 0, Row, 15, Row }));
+			verify(console.ReadOutput(Read, { 0, Row, 15, Row }));
+			return Cells.size();
+		};
+
+		// Wide characters have only one cell, so there is no place for them
+		verify(write(0) == 7);
+		verify(Read[0, 1].Char == L'\xFFFD' && Read[0, 2].Char == L'\xFFFD' && Read[0, 3].Char == L'e' && Read[0, 7].Char == L'.');
+
+		char_width::enable(true);
+		verify(write(1) == 9);
+		verify(Read[0, 1].Char == L'\x6F22' && Read[0, 2].Char == L'\x6F22' && Read[0, 3].Char == L'\x1F600' && Read[0, 5].Char == L'e');
+		verify((Read[0, 1].Attributes.Flags & COMMON_LVB_LEADING_BYTE) && (Read[0, 2].Attributes.Flags & COMMON_LVB_TRAILING_BYTE));
+
+		// Writing back what has been read changes nothing
+		verify(console.WriteOutput(Read, { 0, 2, 15, 2 }));
+
+		// A half of each
+		verify(write(3) == 9);
+		auto Char = make_cells(1, 1, L'!');
+		verify(console.WriteOutput(Char, { 2, 3, 2, 3 }) && console.WriteOutput(Char, { 3, 3, 3, 3 }));
+		verify(console.ReadOutput(Read, { 0, 3, 15, 3 }));
+		verify(Read[0, 1] == make_cell(L' ') && Read[0, 2] == make_cell(L'!') && Read[0, 3] == make_cell(L'!') && Read[0, 4] == make_cell(L' '));
+
+		// It does not fit at the right edge
+		verify(console.WriteOutput(Buffer, { 78, 4, 93, 4 }));
+		checkpoint();
+	});
+
+	test_screen Screen;
+	reach_checkpoint(Process, Screen);
+	REQUIRE(Screen.line(0).starts_with(L"a\xFFFD\xFFFD" L"e\xFFFD\xFFFD|........."));
+	REQUIRE(Screen.line(1).starts_with(L"a\x6F22\x1F600" L"e\xFFFD\xFFFD|......."));
+	REQUIRE(Screen.line(2) == Screen.line(1));
+	REQUIRE(Screen.line(3).starts_with(L"a !! e\xFFFD\xFFFD|......."));
+	REQUIRE(Screen.line(4) == std::wstring(78, L' ') + L"a ");
+}
+
+TEST_CASE("terminal.pty.screen.buffer")
+{
+	terminal_process Process([]
+	{
+		enter_terminal();
+		ScrX = 79;
+		ScrY = 24;
+
+		const auto
+			Color = colors::NtColorToFarColor(F_WHITE | B_RED),
+			TrueColor = FarColor{ FCF_FG_BOLD, { 0xFF030201 }, { 0xFF060504 }, {} };
+
+		// The original buffer and the original console
+		ScreenBuf Source;
+		Source.AllocBuf(25, 80);
+		Source.FillRect({ 0, 0, 79, 24 }, make_cell(L'-', Color));
+		Source.FillRect({ 10, 10, 200, 11 }, make_cell(L'+', TrueColor));
+
+		matrix<FAR_CHAR_INFO> Cells(25, 80), Read(25, 80);
+		Source.Read({ 0, 0, 79, 24 }, Cells);
+		rectangle const Regions[]{ { 0, 0, 79, 9 }, { 0, 10, 79, 24 } };
+		verify(console.WriteOutputGather(Cells, Regions));
+		verify(console.SetCursorPosition({ 1, 2 }));
+
+		ScreenBuf Destination;
+		Destination.AllocBuf(25, 80);
+		Destination.FillBuf();
+		verify(Destination.GetCursorPos() == point{ 1, 2 });
+		Destination.Read({ 0, 0, 79, 24 }, Read);
+
+		for (size_t i = 0; i != Cells.size(); ++i)
+		{
+			auto Expected = Cells.vector()[i], Actual = Read.vector()[i];
+			verify(Actual.Char == Expected.Char && Actual.Attributes.Flags == (Expected.Attributes.Flags | FCF_FOREIGN));
+			verify(colors::opaque(Actual.Attributes.ForegroundColor) == Expected.Attributes.ForegroundColor);
+		}
+		checkpoint();
+
+		// It looks the same when drawn from there
+		verify(console.Clear(colors::default_color()));
+		verify(console.WriteOutput(Read, { 0, 0, 79, 24 }));
+		checkpoint();
+	});
+
+	test_screen Screen;
+
+	for (size_t i = 0; i != 2; ++i)
+	{
+		reach_checkpoint(Process, Screen);
+		REQUIRE(Screen.at(0, 0).Char == L'-');
+		REQUIRE(Screen.at(0, 0).Attributes == "[97;41]");
+		REQUIRE(Screen.at(79, 11).Char == L'+');
+		REQUIRE(Screen.at(79, 11).Attributes == "[97;41][38;2;1;2;3;48;2;4;5;6;1]");
+		REQUIRE(Screen.at(79, 24).Char == L'-');
+		REQUIRE(Screen.m_Cursor == point{ 1, 2 });
+		Process.send("x"sv);
+	}
+
+	Process.wait_success();
+}
+
+TEST_CASE("terminal.pty.screen.text")
+{
+	terminal_process Process([]
+	{
+		const auto Mode = enter_terminal();
+
+		FarColor Color, Current;
+		verify(console.GetTextAttributes(Color));
+		auto Bold = colors::NtColorToFarColor(F_LIGHTGREEN | B_BLACK);
+		Bold.Flags |= FCF_FG_BOLD;
+		verify(console.SetTextAttributes(Bold) && console.GetTextAttributes(Current) && Current == Bold);
+		verify(console.Write(L"text\r\n"sv));
+		verify(console.SetTextAttributes(Color));
+		std::wcout << L"more" << std::flush;
+
+		// We know neither what nor where it is, but the terminal knows where
+		matrix<FAR_CHAR_INFO> Cells(1, 1);
+		verify(!console.ReadOutput(Cells, { 0, 0, 0, 0 }) && errno == ENODATA);
+		point Position;
+		verify(console.GetCursorPosition(Position) && Position == point{ 4, 1 });
+		verify(console.GetCursorPosition(Position) && Position == point{ 4, 1 });
+
+		// The key that came first is still there
+		INPUT_RECORD Record;
+		verify(console.PeekOneInput(Record) && describe(Record) == key_down('Q', L'q'));
+		wait_key();
+
+		// What has been written after that is known
+		Cells = make_cells(1, 1, L'!');
+		verify(console.WriteOutput(Cells, { 5, 5, 5, 5 }) && console.ReadOutput(Cells, { 5, 5, 5, 5 }));
+		verify(!console.ReadOutput(Cells, { 6, 5, 6, 5 }) && errno == ENODATA);
+		checkpoint();
+
+		// No answer
+		verify(console.Write(L"z"sv));
+		const auto Start = os::terminal::clock::now();
+		verify(!console.GetCursorPosition(Position) && errno == ETIMEDOUT);
+		verify(os::terminal::clock::now() - Start >= 1s);
+		for (size_t i = 0; i != 100; ++i)
+			verify(!console.GetCursorPosition(Position) && errno == ETIMEDOUT);
+		verify(os::terminal::clock::now() - Start < 2s);
+
+		// It is still possible to draw, and then the position is known
+		verify(console.WriteOutput(Cells, { 7, 7, 7, 7 }));
+		verify(console.GetCursorPosition(Position));
+
+		// The attributes do not leak to the shell
+		verify(console.SetTextAttributes(Bold));
+		leave_terminal(Mode);
+		verify(console.GetTextAttributes(Current) && Current == Color);
+	});
+
+	test_screen Screen;
+	Screen.feed(Process.expect("\x1B[6n"sv));
+	REQUIRE(Screen.m_Cursor == point{ 4, 1 });
+	REQUIRE(Screen.line(0).starts_with(L"text "));
+	REQUIRE(Screen.at(0, 0).Attributes.ends_with(";1]"));
+	// Not bold anymore
+	REQUIRE(Screen.at(0, 1).Char == L'm');
+	REQUIRE(!Screen.at(0, 1).Attributes.contains("1]"));
+	Process.send("q\x1B[2;5R"sv);
+
+	reach_checkpoint(Process, Screen);
+	REQUIRE(Screen.at(5, 5).Char == L'!');
+	REQUIRE(Screen.m_Cursor == point{ 4, 1 });
+	Process.send("x"sv);
+
+	Process.wait_success();
+	Screen.feed(Process.output());
+	REQUIRE(!Screen.IsAlternate);
+	REQUIRE(Screen.IsCursorVisible);
+}
+
+TEST_CASE("terminal.pty.screen.resize")
+{
+	terminal_process Process([]
+	{
+		enter_terminal();
+		auto Cells = make_cells(80, 25, L'#');
+		verify(console.WriteOutput(Cells, { 0, 0, 79, 24 }));
+		verify(console.SetCursorPosition({ 70, 20 }));
+		terminal_process::child_report("."sv);
+
+		wait_size_event({ 40, 10 });
+
+		// Nobody knows what is there now, but the cursor cannot be outside
+		verify(!console.ReadOutput(Cells, { 0, 0, 0, 0 }) && errno == ENODATA);
+		point Position;
+		verify(console.GetCursorPosition(Position) && Position == point{ 39, 9 });
+
+		// The old size
+		verify(console.WriteOutput(Cells, { 0, 0, 79, 24 }));
+		verify(console.ReadOutput(Cells, { 0, 0, 39, 9 }));
+		checkpoint();
+
+		// Too large, nothing must be allocated
+		for (size_t i = 0; i != 2; ++i)
+		{
+			errno = 0;
+			verify(!console.WriteOutput(Cells, { 0, 0, 79, 24 }) && errno == ERANGE);
+			errno = 0;
+			verify(!console.ReadOutput(Cells, { 0, 0, 0, 0 }) && errno == ERANGE);
+			errno = 0;
+			verify(!console.GetCursorPosition(Position) && errno == ERANGE);
+		}
+		checkpoint();
+
+		// Acceptable, but there is no memory
+		rlimit Limit;
+		verify(!getrlimit(RLIMIT_DATA, &Limit));
+		auto SmallLimit = Limit;
+		SmallLimit.rlim_cur = 32 * 1024 * 1024;
+		verify(!setrlimit(RLIMIT_DATA, &SmallLimit));
+		for (size_t i = 0; i != 2; ++i)
+		{
+			errno = 0;
+			verify(!console.ReadOutput(Cells, { 0, 0, 0, 0 }) && errno == ENOMEM);
+		}
+		verify(!setrlimit(RLIMIT_DATA, &Limit));
+		checkpoint();
+
+		// The size is the same as before all that, but the contents are not known anymore
+		errno = 0;
+		verify(!console.ReadOutput(Cells, { 0, 0, 0, 0 }) && errno == ENODATA);
+		verify(console.SetCursorPosition({ 1, 2 }));
+		Cells = make_cells(40, 10, L'@');
+		verify(console.WriteOutput(Cells, { 0, 0, 39, 9 }));
+		auto Read = make_cells(40, 10, L'?');
+		verify(console.ReadOutput(Read, { 0, 0, 39, 9 }) && Read.vector() == Cells.vector());
+		checkpoint();
+	});
+
+	test_screen Screen;
+	reach_checkpoint(Process, Screen);
+	REQUIRE(Screen.m_Cursor == point{ 70, 20 });
+
+	Process.resize(40, 10);
+	Screen.resize({ 40, 10 });
+
+	reach_checkpoint(Process, Screen);
+	for (const auto i: std::views::iota(0, 10))
+		REQUIRE(Screen.line(i) == std::wstring(40, L'#'));
+	REQUIRE(Screen.m_Cursor == point{ 39, 9 });
+
+	Process.resize(65535, 65535);
+	Process.send("x"sv);
+	reach_checkpoint(Process, Screen);
+
+	Process.resize(1500, 1500);
+	Process.send("x"sv);
+	reach_checkpoint(Process, Screen);
+
+	Process.resize(40, 10);
+	Process.send("x"sv);
+	reach_checkpoint(Process, Screen);
+	for (const auto i: std::views::iota(0, 10))
+		REQUIRE(Screen.line(i) == std::wstring(40, L'@'));
+	REQUIRE(Screen.m_Cursor == point{ 1, 2 });
+	Process.send("x"sv);
+	Process.wait_success();
+
+	// The terminal is smaller than the process thinks
+	terminal_process Late([]
+	{
+		enter_terminal();
+		auto Cells = make_cells(80, 25, L'#');
+		verify(console.WriteOutput(Cells, { 0, 0, 79, 24 }));
+		checkpoint();
+	});
+
+	test_screen SmallScreen({ 40, 10 });
+	reach_checkpoint(Late, SmallScreen);
+}
+
+TEST_CASE("terminal.pty.screen.term")
+{
+	terminal_process Dumb([]
+	{
+		const auto Mode = enter_terminal();
+		auto Cells = make_cells(80, 25, L'#');
+		rectangle const Regions[]{ { 0, 0, 79, 24 } };
+		FarColor Color;
+
+		const auto verify_unsupported = [](bool const Result)
+		{
+			verify(!Result && std::exchange(errno, 0) == ENOTSUP);
+		};
+
+		verify_unsupported(console.WriteOutput(Cells, Regions[0]));
+		verify_unsupported(console.GetTextAttributes(Color));
+		verify_unsupported(console.SetTextAttributes(colors::default_color()));
+		verify_unsupported(console.SetCursorInfo({ 99, FALSE }));
+		leave_terminal(Mode);
+	}, "dumb");
+
+	Dumb.wait_success();
+	REQUIRE(Dumb.output().empty());
+
+	// The Linux console has its own sequence for the shape of the cursor
+	terminal_process Linux([]
+	{
+		const auto Mode = enter_terminal();
+		auto Cells = make_cells(80, 25, L'#');
+		verify(console.SetCursorInfo({ 99, FALSE }));
+		verify(console.WriteOutput(Cells, { 0, 0, 79, 24 }));
+		checkpoint();
+		leave_terminal(Mode);
+	}, "linux");
+
+	test_screen Screen;
+	reach_checkpoint(Linux, Screen);
+	REQUIRE(Screen.line(24) == std::wstring(80, L'#'));
+	REQUIRE(!Screen.IsCursorVisible);
+	Linux.send("x"sv);
+	Linux.wait_success();
+	Screen.feed(Linux.output());
+	REQUIRE(!Screen.IsAlternate);
+	REQUIRE(Screen.IsCursorVisible);
+	REQUIRE(Screen.Shape.empty());
+}
+
+TEST_CASE("terminal.pty.screen.lifecycle")
+{
+	SECTION("lost contents")
+	{
+		terminal_process Process([]
+		{
+			const auto Mode = enter_terminal();
+			auto Cells = make_cells(80, 25, L'#');
+
+			for (size_t i = 0; i != 3; ++i)
+			{
+				verify(console.WriteOutput(Cells, { 0, 0, 79, 24 }));
+				verify(console.SetCursorInfo({ 10, FALSE }));
+				terminal_process::child_report("."sv);
+
+				// The size is the same, but everything must be redrawn
+				wait_size_event({});
+				CONSOLE_CURSOR_INFO Info;
+				verify(console.GetCursorInfo(Info) && Info.bVisible);
+			}
+
+			leave_terminal(Mode);
+		});
+
+		test_screen Screen;
+
+		// There is no shell, so SIGTSTP does not stop it, but everything else is the same
+		for (const auto Signal: { SIGTSTP, SIGSTOP, SIGTSTP })
+		{
+			CAPTURE(Signal);
+			reach_checkpoint(Process, Screen);
+			REQUIRE(Screen.IsAlternate);
+			REQUIRE(Screen.line(24) == std::wstring(80, L'#'));
+			REQUIRE(!Screen.IsCursorVisible);
+
+			Process.signal_process(Signal);
+			if (Signal == SIGSTOP)
+				Process.signal_process(SIGCONT);
+		}
+
+		Process.wait_success();
+		Screen.feed(Process.output());
+		REQUIRE(!Screen.IsAlternate);
+		REQUIRE(Screen.Enters == 3);
+		REQUIRE(Screen.Leaves == 3);
+	}
+
+	SECTION("stopped while writing")
+	{
+		terminal_process Process([]
+		{
+			enter_terminal();
+			auto Cells = make_cells(80, 25, L'#');
+			for (size_t i = 0; i != Cells.size(); i += 2)
+				Cells.vector()[i].Attributes = colors::NtColorToFarColor(F_YELLOW | B_BLUE);
+
+			for (INPUT_RECORD Record{}; !console.PeekOneInput(Record) || Record.EventType != KEY_EVENT;)
+			{
+				if (Record.EventType == WINDOW_BUFFER_SIZE_EVENT)
+					(void)console.ReadOneInput(Record);
+
+				Record = {};
+				(void)console.WriteOutput(Cells, { 0, 0, 79, 24 });
+			}
+
+			wait_key();
+			verify(console.WriteOutput(Cells, { 0, 0, 79, 24 }));
+			checkpoint();
+		});
+
+		test_screen Screen;
+
+		// The emulator complains if a sequence is broken
+		for (size_t i = 0; i != 30; ++i)
+		{
+			Screen.feed(Process.expect("\x1B[?25h"sv));
+			Process.signal_process(SIGTSTP);
+			// It is back. The input that came before that is discarded.
+			Screen.feed(Process.expect("\x1B[?1006h"sv));
+		}
+
+		Process.send("x"sv);
+		Screen.feed(Process.output_until_report());
+
+		reach_checkpoint(Process, Screen);
+		REQUIRE(Screen.IsAlternate);
+		REQUIRE(Screen.Enters > 1);
+		REQUIRE(Screen.line(24) == std::wstring(80, L'#'));
+	}
+
+	SECTION("killed while writing")
+	{
+		for (const auto Signal: { SIGTERM, SIGINT, SIGSEGV })
+		{
+			CAPTURE(Signal);
+
+			terminal_process Process([]
+			{
+				enter_terminal();
+				auto Cells = make_cells(80, 25, L'#');
+				verify(console.SetCursorInfo({ 99, FALSE }));
+				for (;;)
+				{
+					rectangle const Regions[]{ { 0, 0, 79, 24 } };
+					(void)console.WriteOutputGather(Cells, Regions);
+				}
+			});
+
+			test_screen Screen;
+			Screen.feed(Process.expect("####"sv));
+			Process.signal_process(Signal);
+
+			// It cannot exit until someone reads everything
+			auto Rest = Process.expect("\x1B[?1049l"sv);
+			Rest += Process.output();
+			const auto Status = Process.wait();
+			REQUIRE(WIFSIGNALED(Status));
+			REQUIRE(WTERMSIG(Status) == Signal);
+			REQUIRE(Process.is_restored());
+
+			Screen.feed(Rest);
+			REQUIRE(!Screen.IsAlternate);
+			REQUIRE(Screen.IsCursorVisible);
+			REQUIRE(Screen.IsWrapping);
+			REQUIRE(!Screen.IsSynchronized);
+			REQUIRE(Screen.Shape == "0 ");
+			REQUIRE(!Screen.Scrolls);
+			REQUIRE(Screen.is_empty());
+		}
+	}
 }
 
 TEST_CASE("terminal.pty.basic")
