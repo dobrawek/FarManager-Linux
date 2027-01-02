@@ -145,10 +145,18 @@ Keyboard (`keyboard`) on Linux:
 
 Text, time and waiting on Linux:
 - Case conversion and character classes use the `C.UTF-8` locale, whatever the user has. If there is none, the locale of the user, then only ASCII. The results can differ from Windows for rare characters.
-- Ported: threads, unnamed events, `wait_any`, `wait_all`, ordinal comparison, the time functions that do not depend on the locale of the user. Failures of threads, events and waiting are `std::system_error`.
+- Ported: threads, mutexes, unnamed events, `wait_any`, `wait_all`, ordinal comparison, the time functions that do not depend on the locale of the user. Failures of threads, mutexes, events and waiting are `std::system_error`.
 - `os::thread` can be waited for together with events. It is signaled when its function has returned and its `thread_local` objects are destroyed, `join` waits for the thread itself. `get_id` is the system id, the same as in `/proc/self/task`. A running thread needs two descriptors.
 - `wait_all` resets automatic events only when everything is signaled at the same time. If another thread takes one of them at that very moment, the rest are set again, so for an instant they can look reset. The same handle twice is `EINVAL`.
-- Not ported, linker errors: mutexes (`os::mutex`, `os::shared_mutex`), timers, linguistic and invariant sorting, fuzzy search, the locale of the user. Named events fail with `ENOTSUP`.
+- `os::mutex` is recursive, also through different instances with the same name. Named ones work between processes of the same user: `configdb` opens the databases under them.
+  - They are `flock` locks on `<name>.lock` in `/run/user/<uid>/far-manager-locks`, or in `/tmp/far-manager-locks-<uid>` if there is no `/run/user/<uid>`. The system releases them when the process ends, even after `SIGKILL`. There is no `WAIT_ABANDONED`.
+  - The environment (`HOME`, `XDG_*`, `TMPDIR`) is not used, so all processes of the user find the same files. The exceptions are processes that see another `/run/user` or `/tmp`, e.g. in containers, and the moment when `/run/user/<uid>` appears or disappears (the first login, the last logout) while a mutex is in use.
+  - The directories and files must belong to the user and be inaccessible to others, links are not followed. Anything else is an error, mostly `EPERM`, there is no fallback to another path. So another user can prevent the locking by creating that directory in `/tmp` first, but cannot interfere with it in any other way.
+  - Far never deletes the empty files. Do not delete them while Far is running: the old and the new file are different locks. Their time is updated on each use, so that the periodic cleanup of `/tmp` does not touch those in use.
+  - Unlike in Windows, a thread that ends without unlocking does not release the mutex until the process ends or all the instances with this name are destroyed. Do not use the instances created before `fork` in the child.
+  - It is not a `handle`: `wait`, `is_signaled`, `wait_any` and `wait_all` with a mutex, alone or together with anything else, are compilation errors. Far does not use them.
+- `os::shared_mutex` is `std::shared_mutex`: within one process, not recursive.
+- Not ported, linker errors: timers, linguistic and invariant sorting, fuzzy search, the locale of the user. Named events fail with `ENOTSUP`.
 
 Regular expressions (`RegExp`) on Linux:
 - This is the original engine, and its original tests run too. In the tests `exception.cpp` is compiled without logging and stack traces (`EXCEPTION_NO_LOG_AND_TRACER`), because `log` and `tracer` are not ported. Far itself never uses this mode.

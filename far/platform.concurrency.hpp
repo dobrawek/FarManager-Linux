@@ -141,7 +141,20 @@ namespace os::concurrency
 #endif
 	};
 
-	class mutex: public handle
+	namespace detail
+	{
+#ifndef _WIN32
+		class mutex_state;
+#endif
+		class i_shared_mutex;
+	}
+
+	// In POSIX it is not a handle: there is no descriptor that could be polled and acquired at the same time.
+	// So it can be only locked and unlocked, and waiting for it together with something else is a compilation error.
+	class mutex
+#ifdef _WIN32
+		: public handle
+#endif
 	{
 	public:
 		NONCOPYABLE(mutex);
@@ -154,12 +167,16 @@ namespace os::concurrency
 
 		void lock() const;
 		void unlock() const;
-	};
 
-	namespace detail
-	{
-		class i_shared_mutex;
-	}
+#ifndef _WIN32
+	private:
+		[[nodiscard]]
+		detail::mutex_state& state() const;
+
+		// Shared by all the instances with the same name in this process
+		std::shared_ptr<detail::mutex_state> m_State;
+#endif
+	};
 
 	// Q: WTF is this, it's in the standard!
 	// A: MSVC std version is incompatible with Win2k

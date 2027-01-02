@@ -47,6 +47,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "platform.hpp"
 #include "platform.imports.hpp"
 #ifndef _WIN32
+#include "platform.fs.hpp"
 #include "platform.terminal.hpp"
 #endif
 
@@ -61,6 +62,9 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <process.h>
 #else
 #include <future>
+#include <shared_mutex>
+
+#include <sys/file.h>
 #endif
 
 //----------------------------------------------------------------------------
@@ -252,11 +256,6 @@ namespace os::concurrency
 	{
 	}
 
-	string_view mutex::get_namespace()
-	{
-		return L"Far_Manager_Mutex"sv;
-	}
-
 	void mutex::lock() const
 	{
 		wait();
@@ -266,6 +265,238 @@ namespace os::concurrency
 	{
 		if (!ReleaseMutex(native_handle()))
 			throw far_fatal_exception(L"ReleaseMutex failed"sv);
+	}
+#else
+	namespace detail
+	{
+		// Threads of this process compete for m_Mutex, and only the winner competes with other processes for the file.
+		// The system unlocks the file when the process dies, no matter how.
+		// The lock belongs to the open file, so a forked process shares it until exec. It should not use the existing instances.
+		class mutex_state
+		{
+		public:
+			NONCOPYABLE(mutex_state);
+
+			// Unnamed
+			mutex_state() = default;
+
+			explicit mutex_state(fs::detail::file_descriptor&& File):
+				m_File(std::move(File))
+			{
+			}
+
+			void lock()
+			{
+				const auto Id = get_current_thread_id();
+
+				// Nobody else can set or reset our id
+				if (m_Owner != Id)
+				{
+					std::unique_lock Lock(m_Mutex);
+					lock_file(LOCK_EX);
+					Lock.release();
+					m_Owner = Id;
+				}
+
+				++m_Count;
+			}
+
+			void unlock()
+			{
+				if (m_Owner != get_current_thread_id())
+				{
+					errno = EPERM;
+					throw_errno("mutex::unlock");
+				}
+
+				if (m_Count == 1)
+				{
+					lock_file(LOCK_UN);
+					m_Count = 0;
+					m_Owner = 0;
+					m_Mutex.unlock();
+					return;
+				}
+
+				--m_Count;
+			}
+
+		private:
+			void lock_file(int const Operation) const
+			{
+				if (!m_File)
+					return;
+
+				while (flock(m_File.native_handle(), Operation) != 0)
+				{
+					if (errno != EINTR)
+						throw_errno("flock");
+				}
+			}
+
+			fs::detail::file_descriptor m_File;
+			std::mutex m_Mutex;
+			std::atomic<unsigned> m_Owner{};
+			// Only for the owner
+			size_t m_Count{};
+		};
+	}
+
+	static std::string get_mutex_file_name(string_view const Name)
+	{
+		const auto NativeName = fs::to_native(Name);
+		if (NativeName.empty())
+		{
+			errno = EINVAL;
+			throw_errno("mutex name");
+		}
+
+		std::string Result;
+
+		for (const auto Char: NativeName)
+		{
+			const auto Code = static_cast<unsigned char>(Char);
+
+			if (Char == '/' || Char == '%' || Code < 0x20 || Code == 0x7F)
+				Result += { '%', "0123456789ABCDEF"[Code >> 4], "0123456789ABCDEF"[Code & 0xF] };
+			else
+				Result += Char;
+		}
+
+		return Result + ".lock";
+	}
+
+	// Not from the environment: it can be different in different processes, and they must find the same files
+	struct mutex_roots
+	{
+		std::string Runtime, Temporary;
+	};
+
+	// Only the tests replace it
+#ifndef ENABLE_TESTS
+	const
+#endif
+	static mutex_roots MutexRoots{ "/run/user", "/tmp" };
+
+	// Otherwise others could replace the files or hold the locks
+	static void check_private(fs::detail::file_descriptor const& Descriptor, mode_t const Type)
+	{
+		struct stat Status;
+		if (fstat(Descriptor.native_handle(), &Status) != 0)
+			throw_errno("fstat");
+
+		if ((Status.st_mode & S_IFMT) != Type || Status.st_uid != geteuid() || Status.st_mode & (S_IRWXG | S_IRWXO))
+		{
+			errno = EPERM;
+			throw_errno("mutex: unsafe path");
+		}
+	}
+
+	static fs::detail::file_descriptor open_mutex_directory()
+	{
+		constexpr auto Flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+		const auto User = std::to_string(geteuid());
+
+		const fs::detail::file_descriptor Runtime(open((MutexRoots.Runtime + '/' + User).c_str(), Flags));
+		if (Runtime)
+			check_private(Runtime, S_IFDIR);
+		else if (errno != ENOENT)
+			throw_errno("open");
+
+		const auto Parent = Runtime? Runtime.native_handle() : AT_FDCWD;
+		const auto Path = Runtime? "far-manager-locks"s : MutexRoots.Temporary + "/far-manager-locks-" + User;
+
+		if (mkdirat(Parent, Path.c_str(), 0700) != 0 && errno != EEXIST)
+			throw_errno("mkdirat");
+
+		fs::detail::file_descriptor Directory(openat(Parent, Path.c_str(), Flags));
+		if (!Directory)
+			throw_errno("openat");
+
+		check_private(Directory, S_IFDIR);
+		return Directory;
+	}
+
+	// The files are never deleted: someone could have already opened the old one and would lock it, while the others would lock the new one
+	static fs::detail::file_descriptor open_mutex_file(string_view const Name)
+	{
+		const auto FileName = get_mutex_file_name(Name);
+		const auto Directory = open_mutex_directory();
+
+		fs::detail::file_descriptor File(openat(Directory.native_handle(), FileName.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600));
+		if (!File)
+			throw_errno("openat");
+
+		check_private(File, S_IFREG);
+
+		// The system periodically deletes old files from /tmp, so it should not look old while we use it
+		if (futimens(File.native_handle(), {}) != 0)
+			throw_errno("futimens");
+
+		if (File.native_handle() > STDERR_FILENO)
+			return File;
+
+		fs::detail::file_descriptor Result(fcntl(File.native_handle(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1));
+		if (!Result)
+			throw_errno("fcntl");
+
+		return Result;
+	}
+
+	static std::shared_ptr<detail::mutex_state> get_mutex_state(string_view const Name)
+	{
+		if (Name.empty())
+			return std::make_shared<detail::mutex_state>();
+
+		static std::mutex Mutex;
+		static std::unordered_map<string, std::weak_ptr<detail::mutex_state>> States;
+
+		SCOPED_ACTION(std::scoped_lock)(Mutex);
+
+		std::erase_if(States, [](auto const& i){ return i.second.expired(); });
+
+		if (const auto Iterator = States.find(string(Name)); Iterator != States.cend())
+		{
+			if (auto State = Iterator->second.lock())
+				return State;
+		}
+
+		auto State = std::make_shared<detail::mutex_state>(open_mutex_file(Name));
+		States.insert_or_assign(string(Name), State);
+		return State;
+	}
+
+	mutex::mutex(string_view const Name):
+		m_State(get_mutex_state(Name))
+	{
+	}
+
+	detail::mutex_state& mutex::state() const
+	{
+		if (!m_State)
+		{
+			// Moved away
+			errno = EINVAL;
+			throw_errno("mutex");
+		}
+
+		return *m_State;
+	}
+
+	void mutex::lock() const
+	{
+		state().lock();
+	}
+
+	void mutex::unlock() const
+	{
+		state().unlock();
+	}
+#endif
+
+	string_view mutex::get_namespace()
+	{
+		return L"Far_Manager_Mutex"sv;
 	}
 
 
@@ -285,6 +516,7 @@ namespace os::concurrency
 			virtual void unlock_shared() = 0;
 		};
 
+#ifdef _WIN32
 		class shared_mutex_legacy final: public i_shared_mutex
 		{
 		public:
@@ -321,15 +553,38 @@ namespace os::concurrency
 		private:
 			SRWLOCK m_Lock{};
 		};
+#else
+		class shared_mutex_std final: public i_shared_mutex
+		{
+		public:
+			NONCOPYABLE(shared_mutex_std);
+
+			shared_mutex_std() = default;
+
+			void lock() override { m_Lock.lock(); }
+			bool try_lock() override { return m_Lock.try_lock(); }
+			void unlock() override { m_Lock.unlock(); }
+			void lock_shared() override { m_Lock.lock_shared(); }
+			bool try_lock_shared() override { return m_Lock.try_lock_shared(); }
+			void unlock_shared() override { m_Lock.unlock_shared(); }
+
+		private:
+			std::shared_mutex m_Lock;
+		};
+#endif
 	}
 
 	static std::unique_ptr<detail::i_shared_mutex> make_shared_mutex()
 	{
+#ifdef _WIN32
 		// Windows 7 and above
 		if (imports.TryAcquireSRWLockExclusive)
 			return std::make_unique<detail::shared_mutex_srw>();
 
 		return std::make_unique<detail::shared_mutex_legacy>();
+#else
+		return std::make_unique<detail::shared_mutex_std>();
+#endif
 	}
 
 
@@ -348,6 +603,7 @@ namespace os::concurrency
 	void shared_mutex::unlock_shared()   { return m_Impl->unlock_shared(); }
 
 
+#ifdef _WIN32
 	event::event(type const Type, state const InitialState, string_view const Name):
 		handle(CreateEvent(nullptr, Type == type::manual, InitialState == state::signaled, EmptyToNull(null_terminated(Name))))
 	{
@@ -452,8 +708,178 @@ namespace os::concurrency
 #include "testing.hpp"
 
 #ifndef _WIN32
+#include "common/scope_exit.hpp"
+
+#include <filesystem>
+
+#include <sched.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
+
+namespace
+{
+	// Named mutexes are files, keep them in TMPDIR
+	class test_mutex_roots
+	{
+	public:
+		NONCOPYABLE(test_mutex_roots);
+
+		explicit test_mutex_roots(bool const HasRuntime = false)
+		{
+			string Temp;
+			REQUIRE(os::fs::GetTempPath(Temp));
+			auto Native = os::fs::to_native(path::join(Temp, L"far_mutex_test_XXXXXX"sv));
+			REQUIRE(mkdtemp(Native.data()));
+			m_Path = std::filesystem::canonical(Native);
+
+			os::concurrency::MutexRoots = { m_Path / "run", m_Path / "tmp" };
+			create_directory(m_Path / "run");
+			create_directory(m_Path / "tmp");
+
+			if (HasRuntime)
+				REQUIRE(!mkdir(runtime().c_str(), 0700));
+		}
+
+		~test_mutex_roots()
+		{
+			os::concurrency::MutexRoots = m_Roots;
+
+			std::error_code Error;
+			std::filesystem::remove_all(m_Path, Error);
+		}
+
+		std::filesystem::path runtime() const
+		{
+			return m_Path / "run" / std::to_string(geteuid());
+		}
+
+		std::filesystem::path runtime_locks() const
+		{
+			return runtime() / "far-manager-locks";
+		}
+
+		std::filesystem::path temporary_locks() const
+		{
+			return m_Path / "tmp" / ("far-manager-locks-" + std::to_string(geteuid()));
+		}
+
+	private:
+		os::concurrency::mutex_roots m_Roots{ os::concurrency::MutexRoots };
+		std::filesystem::path m_Path;
+	};
+
+	// Another process that can exchange signals with us. It never outlives the object.
+	class test_process
+	{
+	public:
+		NONCOPYABLE(test_process);
+
+		class channel
+		{
+		public:
+			explicit channel(int const Descriptor):
+				m_Descriptor(Descriptor)
+			{
+			}
+
+			bool send() const
+			{
+				const char Value{};
+				return ::send(m_Descriptor.native_handle(), &Value, sizeof(Value), MSG_NOSIGNAL) == sizeof(Value);
+			}
+
+			// False if the other side is gone
+			bool receive() const
+			{
+				char Value;
+				ssize_t Result;
+				do
+					Result = ::read(m_Descriptor.native_handle(), &Value, sizeof(Value));
+				while (Result < 0 && errno == EINTR);
+				return Result == sizeof(Value);
+			}
+
+			void close()
+			{
+				m_Descriptor.close();
+			}
+
+		private:
+			os::fs::detail::file_descriptor m_Descriptor;
+		};
+
+		explicit test_process(function_ref<bool(channel const&)> const Callable):
+			test_process(make_channels(), Callable)
+		{
+		}
+
+		~test_process()
+		{
+			if (m_Id > 0)
+				kill();
+		}
+
+		channel const& signals() const
+		{
+			return m_Channel;
+		}
+
+		void kill()
+		{
+			::kill(m_Id, SIGKILL);
+			(void)wait();
+		}
+
+		// True if Callable has returned true
+		bool wait()
+		{
+			int Status;
+			pid_t Result;
+			do
+				Result = waitpid(m_Id, &Status, 0);
+			while (Result < 0 && errno == EINTR);
+
+			m_Id = 0;
+			return Result > 0 && WIFEXITED(Status) && !WEXITSTATUS(Status);
+		}
+
+	private:
+		static std::array<int, 2> make_channels()
+		{
+			std::array<int, 2> Result;
+			REQUIRE(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, Result.data()));
+			return Result;
+		}
+
+		test_process(std::array<int, 2> const& Channels, function_ref<bool(channel const&)> const Callable):
+			m_Channel(Channels[0])
+		{
+			channel const ChildChannel(Channels[1]);
+
+			m_Id = fork();
+			REQUIRE(m_Id >= 0);
+
+			if (m_Id)
+				return;
+
+			auto Result = false;
+			try
+			{
+				m_Channel.close();
+				Result = Callable(ChildChannel);
+			}
+			catch (...)
+			{
+			}
+			_exit(Result? 0 : 1);
+		}
+
+		channel m_Channel;
+		pid_t m_Id{};
+	};
+}
 #endif
 
 TEST_CASE("platform.concurrency.make_name")
@@ -473,12 +899,7 @@ TEST_CASE("platform.concurrency.make_name")
 	REQUIRE(Name.ends_with(Suffix));
 }
 
-#ifdef _WIN32
 TEMPLATE_TEST_CASE("platform.concurrency.locking", "", os::critical_section, os::mutex, os::shared_mutex)
-#else
-// The others are not ported yet
-TEMPLATE_TEST_CASE("platform.concurrency.locking", "", os::critical_section)
-#endif
 {
 	std::atomic_int Cookie;
 	TestType Lock1, Lock2;
@@ -515,6 +936,370 @@ TEMPLATE_TEST_CASE("platform.concurrency.locking", "", os::critical_section)
 		REQUIRE(Cookie == 2);
 	}
 }
+
+TEST_CASE("platform.concurrency.shared_mutex")
+{
+	os::shared_mutex Mutex;
+
+	const auto try_lock = [&]
+	{
+		auto Result = false;
+		os::thread([&]
+		{
+			Result = Mutex.try_lock();
+			if (Result)
+				Mutex.unlock();
+		}).join();
+		return Result;
+	};
+
+	const auto try_lock_shared = [&]
+	{
+		auto Result = false;
+		os::thread([&]
+		{
+			Result = Mutex.try_lock_shared();
+			if (Result)
+				Mutex.unlock_shared();
+		}).join();
+		return Result;
+	};
+
+	REQUIRE(try_lock());
+	REQUIRE(try_lock_shared());
+
+	Mutex.lock_shared();
+	CHECK(!try_lock());
+	CHECK(try_lock_shared());
+	Mutex.unlock_shared();
+
+	Mutex.lock();
+	CHECK(!try_lock());
+	CHECK(!try_lock_shared());
+	Mutex.unlock();
+
+	REQUIRE(try_lock());
+}
+
+TEST_CASE("platform.concurrency.mutex")
+{
+#ifndef _WIN32
+	test_mutex_roots const Roots;
+#endif
+
+	// Unique, the tests can be running somewhere else too
+	const auto Name = os::make_name<os::mutex>(L"test"sv, str(os::get_current_thread_id()));
+
+	// No REQUIRE while something is waiting for the mutex: it would never be unlocked
+
+	SECTION("recursive")
+	{
+		const auto Named = GENERATE(false, true);
+		CAPTURE(Named);
+
+		os::mutex const First(Named? Name : L""s);
+		std::optional<os::mutex> SameName;
+		if (Named)
+			SameName.emplace(Name);
+		const auto& Second = Named? *SameName : First;
+
+		First.lock();
+		Second.lock();
+		First.lock();
+
+		os::event const Acquired(os::event::type::manual, os::event::state::nonsignaled);
+		os::thread Thread([&]
+		{
+			std::optional<os::mutex> Third;
+			if (Named)
+				Third.emplace(Name);
+
+			SCOPED_ACTION(std::scoped_lock)(Named? *Third : First);
+			Acquired.set();
+		});
+
+		CHECK(!Acquired.is_signaled(20ms));
+		First.unlock();
+		CHECK(!Acquired.is_signaled(20ms));
+
+		// It does not matter which instance is used
+		Second.unlock();
+		CHECK(!Acquired.is_signaled(20ms));
+		Second.unlock();
+
+		Thread.join();
+		REQUIRE(Acquired.is_signaled());
+		REQUIRE_THROWS_AS(First.unlock(), std::runtime_error);
+	}
+
+	SECTION("independent")
+	{
+		os::mutex const Named(Name), OtherName(Name + L'2'), Unnamed, OtherUnnamed;
+		SCOPED_ACTION(std::scoped_lock)(Named);
+		SCOPED_ACTION(std::scoped_lock)(Unnamed);
+
+		os::thread([&]
+		{
+			SCOPED_ACTION(std::scoped_lock)(OtherName);
+			SCOPED_ACTION(std::scoped_lock)(OtherUnnamed);
+		}).join();
+		SUCCEED();
+	}
+
+	SECTION("wrong owner")
+	{
+		os::mutex const Mutex(Name);
+		REQUIRE_THROWS_AS(Mutex.unlock(), std::runtime_error);
+
+		SCOPED_ACTION(std::scoped_lock)(Mutex);
+
+		auto Thrown = false;
+		os::thread([&]
+		{
+			try
+			{
+				Mutex.unlock();
+			}
+			catch (std::runtime_error const&)
+			{
+				Thrown = true;
+			}
+		}).join();
+
+		REQUIRE(Thrown);
+	}
+
+	SECTION("move")
+	{
+		os::mutex First(Name);
+		First.lock();
+
+		os::mutex const Second(std::move(First));
+		Second.unlock();
+
+		REQUIRE_THROWS_AS(First.lock(), std::runtime_error);
+	}
+}
+
+#ifndef _WIN32
+TEST_CASE("platform.concurrency.mutex.posix")
+{
+	const auto HasRuntime = GENERATE(false, true);
+	CAPTURE(HasRuntime);
+
+	test_mutex_roots const Roots(HasRuntime);
+	const auto Name =os::make_name<os::mutex>(L"test"sv, L"name"sv);
+
+	// The processes are always created before the mutexes and threads: an open file would be shared with them
+
+	SECTION("another process")
+	{
+		test_process Process([&](test_process::channel const& Channel)
+		{
+			// The environment does not matter
+			for (const auto& i: { "HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "TMPDIR" })
+			{
+				if (setenv(i, "/another", 1) != 0)
+					return false;
+			}
+
+			os::mutex const First(Name), Second(Name);
+			First.lock();
+			Second.lock();
+
+			if (!Channel.send() || !Channel.receive())
+				return false;
+
+			First.unlock();
+
+			if (!Channel.send() || !Channel.receive())
+				return false;
+
+			Second.unlock();
+
+			// Still alive
+			return Channel.receive();
+		});
+
+		REQUIRE(Process.signals().receive());
+
+		os::mutex const Mutex(Name);
+		os::event const Acquired(os::event::type::manual, os::event::state::nonsignaled);
+		os::thread Thread([&]{ SCOPED_ACTION(std::scoped_lock)(Mutex); Acquired.set(); });
+
+		CHECK(!Acquired.is_signaled(50ms));
+		CHECK(Process.signals().send());
+		CHECK(Process.signals().receive());
+		CHECK(!Acquired.is_signaled(50ms));
+		CHECK(Process.signals().send());
+
+		Thread.join();
+		REQUIRE(Process.signals().send());
+		REQUIRE(Process.wait());
+	}
+
+	SECTION("killed process")
+	{
+		test_process Process([&](test_process::channel const& Channel)
+		{
+			os::mutex const Mutex(Name);
+			Mutex.lock();
+			Mutex.lock();
+			return Channel.send() && Channel.receive();
+		});
+
+		REQUIRE(Process.signals().receive());
+
+		os::mutex const Mutex(Name);
+		os::event const Acquired(os::event::type::manual, os::event::state::nonsignaled);
+		os::thread Thread([&]{ SCOPED_ACTION(std::scoped_lock)(Mutex); Acquired.set(); });
+
+		CHECK(!Acquired.is_signaled(50ms));
+		Process.kill();
+		Thread.join();
+
+		// And it is usable again
+		SCOPED_ACTION(std::scoped_lock)(Mutex);
+		REQUIRE(Acquired.is_signaled());
+	}
+
+	SECTION("many processes and threads")
+	{
+		const auto Memory = mmap({}, sizeof(int), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+		REQUIRE(Memory != MAP_FAILED);
+		SCOPE_EXIT{ munmap(Memory, sizeof(int)); };
+
+		// Not atomic on purpose
+		auto& Counter = *static_cast<int*>(Memory);
+
+		constexpr auto Processes = 4, Threads = 2, Iterations = 200;
+
+		{
+			std::list<test_process> Children;
+			for (auto i = 0; i != Processes; ++i)
+			{
+				Children.emplace_back([&](test_process::channel const& Channel)
+				{
+					if (!Channel.receive())
+						return false;
+
+					const auto work = [&]
+					{
+						for (auto j = 0; j != Iterations; ++j)
+						{
+							// The file is opened and closed every time too
+							os::mutex const Mutex(Name);
+							SCOPED_ACTION(std::scoped_lock)(Mutex);
+
+							const auto Value = Counter;
+							sched_yield();
+							Counter = Value + 1;
+						}
+					};
+
+					std::vector<os::thread> Workers;
+					for (auto j = 0; j != Threads; ++j)
+						Workers.emplace_back(work);
+					Workers.clear();
+
+					return true;
+				});
+			}
+
+			for (const auto& i: Children)
+				REQUIRE(i.signals().send());
+
+			for (auto& i: Children)
+				REQUIRE(i.wait());
+		}
+
+		REQUIRE(Counter == Processes * Threads * Iterations);
+	}
+
+	SECTION("files")
+	{
+		using std::filesystem::perms;
+
+		const auto get_permissions = [](std::filesystem::path const& Path)
+		{
+			return std::filesystem::symlink_status(Path).permissions();
+		};
+
+		const auto get_error = [](string_view const MutexName)
+		{
+			try
+			{
+				os::mutex const Mutex(MutexName);
+				return 0;
+			}
+			catch (std::system_error const& e)
+			{
+				return e.code().value();
+			}
+		};
+
+		const auto Locks = HasRuntime? Roots.runtime_locks() : Roots.temporary_locks();
+		const auto File = Locks / "..%2Fa%25%0A\xC4\x85.lock";
+
+		{
+			os::mutex const Mutex(L"../a%\n\x105"sv);
+			SCOPED_ACTION(std::scoped_lock)(Mutex);
+			REQUIRE(is_regular_file(File));
+		}
+
+		// Never deleted
+		REQUIRE(is_regular_file(File));
+		REQUIRE(get_permissions(File) == (perms::owner_read | perms::owner_write));
+		REQUIRE(get_permissions(Locks) == perms::owner_all);
+
+		// Unnamed ones are not files
+		{
+			os::mutex const Mutex;
+			SCOPED_ACTION(std::scoped_lock)(Mutex);
+		}
+		REQUIRE(std::distance(std::filesystem::directory_iterator(Locks), {}) == 1);
+
+		REQUIRE(get_error(string(NAME_MAX, L'a')) == ENAMETOOLONG);
+		REQUIRE(get_error(L"a\0b"sv) == EINVAL);
+
+		// Links are not followed
+		create_symlink(File, Locks / "link.lock");
+		REQUIRE(get_error(L"link"sv) == ELOOP);
+
+		// Not a regular file
+		REQUIRE(!mkfifo((Locks / "pipe.lock").c_str(), 0600));
+		REQUIRE(get_error(L"pipe"sv) == EPERM);
+
+		const auto check_directory = [&](std::filesystem::path const& Path)
+		{
+			REQUIRE(get_error(Name) == 0);
+
+			// Others could do something there
+			permissions(Path, perms::group_exec, std::filesystem::perm_options::add);
+			REQUIRE(get_error(Name) == EPERM);
+			permissions(Path, perms::owner_all);
+			REQUIRE(get_error(Name) == 0);
+
+			const auto Moved = Path.parent_path() / "moved";
+			rename(Path, Moved);
+			create_directory_symlink(Moved, Path);
+			REQUIRE(get_error(Name) == ENOTDIR);
+
+			remove(Path);
+			rename(Moved, Path);
+		};
+
+		check_directory(Locks);
+
+		if (HasRuntime)
+		{
+			check_directory(Roots.runtime());
+			// No fallback
+			REQUIRE(!exists(Roots.temporary_locks()));
+		}
+	}
+}
+#endif
 
 TEST_CASE("platform.concurrency.thread.forwarding")
 {

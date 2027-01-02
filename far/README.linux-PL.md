@@ -145,10 +145,18 @@ Klawiatura (`keyboard`) w Linuksie:
 
 Tekst, czas i oczekiwanie w Linuksie:
 - Zmiana wielkości liter i klasy znaków używają locale `C.UTF-8`, niezależnie od ustawień użytkownika. Jeśli go nie ma, używane jest locale użytkownika, a w ostateczności tylko ASCII. Dla rzadkich znaków wyniki mogą się różnić od Windows.
-- Przeniesione: wątki, nienazwane zdarzenia, `wait_any`, `wait_all`, porównywanie binarne i funkcje czasu niezależne od locale użytkownika. Błędy wątków, zdarzeń i oczekiwania to `std::system_error`.
+- Przeniesione: wątki, muteksy, nienazwane zdarzenia, `wait_any`, `wait_all`, porównywanie binarne i funkcje czasu niezależne od locale użytkownika. Błędy wątków, muteksów, zdarzeń i oczekiwania to `std::system_error`.
 - Na `os::thread` można czekać razem ze zdarzeniami. Jest sygnalizowany, gdy jego funkcja się zakończyła, a jego obiekty `thread_local` zostały zniszczone, `join` czeka na sam wątek. `get_id` to identyfikator systemowy, ten sam co w `/proc/self/task`. Działający wątek potrzebuje dwóch deskryptorów.
 - `wait_all` resetuje zdarzenia automatyczne dopiero wtedy, gdy wszystko jest sygnalizowane jednocześnie. Jeśli dokładnie w tym momencie inny wątek przejmie jedno z nich, pozostałe są ustawiane ponownie, więc przez chwilę mogą wyglądać na zresetowane. Dwa razy ten sam uchwyt to `EINVAL`.
-- Nieprzeniesione, błędy linkera: muteksy (`os::mutex`, `os::shared_mutex`), timery, sortowanie językowe i niezmienne (invariant), wyszukiwanie rozmyte, locale użytkownika. Nazwane zdarzenia kończą się błędem `ENOTSUP`.
+- `os::mutex` jest rekurencyjny, także przez różne obiekty o tej samej nazwie. Nazwane działają między procesami tego samego użytkownika: `configdb` otwiera pod nimi bazy danych.
+  - Są to blokady `flock` na plikach `<nazwa>.lock` w `/run/user/<uid>/far-manager-locks`, a jeśli nie ma `/run/user/<uid>`, w `/tmp/far-manager-locks-<uid>`. System zwalnia je, gdy proces się kończy, nawet po `SIGKILL`. Nie ma odpowiednika `WAIT_ABANDONED`.
+  - Środowisko (`HOME`, `XDG_*`, `TMPDIR`) nie jest używane, więc wszystkie procesy użytkownika znajdują te same pliki. Wyjątki to procesy, które widzą inny `/run/user` lub `/tmp`, np. w kontenerach, oraz chwila, gdy `/run/user/<uid>` pojawia się lub znika (pierwsze logowanie, ostatnie wylogowanie) podczas używania muteksu.
+  - Katalogi i pliki muszą należeć do użytkownika i być niedostępne dla innych, dowiązania nie są śledzone. Wszystko inne to błąd, zwykle `EPERM`, bez przechodzenia na inną ścieżkę. Inny użytkownik może więc uniemożliwić blokowanie, tworząc wcześniej ten katalog w `/tmp`, ale nie może na nie wpłynąć w żaden inny sposób.
+  - Far nigdy nie usuwa pustych plików. Nie należy ich usuwać, gdy Far działa: stary i nowy plik to różne blokady. Ich czas jest aktualizowany przy każdym użyciu, żeby okresowe czyszczenie `/tmp` nie ruszało tych używanych.
+  - Inaczej niż w Windows, wątek, który zakończył się bez odblokowania, nie zwalnia muteksu, dopóki nie zakończy się proces lub nie zostaną zniszczone wszystkie obiekty o tej nazwie. Obiektów utworzonych przed `fork` nie należy używać w procesie potomnym.
+  - Nie jest to `handle`: `wait`, `is_signaled`, `wait_any` i `wait_all` z muteksem, samym lub razem z czymkolwiek innym, to błędy kompilacji. Far ich nie używa.
+- `os::shared_mutex` to `std::shared_mutex`: w obrębie jednego procesu, nierekurencyjny.
+- Nieprzeniesione, błędy linkera: timery, sortowanie językowe i niezmienne (invariant), wyszukiwanie rozmyte, locale użytkownika. Nazwane zdarzenia kończą się błędem `ENOTSUP`.
 
 Wyrażenia regularne (`RegExp`) w Linuksie:
 - To oryginalny silnik, działają też jego oryginalne testy. W testach `exception.cpp` jest kompilowany bez logowania i śladów stosu (`EXCEPTION_NO_LOG_AND_TRACER`), bo `log` i `tracer` nie są przeniesione. Sam Far nigdy nie używa tego trybu.
