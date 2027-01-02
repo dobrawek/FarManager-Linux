@@ -1816,7 +1816,7 @@ bool Edit::ProcessMouse(const MOUSE_EVENT_RECORD *MouseEvent)
 		const auto CurrentTime = std::chrono::steady_clock::now();
 
 		if (
-			CurrentTime - PrevDoubleClick <= std::chrono::milliseconds(GetDoubleClickTime()) &&
+			CurrentTime - PrevDoubleClick <= get_double_click_time() &&
 			IsMouseButtonEvent(MouseEvent->dwEventFlags) &&
 			PrevPosition == MouseEvent->dwMousePosition
 		)

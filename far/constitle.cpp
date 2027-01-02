@@ -47,6 +47,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "mix.hpp"
 
 // Platform:
+#include "platform.hpp"
 #include "platform.concurrency.hpp"
 #include "platform.env.hpp"
 #include "platform.security.hpp"
@@ -70,7 +71,7 @@ static string expand_title_variables(string_view const Str)
 
 	static const auto Version = version_to_string(build::version());
 	static const auto Platform = build::platform();
-	static const auto Pid = str(GetCurrentProcessId());
+	static const auto Pid = str(os::get_current_process_id());
 
 	const auto IsAdmin = os::security::is_admin()? msg(lng::MFarTitleAddonsAdmin) : L""sv;
 

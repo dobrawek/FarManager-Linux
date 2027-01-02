@@ -65,15 +65,19 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // Common:
 #include "common.hpp"
 #include "common/algorithm.hpp"
+#include "common/scope_exit.hpp"
 #include "common/string_utils.hpp"
 #include "common/uuid.hpp"
 
 // External:
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <share.h>
+#else
 #include <linux/fs.h>
 #include <sys/ioctl.h>
 #include <sys/statvfs.h>
+#include <sys/xattr.h>
 #endif
 
 //----------------------------------------------------------------------------
@@ -3420,6 +3424,334 @@ WARNING_POP()
 		return unlink(Path.c_str()) == 0 || errno == ENOENT;
 	}
 
+	// Write is a parameter only to make the rare results testable
+	static bool write_all(int const Descriptor, std::string_view Data, auto const& Write)
+	{
+		while (!Data.empty())
+		{
+			const auto Written = Write(Descriptor, Data.data(), Data.size());
+			if (Written == -1)
+			{
+				if (errno == EINTR)
+					continue;
+
+				return false;
+			}
+
+			// No error and no progress: trying again could take forever
+			if (!Written)
+			{
+				errno = EIO;
+				return false;
+			}
+
+			Data.remove_prefix(Written);
+		}
+
+		return true;
+	}
+
+	// For replacing a file with another one: the access to it must not change
+	static bool copy_access(int const From, struct stat const& FromStatus, int const To)
+	{
+		struct stat ToStatus;
+		if (fstat(To, &ToStatus) != 0)
+			return false;
+
+		if ((FromStatus.st_uid != ToStatus.st_uid || FromStatus.st_gid != ToStatus.st_gid) && fchown(To, FromStatus.st_uid, FromStatus.st_gid) != 0)
+			return false;
+
+		const auto AclName = "system.posix_acl_access";
+
+		// It could have been inherited from the directory
+		if (fremovexattr(To, AclName) != 0 && errno != ENODATA && errno != ENOTSUP)
+			return false;
+
+		const auto NamesSize = flistxattr(From, nullptr, 0);
+		if (NamesSize == -1 && errno != ENOTSUP)
+			return false;
+
+		if (NamesSize > 0)
+		{
+			std::string Names(NamesSize, '\0');
+			const auto RealNamesSize = flistxattr(From, Names.data(), Names.size());
+			if (RealNamesSize == -1)
+				return false;
+
+			Names.resize(RealNamesSize);
+
+			for (size_t Pos = 0; Pos < Names.size();)
+			{
+				const std::string Name = Names.c_str() + Pos;
+				Pos += Name.size() + 1;
+
+				// The rest is managed by the system
+				if (Name != AclName && !Name.starts_with("user."))
+					continue;
+
+				const auto Size = fgetxattr(From, Name.c_str(), nullptr, 0);
+				if (Size == -1)
+					return false;
+
+				std::vector<char> Value(Size);
+				const auto RealSize = fgetxattr(From, Name.c_str(), Value.data(), Value.size());
+				if (RealSize == -1 || fsetxattr(To, Name.c_str(), Value.data(), RealSize, 0) != 0)
+					return false;
+			}
+		}
+
+		if (fstat(To, &ToStatus) != 0)
+			return false;
+
+		// No set-user-ID and set-group-ID: writing to the file would have removed them too
+		const auto Mode = FromStatus.st_mode & 0777;
+		return (ToStatus.st_mode & 07777) == Mode || fchmod(To, Mode) == 0;
+	}
+
+	bool copy_file(string_view const ExistingFileName, string_view const NewFileName, progress_routine const ProgressRoutine, DWORD const CopyFlags)
+	{
+		if (CopyFlags)
+		{
+			errno = ENOTSUP;
+			return false;
+		}
+
+		const auto close_descriptor = [](int const Descriptor)
+		{
+			const auto Error = errno;
+			close(Descriptor);
+			errno = Error;
+		};
+
+		// O_NONBLOCK: do not wait for the other side if it is a FIFO
+		const auto Source = open(native_path(ExistingFileName).c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+		if (Source == -1)
+			return false;
+
+		SCOPE_EXIT{ close_descriptor(Source); };
+
+		struct stat SourceStatus;
+		if (fstat(Source, &SourceStatus) != 0)
+			return false;
+
+		if (!S_ISREG(SourceStatus.st_mode))
+		{
+			errno = S_ISDIR(SourceStatus.st_mode)? EISDIR : ENOTSUP;
+			return false;
+		}
+
+		const auto same_object = [](struct stat const& a, struct stat const& b){ return a.st_dev == b.st_dev && a.st_ino == b.st_ino; };
+
+		auto To = native_path(NewFileName);
+
+		// Nothing is ever written to the existing file, this is to make sure that we are allowed to.
+		// It also stays open until the end: otherwise its inode number could be reused and same_object would be wrong.
+		const auto Previous = open(To.c_str(), O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+		if (Previous == -1 && errno != ENOENT)
+			return false;
+
+		const auto Replace = Previous != -1;
+		SCOPE_EXIT{ if (Replace) close_descriptor(Previous); };
+
+		struct stat PreviousStatus{};
+		if (Replace)
+		{
+			if (fstat(Previous, &PreviousStatus) != 0)
+				return false;
+
+			if (!S_ISREG(PreviousStatus.st_mode))
+			{
+				errno = ENOTSUP;
+				return false;
+			}
+
+			if (same_object(SourceStatus, PreviousStatus))
+			{
+				errno = EINVAL;
+				return false;
+			}
+
+			// The target must be replaced, not the link to it
+			const auto RealPath = realpath(To.c_str(), nullptr);
+			if (!RealPath)
+				return false;
+
+			SCOPE_EXIT{ free(RealPath); };
+			To = RealPath;
+		}
+
+		const auto NamePos = To.rfind('/') + 1;
+		const auto Name = To.substr(NamePos);
+		if (Name.empty())
+		{
+			errno = To.empty()? ENOENT : EISDIR;
+			return false;
+		}
+
+		// The directory itself can be renamed while we are copying
+		const auto Directory = open(NamePos? To.substr(0, NamePos).c_str() : ".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+		if (Directory == -1)
+			return false;
+
+		SCOPE_EXIT{ close_descriptor(Directory); };
+
+		const auto is_still = [&](std::string const& ObjectName, struct stat const& ObjectStatus)
+		{
+			struct stat Status;
+			return fstatat(Directory, ObjectName.c_str(), &Status, AT_SYMLINK_NOFOLLOW) == 0 && same_object(Status, ObjectStatus);
+		};
+
+		auto OutputName = Name;
+		auto Output = -1;
+
+		if (Replace)
+		{
+			// The existing file is replaced only when the new one is ready
+			static std::atomic<unsigned> Counter;
+
+			do
+			{
+				OutputName = ".far-" + std::to_string(getpid()) + '-' + std::to_string(Counter++) + ".tmp";
+				Output = openat(Directory, OutputName.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+			}
+			while (Output == -1 && errno == EEXIST);
+		}
+		else
+		{
+			// The copy is never more accessible than the source
+			Output = openat(Directory, OutputName.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, SourceStatus.st_mode & 0777);
+		}
+
+		if (Output == -1)
+			return false;
+
+		SCOPE_EXIT{ if (Output != -1) close_descriptor(Output); };
+
+		struct stat OutputStatus;
+		if (fstat(Output, &OutputStatus) != 0)
+			return false;
+
+		auto RemoveOutput = true;
+
+		// Also if ProgressRoutine throws.
+		// It can rename or replace anything, so the name alone is not enough.
+		SCOPE_EXIT
+		{
+			if (!RemoveOutput)
+				return;
+
+			const auto Error = errno;
+
+			if (is_still(OutputName, OutputStatus))
+				unlinkat(Directory, OutputName.c_str(), 0);
+
+			errno = Error;
+		};
+
+		if (Replace && !copy_access(Previous, PreviousStatus, Output))
+			return false;
+
+		auto Stopped = false;
+
+		const auto transfer = [&]
+		{
+			const uint64_t TotalSize = SourceStatus.st_size;
+			uint64_t Transferred = 0;
+			auto Quiet = !ProgressRoutine;
+
+			const auto report = [&](DWORD const Reason)
+			{
+				if (Quiet)
+					return true;
+
+				// The size can change while we are copying
+				const auto Size = std::max(TotalSize, Transferred);
+
+				switch (ProgressRoutine(Size, Transferred, Size, Transferred, 1, Reason))
+				{
+				case PROGRESS_CONTINUE:
+					return true;
+
+				case PROGRESS_QUIET:
+					Quiet = true;
+					return true;
+
+				case PROGRESS_STOP:
+					Stopped = true;
+					[[fallthrough]];
+				case PROGRESS_CANCEL:
+				default:
+					errno = ECANCELED;
+					return false;
+				}
+			};
+
+			if (!report(CALLBACK_STREAM_SWITCH))
+				return false;
+
+			std::vector<char> Buffer(1024 * 1024);
+
+			for (;;)
+			{
+				const auto Size = read(Source, Buffer.data(), Buffer.size());
+				if (Size == -1)
+				{
+					if (errno == EINTR)
+						continue;
+
+					return false;
+				}
+
+				if (!Size)
+					break;
+
+				if (!write_all(Output, { Buffer.data(), static_cast<size_t>(Size) }, write))
+					return false;
+
+				Transferred += Size;
+
+				if (!report(CALLBACK_CHUNK_FINISHED))
+					return false;
+			}
+
+			// Not all file systems allow that
+			const timespec Times[]{ SourceStatus.st_atim, SourceStatus.st_mtim };
+			return futimens(Output, Times) == 0 || errno == EPERM;
+		};
+
+		// PROGRESS_STOP is an explicit request to keep the incomplete copy
+		if (!transfer() && !Stopped)
+			return false;
+
+		// Otherwise a system crash could leave neither the old data nor the new
+		if (Replace && fsync(Output) != 0)
+			return false;
+
+		// Some file systems report write errors only here
+		if (close(std::exchange(Output, -1)) != 0)
+			return false;
+
+		// Something else has taken the place, and nobody asked to overwrite that
+		if (!is_still(OutputName, OutputStatus) || (Replace && !is_still(Name, PreviousStatus)))
+		{
+			errno = EBUSY;
+			return false;
+		}
+
+		if (Replace && renameat(Directory, OutputName.c_str(), Directory, Name.c_str()) != 0)
+			return false;
+
+		RemoveOutput = false;
+
+		if (Stopped)
+		{
+			errno = ECANCELED;
+			return false;
+		}
+
+		return true;
+	}
+
 	bool move_file(string_view const ExistingFileName, string_view const NewFileName, DWORD const Flags)
 	{
 		// If it is not possible to rename, it fails with EXDEV regardless of MOVEFILE_COPY_ALLOWED
@@ -3765,6 +4097,16 @@ WARNING_POP()
 		return Char && Char != L'/';
 #endif
 	}
+
+	file_ptr open_stream(string_view const FileName, bool const Write)
+	{
+#ifdef _WIN32
+		return file_ptr(_wfsopen(nt_path(FileName).c_str(), Write? L"wb" : L"rb", _SH_DENYWR));
+#else
+		// There are no mandatory locks
+		return file_ptr(fopen(native_path(FileName).c_str(), Write? "wbe" : "rbe"));
+#endif
+	}
 }
 
 #ifdef ENABLE_TESTS
@@ -3812,6 +4154,9 @@ TEST_CASE("drives")
 
 #include <filesystem>
 
+#include <signal.h>
+#include <sys/resource.h>
+
 namespace
 {
 	// Everything is created in TMPDIR and deleted at the end
@@ -3858,6 +4203,15 @@ namespace
 		for (const auto& i: os::fs::enum_files(Mask))
 			REQUIRE(Result.emplace(i.FileName).second);
 
+		return Result;
+	}
+
+	std::string contents(string_view const Name)
+	{
+		const auto Stream = os::fs::open_stream(Name, false);
+		REQUIRE(Stream);
+		std::string Result(4 * 1024 * 1024, '\0');
+		Result.resize(fread(Result.data(), 1, Result.size(), Stream.get()));
 		return Result;
 	}
 }
@@ -3920,6 +4274,382 @@ TEST_CASE("fs.posix.names")
 	REQUIRE(!os::fs::delete_file(Dir / L"a\0b"sv));
 	REQUIRE(!os::fs::delete_file({}));
 	REQUIRE(os::fs::is_file(Dir / L"a"sv));
+}
+
+TEST_CASE("fs.posix.open_stream")
+{
+	temp_directory const Dir;
+	const auto Name = Dir / L"a\\b:\x1F600"sv;
+
+	errno = 0;
+	REQUIRE(!os::fs::open_stream(Name, false));
+	REQUIRE(errno == ENOENT);
+
+	// The second pass must truncate
+	for (const auto& Data: { "12\r\n34"sv, "5\n"sv })
+	{
+		{
+			const auto Stream = os::fs::open_stream(Name, true);
+			REQUIRE(Stream);
+			REQUIRE(fcntl(fileno(Stream.get()), F_GETFD) & FD_CLOEXEC);
+			REQUIRE(fwrite(Data.data(), 1, Data.size(), Stream.get()) == Data.size());
+		}
+
+		const auto Stream = os::fs::open_stream(Name, false);
+		REQUIRE(Stream);
+		char Buffer[16];
+		REQUIRE((std::string_view(Buffer, fread(Buffer, 1, std::size(Buffer), Stream.get())) == Data));
+	}
+
+	REQUIRE(names(Dir / L"*"sv) == std::set<string>{ L"a\\b:\x1F600"s });
+	REQUIRE(!os::fs::open_stream(Dir / L"missing/a"sv, true));
+	REQUIRE(!os::fs::open_stream({}, false));
+}
+
+TEST_CASE("fs.posix.copy_file")
+{
+	temp_directory const Dir;
+
+	const auto read_all = [&](string_view const Name){ return contents(Dir / Name); };
+
+	// More than one block
+	std::string Data(2 * 1024 * 1024 + 123, '\0');
+	for (size_t i = 0; i != Data.size(); ++i)
+		Data[i] = static_cast<char>(i * 7 + i / 4096);
+
+	const auto Source = Dir / L"source\\1"sv;
+	REQUIRE(create(Source, Data));
+	REQUIRE(chmod(Dir.native("source\\1").c_str(), 0400) == 0);
+	const timespec Times[]{ { 1000000000, 0 }, { 1100000000, 0 } };
+	REQUIRE(utimensat(AT_FDCWD, Dir.native("source\\1").c_str(), Times, 0) == 0);
+
+	REQUIRE(os::fs::copy_file(Source, Dir / L"copy"sv, nullptr, 0));
+	REQUIRE((read_all(L"copy"sv) == Data));
+
+	struct stat Status;
+	REQUIRE(stat(Dir.native("copy").c_str(), &Status) == 0);
+	REQUIRE((Status.st_mode & 0777) == 0400);
+	REQUIRE(Status.st_mtim.tv_sec == 1100000000);
+
+	// Overwriting, also through a link
+	REQUIRE(create(Dir / L"other"sv, std::string(3 * 1024 * 1024, 'x')));
+	REQUIRE(symlink("other", Dir.native("link").c_str()) == 0);
+	REQUIRE(os::fs::copy_file(Source, Dir / L"link"sv, nullptr, 0));
+	REQUIRE((read_all(L"other"sv) == Data));
+	REQUIRE(lstat(Dir.native("link").c_str(), &Status) == 0);
+	REQUIRE(S_ISLNK(Status.st_mode));
+
+	// Copying to itself must not destroy the data
+	REQUIRE(!os::fs::copy_file(Dir / L"other"sv, Dir / L"link"sv, nullptr, 0));
+	REQUIRE(errno == EINVAL);
+	REQUIRE((read_all(L"other"sv) == Data));
+
+	// Progress
+	{
+		uint64_t Last = 0;
+		size_t Calls = 0;
+		const auto Progress = [&](uint64_t const Total, uint64_t const Transferred, uint64_t, uint64_t, DWORD, DWORD const Reason) -> DWORD
+		{
+			REQUIRE(Total == Data.size());
+			REQUIRE(Transferred >= Last);
+			REQUIRE(Reason == (Calls? CALLBACK_CHUNK_FINISHED : CALLBACK_STREAM_SWITCH));
+			Last = Transferred;
+			++Calls;
+			return PROGRESS_CONTINUE;
+		};
+		REQUIRE(os::fs::copy_file(Source, Dir / L"progress"sv, Progress, 0));
+		REQUIRE(Last == Data.size());
+		REQUIRE(Calls > 2u);
+	}
+
+	for (const auto Result: { PROGRESS_CANCEL, PROGRESS_STOP, PROGRESS_QUIET })
+	{
+		size_t Calls = 0;
+		const auto Progress = [&](uint64_t, uint64_t const Transferred, uint64_t, uint64_t, DWORD, DWORD) -> DWORD
+		{
+			++Calls;
+			return Transferred? Result : PROGRESS_CONTINUE;
+		};
+
+		const auto Name = Dir / L"interrupted"sv;
+		REQUIRE(os::fs::copy_file(Source, Name, Progress, 0) == (Result == PROGRESS_QUIET));
+		if (Result != PROGRESS_QUIET)
+			REQUIRE(errno == ECANCELED);
+
+		REQUIRE(Calls == 2u);
+		REQUIRE(os::fs::exists(Name) == (Result != PROGRESS_CANCEL));
+		REQUIRE(os::fs::delete_file(Name));
+	}
+
+	// Errors
+	REQUIRE(!os::fs::copy_file(Dir / L"missing"sv, Dir / L"new"sv, nullptr, 0));
+	REQUIRE(errno == ENOENT);
+	REQUIRE(!os::fs::copy_file(Dir.path(), Dir / L"new"sv, nullptr, 0));
+	REQUIRE(errno == EISDIR);
+	REQUIRE(!os::fs::copy_file(Source, Dir.path(), nullptr, 0));
+	REQUIRE(mkfifo(Dir.native("fifo").c_str(), 0600) == 0);
+	REQUIRE(!os::fs::copy_file(Dir / L"fifo"sv, Dir / L"new"sv, nullptr, 0));
+	REQUIRE(errno == ENOTSUP);
+	REQUIRE(!os::fs::copy_file(Source, Dir / L"new"sv, nullptr, 1));
+	REQUIRE(errno == ENOTSUP);
+	REQUIRE(!os::fs::exists(Dir / L"new"sv));
+}
+
+TEST_CASE("fs.posix.write_all")
+{
+	std::string Result;
+	size_t Calls = 0;
+
+	REQUIRE(os::fs::write_all(-1, "12345"sv, [&](int, const char* const Data, size_t const Size) -> ssize_t
+	{
+		if (!Calls++)
+		{
+			errno = EINTR;
+			return -1;
+		}
+
+		const auto Written = std::min(Size, size_t{ 2 });
+		Result.append(Data, Written);
+		return Written;
+	}));
+	REQUIRE(Result == "12345"sv);
+	REQUIRE(Calls == 4u);
+
+	Calls = 0;
+	errno = 0;
+	REQUIRE(!os::fs::write_all(-1, "12345"sv, [&](int, const char*, size_t) -> ssize_t { ++Calls; return 0; }));
+	REQUIRE(errno == EIO);
+	REQUIRE(Calls == 1u);
+}
+
+TEST_CASE("fs.posix.copy_file.data_safety")
+{
+	const std::string Data(2400000, 'n');
+
+	struct test_exception {};
+
+	enum class action { cancel, except, write_error };
+	enum class target { file, symlink, hardlink, none };
+
+	for (const auto Action: { action::cancel, action::except, action::write_error })
+	for (const auto Target: { target::file, target::symlink, target::hardlink, target::none })
+	for (const auto AfterFirstChunk: { false, true })
+	{
+		CAPTURE(static_cast<int>(Action), static_cast<int>(Target), AfterFirstChunk);
+
+		temp_directory const Dir;
+		REQUIRE(create(Dir / L"source"sv, Data));
+
+		struct stat Before{};
+		if (Target != target::none)
+		{
+			REQUIRE(create(Dir / L"file"sv, "previous"sv));
+			REQUIRE(chmod(Dir.native("file").c_str(), 0640) == 0);
+			REQUIRE(link(Dir.native("file").c_str(), Dir.native("hardlink").c_str()) == 0);
+			REQUIRE(mkdir(Dir.native("sub").c_str(), 0700) == 0);
+			REQUIRE(symlink("../file", Dir.native("sub/symlink").c_str()) == 0);
+			REQUIRE(stat(Dir.native("file").c_str(), &Before) == 0);
+		}
+
+		const auto NamesBefore = names(Dir / L"*"sv);
+
+		const auto Progress = [&](uint64_t, uint64_t const Transferred, uint64_t, uint64_t, DWORD, DWORD) -> DWORD
+		{
+			if (Action == action::write_error || (AfterFirstChunk && !Transferred))
+				return PROGRESS_CONTINUE;
+
+			if (Action == action::except)
+				throw test_exception{};
+
+			return PROGRESS_CANCEL;
+		};
+
+		const auto Name = Dir / (Target == target::symlink? L"sub/symlink"sv : Target == target::hardlink? L"hardlink"sv : L"file"sv);
+
+		auto Result = false;
+		auto Thrown = false;
+		auto Error = 0;
+
+		{
+			rlimit OldLimit;
+			REQUIRE(getrlimit(RLIMIT_FSIZE, &OldLimit) == 0);
+			const auto OldHandler = signal(SIGXFSZ, SIG_IGN);
+
+			SCOPE_EXIT
+			{
+				setrlimit(RLIMIT_FSIZE, &OldLimit);
+				signal(SIGXFSZ, OldHandler);
+			};
+
+			if (Action == action::write_error)
+			{
+				auto Limit = OldLimit;
+				Limit.rlim_cur = AfterFirstChunk? 1500000 : 0;
+				REQUIRE(setrlimit(RLIMIT_FSIZE, &Limit) == 0);
+			}
+
+			try
+			{
+				Result = os::fs::copy_file(Dir / L"source"sv, Name, Progress, 0);
+				Error = errno;
+			}
+			catch (test_exception const&)
+			{
+				Thrown = true;
+			}
+		}
+
+		REQUIRE(!Result);
+		REQUIRE(Thrown == (Action == action::except));
+		if (!Thrown)
+			REQUIRE(Error == (Action == action::cancel? ECANCELED : EFBIG));
+
+		// Neither the temporary file nor the incomplete copy
+		REQUIRE(names(Dir / L"*"sv) == NamesBefore);
+
+		if (Target == target::none)
+			continue;
+
+		REQUIRE(names(Dir / L"sub/*"sv) == std::set<string>{ L"symlink"s });
+
+		for (const auto& i: { "file"sv, "hardlink"sv, "sub/symlink"sv })
+		{
+			struct stat After;
+			REQUIRE(stat(Dir.native(i).c_str(), &After) == 0);
+			REQUIRE(After.st_ino == Before.st_ino);
+			REQUIRE(After.st_mode == Before.st_mode);
+			REQUIRE(After.st_mtim.tv_sec == Before.st_mtim.tv_sec);
+			REQUIRE(After.st_mtim.tv_nsec == Before.st_mtim.tv_nsec);
+		}
+
+		REQUIRE(contents(Dir / L"file"sv) == "previous"sv);
+
+		struct stat Link;
+		REQUIRE(lstat(Dir.native("sub/symlink").c_str(), &Link) == 0);
+		REQUIRE(S_ISLNK(Link.st_mode));
+	}
+}
+
+TEST_CASE("fs.posix.copy_file.replace")
+{
+	const std::string Data(2400000, 'n');
+
+	for (const auto Stop: { false, true })
+	{
+		temp_directory const Dir;
+		REQUIRE(create(Dir / L"source"sv, Data));
+		REQUIRE(create(Dir / L"file"sv, "previous"sv));
+		REQUIRE(chmod(Dir.native("file").c_str(), 0640) == 0);
+		REQUIRE(link(Dir.native("file").c_str(), Dir.native("hardlink").c_str()) == 0);
+		REQUIRE(mkdir(Dir.native("sub").c_str(), 0700) == 0);
+		REQUIRE(symlink("../file", Dir.native("sub/symlink").c_str()) == 0);
+
+		const auto HasAttributes = setxattr(Dir.native("file").c_str(), "user.far", "42", 2, 0) == 0;
+		if (!HasAttributes)
+			REQUIRE(errno == ENOTSUP);
+
+		const auto NamesBefore = names(Dir / L"*"sv);
+
+		const auto Progress = [&](uint64_t, uint64_t const Transferred, uint64_t, uint64_t, DWORD, DWORD) -> DWORD
+		{
+			return Stop && Transferred? PROGRESS_STOP : PROGRESS_CONTINUE;
+		};
+
+		REQUIRE(os::fs::copy_file(Dir / L"source"sv, Dir / L"sub/symlink"sv, Progress, 0) == !Stop);
+		if (Stop)
+			REQUIRE(errno == ECANCELED);
+
+		const auto Result = contents(Dir / L"file"sv);
+		REQUIRE(!Result.empty());
+		REQUIRE((Result.size() < Data.size()) == Stop);
+		REQUIRE(Data.starts_with(Result));
+
+		struct stat Status;
+		REQUIRE(lstat(Dir.native("sub/symlink").c_str(), &Status) == 0);
+		REQUIRE(S_ISLNK(Status.st_mode));
+		REQUIRE(stat(Dir.native("file").c_str(), &Status) == 0);
+		REQUIRE((Status.st_mode & 07777) == 0640);
+
+		if (HasAttributes)
+		{
+			char Value[2];
+			REQUIRE(getxattr(Dir.native("file").c_str(), "user.far", Value, std::size(Value)) == 2);
+			REQUIRE(std::string_view(Value, std::size(Value)) == "42"sv);
+		}
+
+		// The file is replaced, not rewritten
+		REQUIRE(contents(Dir / L"hardlink"sv) == "previous"sv);
+
+		REQUIRE(names(Dir / L"*"sv) == NamesBefore);
+		REQUIRE(names(Dir / L"sub/*"sv) == std::set<string>{ L"symlink"s });
+	}
+
+	temp_directory const Dir;
+	REQUIRE(create(Dir / L"source"sv, Data));
+
+	// Being able to replace a file does not mean being allowed to change it
+	if (geteuid() != 0)
+	{
+		REQUIRE(create(Dir / L"readonly"sv, "previous"sv));
+		REQUIRE(chmod(Dir.native("readonly").c_str(), 0400) == 0);
+		REQUIRE(!os::fs::copy_file(Dir / L"source"sv, Dir / L"readonly"sv, nullptr, 0));
+		REQUIRE(errno == EACCES);
+		REQUIRE(contents(Dir / L"readonly"sv) == "previous"sv);
+	}
+
+	REQUIRE(symlink("missing", Dir.native("broken").c_str()) == 0);
+	REQUIRE(!os::fs::copy_file(Dir / L"source"sv, Dir / L"broken"sv, nullptr, 0));
+	REQUIRE(!os::fs::copy_file(Dir / L"source"sv, Dir / L"missing/"sv, nullptr, 0));
+	REQUIRE(!os::fs::exists(Dir / L"missing"sv));
+}
+
+TEST_CASE("fs.posix.copy_file.interference")
+{
+	const std::string Data(2400000, 'n');
+
+	// The progress routine moves the destination away and optionally puts something else there
+	for (const auto Existing: { false, true })
+	for (const auto Occupy: { false, true })
+	for (const auto Result: { PROGRESS_CONTINUE, PROGRESS_CANCEL, PROGRESS_STOP })
+	{
+		CAPTURE(Existing, Occupy, Result);
+
+		temp_directory const Dir;
+		REQUIRE(create(Dir / L"source"sv, Data));
+		if (Existing)
+			REQUIRE(create(Dir / L"file"sv, "previous"sv));
+
+		auto Done = false;
+		const auto Progress = [&](uint64_t, uint64_t const Transferred, uint64_t, uint64_t, DWORD, DWORD) -> DWORD
+		{
+			if (!Transferred)
+				return PROGRESS_CONTINUE;
+
+			if (!std::exchange(Done, true))
+			{
+				REQUIRE(rename(Dir.native("file").c_str(), Dir.native("moved").c_str()) == 0);
+				if (Occupy)
+					REQUIRE(create(Dir / L"file"sv, "other"sv));
+			}
+
+			return Result;
+		};
+
+		REQUIRE(!os::fs::copy_file(Dir / L"source"sv, Dir / L"file"sv, Progress, 0));
+		REQUIRE(errno == (Result == PROGRESS_CANCEL? ECANCELED : EBUSY));
+
+		std::set<string> Expected{ L"source"s, L"moved"s };
+		if (Occupy)
+			Expected.emplace(L"file"s);
+
+		REQUIRE(names(Dir / L"*"sv) == Expected);
+
+		if (Occupy)
+			REQUIRE(contents(Dir / L"file"sv) == "other"sv);
+
+		if (Existing)
+			REQUIRE(contents(Dir / L"moved"sv) == "previous"sv);
+	}
 }
 
 TEST_CASE("fs.posix.attributes")

@@ -130,30 +130,43 @@ READY_SRCS = \
 	colormix.cpp \
 	common.tests.cpp \
 	components.cpp \
+	configdb.cpp \
 	console_session.cpp \
+	constitle.cpp \
 	ctrlobj.cpp \
 	cvtname.cpp \
 	desktop.cpp \
+	dialog.cpp \
 	dirmix.cpp \
+	dizlist.cpp \
 	dlgedit.cpp \
+	edit.cpp \
 	eol.cpp \
 	FarDlgBuilder.cpp \
 	farversion.cpp \
+	fastfind.cpp \
+	filefilter.cpp \
+	filefilterparams.cpp \
 	filemasks.cpp \
 	filepanels.cpp \
 	filetype.cpp \
+	fnparse.cpp \
 	foldtree.cpp \
 	format.cpp \
 	global.cpp \
 	grabber.cpp \
 	headers.cpp \
 	help.cpp \
+	hilight.cpp \
+	history.cpp \
 	hmenu.cpp \
 	keybar.cpp \
 	language.cpp \
 	lockscrn.cpp \
+	macro.cpp \
 	main.cpp \
 	manager.cpp \
+	map_file.cpp \
 	menubar.cpp \
 	message.cpp \
 	mkdir.cpp \
@@ -161,11 +174,13 @@ READY_SRCS = \
 	namelist.cpp \
 	palette.cpp \
 	panel.cpp \
+	panelmix.cpp \
 	pathmix.cpp \
 	platform.chrono.cpp \
 	platform.env.cpp \
 	platform.fs.cpp \
 	platform.security.cpp \
+	plugins.cpp \
 	plugsettings.cpp \
 	poscache.cpp \
 	preservelongname.cpp \
@@ -177,9 +192,14 @@ READY_SRCS = \
 	scrbuf.cpp \
 	scrobj.cpp \
 	scrsaver.cpp \
+	setcolor.cpp \
 	shortcuts.cpp \
+	sqlitedb.cpp \
 	tinyxml.cpp \
 	tvar.cpp \
+	uchardet.cpp \
+	usermenu.cpp \
+	vmenu.cpp \
 	vmenu2.cpp \
 	window.cpp \
 
@@ -197,11 +217,13 @@ check: $(patsubst %.cpp,$(OBJDIR)%.o,$(READY_SRCS))
 TEST_SRCS = \
 	cvtname.cpp \
 	dirmix.cpp \
+	edit.cpp \
 	filepanels.cpp \
 	pathmix.cpp \
 	platform.chrono.cpp \
 	platform.env.cpp \
 	platform.fs.cpp \
+	vmenu.cpp \
 
 TEST_RUNNER = $(OBJDIR)testing_native
 TEST_OBJS = $(TEST_RUNNER).o $(patsubst %.cpp,$(OBJDIR)%.o,$(TEST_SRCS))

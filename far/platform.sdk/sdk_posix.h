@@ -136,10 +136,15 @@ using LPSECURITY_ATTRIBUTES = SECURITY_ATTRIBUTES*;
 #define FILE_ATTRIBUTE_PINNED                0x00080000
 #define FILE_ATTRIBUTE_UNPINNED              0x00100000
 #define FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS 0x00400000
+#define FILE_ATTRIBUTE_STRICTLY_SEQUENTIAL   0x20000000
 
 // os::fs::find_data::ReparseTag and PluginPanelItem::ReparseTag
 #define IO_REPARSE_TAG_MOUNT_POINT 0xA0000003
 #define IO_REPARSE_TAG_SYMLINK     0xA000000C
+#define IO_REPARSE_TAG_DEDUP       0x80000013
+
+// Code page identifiers, stored in the settings and exposed to plugins, e.g. EditorInfo::CodePage
+#define CP_UTF8 65001
 
 // Parameters of os::fs::file::Open
 #define GENERIC_READ    0x80000000
@@ -179,6 +184,15 @@ using LPSECURITY_ATTRIBUTES = SECURITY_ATTRIBUTES*;
 #define FILE_BEGIN   0
 #define FILE_CURRENT 1
 #define FILE_END     2
+
+// os::fs::progress_routine
+#define CALLBACK_CHUNK_FINISHED 0
+#define CALLBACK_STREAM_SWITCH  1
+
+#define PROGRESS_CONTINUE 0
+#define PROGRESS_CANCEL   1
+#define PROGRESS_STOP     2
+#define PROGRESS_QUIET    3
 
 // os::fs::move_file
 #define MOVEFILE_REPLACE_EXISTING 0x00000001

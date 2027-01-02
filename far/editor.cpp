@@ -2762,7 +2762,7 @@ bool Editor::ProcessMouse(const MOUSE_EVENT_RECORD *MouseEvent)
 		const auto CurrentTime = std::chrono::steady_clock::now();
 
 		if (
-			CurrentTime - EditorPrevDoubleClick <= std::chrono::milliseconds(GetDoubleClickTime()) &&
+			CurrentTime - EditorPrevDoubleClick <= get_double_click_time() &&
 			IsMouseButtonEvent(MouseEvent->dwEventFlags) &&
 			EditorPrevPosition == MouseEvent->dwMousePosition
 		)

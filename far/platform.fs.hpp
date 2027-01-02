@@ -44,6 +44,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // Common:
 #include "common/enumerator.hpp"
 #include "common/function_ref.hpp"
+#include "common/smart_ptr.hpp"
 
 // External:
 
@@ -642,10 +643,8 @@ namespace os::fs
 		DWORD CallbackReason
 	)>;
 
-#ifdef _WIN32
 	[[nodiscard]]
 	bool copy_file(string_view ExistingFileName, string_view NewFileName, progress_routine ProgressRoutine, DWORD CopyFlags);
-#endif
 
 	[[nodiscard]]
 	bool move_file(string_view ExistingFileName, string_view NewFileName, DWORD Flags = 0);
@@ -769,6 +768,11 @@ namespace os::fs
 	bool get_allocation_size(string_view FileName, unsigned long long& AllocationSize);
 
 	bool is_valid_path_char(wchar_t Char);
+
+	// For the libraries that work only with FILE*. The mode is always binary, the error code is in errno.
+	// Write creates a new file or truncates the existing one.
+	[[nodiscard]]
+	file_ptr open_stream(string_view FileName, bool Write);
 }
 
 #endif // PLATFORM_FS_HPP_1094D8B6_7681_46C8_9C08_C5253376E988

@@ -3032,27 +3032,37 @@ wchar_t VMenu::GetHighlights(const menu_item_ex* const Item) const
 	return HiTextHotkey(get_item_text(*Item), Ch)? Ch : 0;
 }
 
+// Reserves the hotkey and its counterparts in the other case and layout.
+// Returns false if it is already in use.
+static bool register_hotkey(std::unordered_set<wchar_t>& Used, wchar_t const Hotkey, auto const& Upper, auto const& Lower, auto const& OtherLayout)
+{
+	if (!Used.emplace(Upper(Hotkey)).second)
+		return false;
+
+	Used.emplace(Lower(Hotkey));
+
+	const auto OtherHotkey = OtherLayout(Hotkey);
+	Used.emplace(Upper(OtherHotkey));
+	Used.emplace(Lower(OtherHotkey));
+
+	return true;
+}
+
 void VMenu::AssignHighlights(const menu_layout& Layout)
 {
 	if (!CheckFlags(VMENU_AUTOHIGHLIGHT)) return;
 
-	static_assert(sizeof(wchar_t) == 2, "512 MB for a bitset is too much, rewrite it.");
-	std::bitset<std::numeric_limits<wchar_t>::max() + 1> Used;
+	std::unordered_set<wchar_t> Used;
 
 	const auto RegisterHotkey = [&](wchar_t const Hotkey)
 	{
-		const auto Upper = upper(Hotkey);
-		if (Used[Upper])
-			return false;
-
-		Used[Upper] = true;
-		Used[lower(Hotkey)] = true;
-
-		const auto OtherHotkey = KeyToKeyLayout(Hotkey);
-		Used[upper(OtherHotkey)] = true;
-		Used[lower(OtherHotkey)] = true;
-
-		return true;
+		return register_hotkey(
+			Used,
+			Hotkey,
+			[](wchar_t const Char){ return upper(Char); },
+			[](wchar_t const Char){ return lower(Char); },
+			[](wchar_t const Char){ return static_cast<wchar_t>(KeyToKeyLayout(Char)); }
+		);
 	};
 
 	const auto SetItemHotkey{ [](auto& Item, const wchar_t Hotkey, const size_t HotkeyVisualPos)
@@ -3617,6 +3627,41 @@ int VMenu::SafeGetItemAnnotationStart(const menu_item_ex& Item) const
 #ifdef ENABLE_TESTS
 
 #include "testing.hpp"
+
+TEST_CASE("menu.register_hotkey")
+{
+	const auto Upper = [](wchar_t const Char){ return Char == L'я'? L'Я' : Char >= L'a' && Char <= L'z'? static_cast<wchar_t>(Char - L'a' + L'A') : Char; };
+	const auto Lower = [](wchar_t const Char){ return Char == L'Я'? L'я' : Char >= L'A' && Char <= L'Z'? static_cast<wchar_t>(Char - L'A' + L'a') : Char; };
+	// The same physical key
+	const auto OtherLayout = [](wchar_t const Char){ return Char == L'я' || Char == L'Я'? L'Z' : Char; };
+
+	std::unordered_set<wchar_t> Used;
+	const auto Register = [&](wchar_t const Char){ return register_hotkey(Used, Char, Upper, Lower, OtherLayout); };
+
+	REQUIRE(Register(L'a'));
+	REQUIRE(!Register(L'a'));
+	REQUIRE(!Register(L'A'));
+
+	REQUIRE(Register(L'B'));
+	REQUIRE(!Register(L'b'));
+
+	REQUIRE(Register(L'я'));
+	REQUIRE(!Register(L'Я'));
+	REQUIRE(!Register(L'z'));
+	REQUIRE(!Register(L'Z'));
+
+	REQUIRE(Register(L'&'));
+	REQUIRE(Register(L'\xFFFF'));
+	REQUIRE(!Register(L'\xFFFF'));
+
+#ifndef _WIN32
+	// Must not clash with U+0031, which has the same lower 16 bits
+	REQUIRE(Register(L'\x10031'));
+	REQUIRE(!Register(L'\x10031'));
+	REQUIRE(Register(L'\x10FFFF'));
+#endif
+	REQUIRE(Register(L'1'));
+}
 
 TEST_CASE("find.nearest.selectable.item")
 {

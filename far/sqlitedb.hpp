@@ -144,6 +144,9 @@ protected:
 		void BindImpl(bytes_view Value) const;
 		void BindImpl(unsigned int const Value)  const { return BindImpl(static_cast<int>(Value)); }
 		void BindImpl(unsigned long long const Value) const { return BindImpl(static_cast<long long>(Value)); }
+		// int64_t and uintptr_t on LP64 platforms
+		void BindImpl(long const Value) const { return BindImpl(static_cast<long long>(Value)); }
+		void BindImpl(unsigned long const Value) const { return BindImpl(static_cast<unsigned long long>(Value)); }
 
 		sqlite::sqlite3* db() const;
 

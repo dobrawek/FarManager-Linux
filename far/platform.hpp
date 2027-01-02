@@ -351,6 +351,16 @@ namespace os
 	}
 
 	[[nodiscard]]
+	inline DWORD get_current_process_id()
+	{
+#ifdef _WIN32
+		return GetCurrentProcessId();
+#else
+		return getpid();
+#endif
+	}
+
+	[[nodiscard]]
 	handle OpenCurrentThread();
 
 	[[nodiscard]]

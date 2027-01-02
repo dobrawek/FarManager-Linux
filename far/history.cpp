@@ -566,7 +566,11 @@ history_return_type History::ProcessMenu(string& strStr, UUID* const Uuid, strin
 			if (SelectedRecord.type != HR_EXTERNAL && SelectedRecord.type != HR_EXTERNAL_WAIT
 				&& RetCode != HRT_CTRLENTER && ((m_TypeHistory == HISTORYTYPE_FOLDER && SelectedRecord.uuid.empty()) || m_TypeHistory == HISTORYTYPE_VIEW) && !os::fs::exists(SelectedRecord.name))
 			{
+#ifdef _WIN32
 				SetLastError(ERROR_FILE_NOT_FOUND);
+#else
+				errno = ENOENT;
+#endif
 				const auto ErrorState = os::last_error();
 
 				if (SelectedRecord.type == HR_EDITOR && m_TypeHistory == HISTORYTYPE_VIEW) // Edit? тогда спросим и если надо создадим

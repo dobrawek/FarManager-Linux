@@ -912,6 +912,20 @@ void highlight::configuration::HiEdit(int MenuPos)
 	}
 }
 
+// "MarkChar" used to contain both the mark character and the inheritance flag.
+// "Mark" is the main storage of the mark now, but we still store the first character in "MarkChar" for compatibility:
+static constexpr uint32_t legacy_mark_char(string_view const Mark, bool const Inherit)
+{
+	const auto Char = Mark.empty()? wchar_t{} : Mark.front();
+	const auto Char16 = static_cast<uint16_t>(Char);
+
+	return make_integer<uint32_t>(
+		// There is no room for anything beyond 16 bits. 0 is "no character", truncation would give a wrong one.
+		Char16 == Char? Char16 : uint16_t{},
+		make_integer<uint16_t, uint8_t>(Inherit? 0xff : 0, 0)
+	);
+}
+
 static void SaveHighlight(HierarchicalConfig& cfg, const HierarchicalConfig::key& key, FileFilterParams const& Item)
 {
 	filters::SaveFilter(cfg, key.get(), Item);
@@ -926,12 +940,7 @@ static void SaveHighlight(HierarchicalConfig& cfg, const HierarchicalConfig::key
 
 	cfg.SetValue(key, names::Mark, Colors.Mark.Mark);
 
-	// "MarkChar" used to contain both the mark character and the inheritance flag.
-	// "Mark" is the main storage of the mark now, but we still store the first character in "MarkChar" for compatibility:
-	cfg.SetValue(key, names::MarkChar, make_integer<uint32_t>(
-		uint16_t{ Colors.Mark.Mark.empty()? wchar_t{} : Colors.Mark.Mark.front() },
-		make_integer<uint16_t, uint8_t>(Colors.Mark.Inherit? 0xff : 0, 0))
-	);
+	cfg.SetValue(key, names::MarkChar, legacy_mark_char(Colors.Mark.Mark, Colors.Mark.Inherit));
 	cfg.SetValue(key, names::ContinueProcessing, Item.GetContinueProcessing());
 }
 
@@ -977,3 +986,22 @@ void highlight::configuration::Save(bool Always)
 		}
 	}
 }
+
+#ifdef ENABLE_TESTS
+
+#include "testing.hpp"
+
+TEST_CASE("highlight.legacy_mark_char")
+{
+	STATIC_REQUIRE(legacy_mark_char({}, false) == 0u);
+	STATIC_REQUIRE(legacy_mark_char({}, true) == 0x00FF0000u);
+	STATIC_REQUIRE(legacy_mark_char(L"*"sv, false) == 0x0000002Au);
+	STATIC_REQUIRE(legacy_mark_char(L"*+"sv, true) == 0x00FF002Au);
+	STATIC_REQUIRE(legacy_mark_char(L"\xFFFF"sv, true) == 0x00FFFFFFu);
+
+#ifndef _WIN32
+	STATIC_REQUIRE(legacy_mark_char(L"\x1F4C1"sv, false) == 0u);
+	STATIC_REQUIRE(legacy_mark_char(L"\x1F4C1"sv, true) == 0x00FF0000u);
+#endif
+}
+#endif

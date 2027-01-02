@@ -5876,7 +5876,7 @@ intptr_t Dialog::SendMessage(intptr_t Msg,intptr_t Param1,void* Param2)
 				SMALL_RECT Rect;
 				if (GetItemRect(Param1,Rect))
 				{
-					*static_cast<PSMALL_RECT>(Param2) = Rect;
+					*static_cast<SMALL_RECT*>(Param2) = Rect;
 					return TRUE;
 				}
 			}

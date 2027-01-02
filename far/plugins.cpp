@@ -149,7 +149,7 @@ bool PluginManager::plugin_less::operator()(const Plugin* a, const Plugin* b) co
 static void EnsureLuaCpuCompatibility()
 {
 // All AMD64 processors have SSE2
-#ifndef _WIN64
+#if defined _WIN32 && !defined _WIN64
 	if (IsProcessorFeaturePresent(PF_XMMI64_INSTRUCTIONS_AVAILABLE))
 		return;
 
@@ -413,10 +413,16 @@ void PluginManager::LoadFactories()
 	os::fs::find_data FindData;
 	ScTree.SetFindPath(path::join(Global->g_strFarPath, L"Adapters"sv), L"*"sv);
 
+#ifdef _WIN32
+	const auto AdapterMask = L"*.dll"sv;
+#else
+	const auto AdapterMask = L"*.so"sv;
+#endif
+
 	string filename;
 	while (ScTree.GetNextName(FindData, filename))
 	{
-		if (CmpName(L"*.dll"sv, filename, false) && !(FindData.Attributes & FILE_ATTRIBUTE_DIRECTORY))
+		if (CmpName(AdapterMask, filename, false) && !(FindData.Attributes & FILE_ATTRIBUTE_DIRECTORY))
 		{
 			if (auto CustomModel = CreateCustomPluginFactory(this, filename))
 			{

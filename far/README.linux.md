@@ -38,6 +38,10 @@ Rules:
 - Invalid UTF-8 bytes in names are mapped to U+DC80 - U+DCFF and back.
 - `FILE_ATTRIBUTE_READONLY` means no write permissions, `FILE_ATTRIBUTE_HIDDEN` - a leading dot, `FILE_ATTRIBUTE_REPARSE_POINT` - a symlink.
 - Creation time can be read, but not set.
+- `copy_file` copies the contents, permissions (subject to `umask`, new files only) and the access and modification times of regular files. Holes are written as zeros. Flags are not supported.
+  - An existing file is replaced with a complete copy, never rewritten: after an error, cancellation or exception it is intact. Links to it stay links. Its other hard links keep the old contents. Only `PROGRESS_STOP` replaces it with an incomplete copy.
+  - The replacement keeps the owner, permissions, ACL and `user.*` attributes of the existing file. If that is not possible, or if files cannot be created in its directory, it is an error.
+  - If the destination is moved or replaced during the copying, it is `EBUSY` and nothing is overwritten. A killed process can leave `.far-*.tmp` next to an existing file, or an incomplete new one.
 
 Paths (`pathmix`, `cvtname`) on Linux:
 - The only separator is `/`. `\` and `:` are ordinary characters, there are no drives, UNC paths or `\\?\` prefixes. An absolute path is `root_type::posix`.
@@ -60,6 +64,14 @@ Directories (`dirmix`) on Linux:
 - The tests cover `TestFolder`, `CutToExistingParent` and the code that `FarChDir` and `CreatePath` call (`change_directory`, `create_path`). The console notification and `TreeList::AddTreeName` are compiled, but cannot be linked or tested until `interf`, `console` and `treelist` are ported.
 - Not ported: `drivemix`. `drives_set` can contain only the letters A - Z, and an empty set would silently disable the drive menu and the search on all drives. Linux mount points need a different type there and in the code that uses it.
 
+User interface and settings on Linux:
+- Dialogs, menus, edit controls, filters, highlighting, history, macros, the plugin manager and the databases compile, but there is no terminal backend (`console`, `interf`, `keyboard`) yet, so none of them can be run.
+- The tests cover the edit controls, `use_forward_slashes`, `open_stream`, `copy_file` and the hotkey reservation in menus. `configdb`, `fnparse`, `hilight`, `map_file`, `plugins` and `sqlitedb` are only compiled: their tests cannot be linked until `console`, `log` and others are ported.
+- The double click time is 500 ms, the default one in Windows: terminals do not expose it.
+- Key codes have only 16 bits for a character, so characters above U+FFFF cannot be keys yet. In the highlighting settings they are stored in `Mark`, and the legacy `MarkChar` is 0.
+- The `S` modifier of list files (`!@S!`) does not change `\`: it is a part of the name.
+- Plugin adapters are `Adapters/*.so`.
+
 Plugins on Linux. Run in the `plugins` directory:
 
 | Command | Action |
@@ -76,7 +88,7 @@ Plugins on Linux. Run in the `plugins` directory:
 - Link with `-z defs`: an API that is not ported is a build error.
 
 Startup (`main.cpp`) on Linux:
-- It compiles, but cannot be linked or run yet: most of what it calls is in the units that are not ported, e.g. `console`, `configdb`, `plugins`, `treelist`, `exception_handler`.
+- It compiles, but cannot be linked or run yet: much of what it calls is in the units that are not ported, e.g. `console`, `interf`, `treelist`, `exception_handler`.
 - The arguments are read from `/proc/self/cmdline`: they can be needed before `main()`.
 - Only `-` starts a switch: `/` starts a path. Use `./-name` for names that start with `-`.
 - Default profile: `$XDG_CONFIG_HOME/Far Manager/Profile` (`~/.config`), local profile: `$XDG_STATE_HOME/Far Manager/Profile` (`~/.local/state`). Missing directories are created with the default permissions (`umask`), not with 0700 recommended by the XDG specification. The tests create them in the same way as `InitProfile`, but `InitProfile` itself cannot be run yet.

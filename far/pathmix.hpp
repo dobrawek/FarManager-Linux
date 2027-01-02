@@ -190,6 +190,8 @@ void DeleteEndSlash(wchar_t* Path) = delete;
 inline void ReplaceSlashToBackslash(string &strStr) { std::ranges::replace(strStr, L'/', L'\\'); }
 #endif
 inline void ReplaceBackslashToSlash(string &strStr) { std::ranges::replace(strStr, L'\\', L'/'); }
+// For paths, unlike ReplaceBackslashToSlash: where the separator is already a slash, a backslash is a part of the name
+void use_forward_slashes(string& Path);
 
 bool ContainsSlash(string_view Str);
 [[nodiscard]]

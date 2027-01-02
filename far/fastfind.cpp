@@ -66,8 +66,10 @@ namespace
 	{
 		if ((Key&(KEY_ALT | KEY_RALT)))// && Key!=(KEY_ALT|0x3C))
 		{
-			if (rec.Event.KeyEvent.uChar.UnicodeChar && (Key&KEY_MASKF) != rec.Event.KeyEvent.uChar.UnicodeChar) //???
-				Key = (Key & 0xFFF10000) | rec.Event.KeyEvent.uChar.UnicodeChar;   //???
+			// A key code has only 16 bits for the character, wchar_t can be wider
+			const DWORD Char = rec.Event.KeyEvent.uChar.UnicodeChar;
+			if (Char && Char <= 0xFFFF && (Key&KEY_MASKF) != Char) //???
+				Key = (Key & 0xFFF10000) | Char;   //???
 		}
 
 		return Key;
@@ -174,7 +176,11 @@ bool FastFind::ProcessKey(const Manager::Key& Key)
 		if ((LocalKey() < 32 || LocalKey() >= 65536) &&
 			none_of(LocalKey(), KEY_BS, KEY_CTRLY, KEY_RCTRLY, KEY_CTRLBS, KEY_RCTRLBS, KEY_CTRLINS, KEY_CTRLNUMPAD0, KEY_SHIFTINS, KEY_SHIFTNUMPAD0) &&
 			!IsModifKey(LocalKey()) &&
-			!(any_of(LocalKey(), KEY_KILLFOCUS, KEY_GOTFOCUS) && IsWindowsVistaOrGreater()) // Mantis #2903
+			!(any_of(LocalKey(), KEY_KILLFOCUS, KEY_GOTFOCUS)
+#ifdef _WIN32
+				&& IsWindowsVistaOrGreater()
+#endif
+				) // Mantis #2903
 			)
 		{
 			m_KeyToProcess = LocalKey;

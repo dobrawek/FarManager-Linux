@@ -737,9 +737,27 @@ bool equal_paths(string_view const Path1, string_view const Path2)
 #endif
 }
 
+void use_forward_slashes([[maybe_unused]] string& Path)
+{
+#ifdef _WIN32
+	ReplaceBackslashToSlash(Path);
+#endif
+}
+
 #ifdef ENABLE_TESTS
 
 #include "testing.hpp"
+
+TEST_CASE("path.use_forward_slashes")
+{
+	auto Path = L"/dir\\sub/a\\b"s;
+	use_forward_slashes(Path);
+#ifdef _WIN32
+	REQUIRE(Path == L"/dir/sub/a/b"sv);
+#else
+	REQUIRE((Path == L"/dir\\sub/a\\b"sv));
+#endif
+}
 
 TEST_CASE("path.equal_paths")
 {

@@ -38,6 +38,10 @@ Zasady:
 - Bajty nazw niebędące poprawnym UTF-8 są zamieniane na U+DC80 - U+DCFF i z powrotem.
 - `FILE_ATTRIBUTE_READONLY` oznacza brak praw do zapisu, `FILE_ATTRIBUTE_HIDDEN` - kropkę na początku nazwy, `FILE_ATTRIBUTE_REPARSE_POINT` - dowiązanie symboliczne.
 - Czas utworzenia można odczytać, ale nie ustawić.
+- `copy_file` kopiuje zawartość, uprawnienia (z uwzględnieniem `umask`, tylko dla nowych plików) oraz czasy dostępu i modyfikacji zwykłych plików. Dziury są zapisywane jako zera. Flagi nie są obsługiwane.
+  - Istniejący plik jest zastępowany kompletną kopią, a nie nadpisywany: po błędzie, anulowaniu lub wyjątku pozostaje nienaruszony. Dowiązania symboliczne do niego pozostają dowiązaniami. Jego inne twarde dowiązania zachowują starą zawartość. Tylko `PROGRESS_STOP` zastępuje go niekompletną kopią.
+  - Nowy plik zachowuje właściciela, uprawnienia, ACL i atrybuty `user.*` zastępowanego. Jeśli to niemożliwe albo w jego katalogu nie można tworzyć plików, jest to błąd.
+  - Jeśli plik docelowy zostanie w trakcie kopiowania przeniesiony lub zastąpiony, wynikiem jest `EBUSY` i nic nie jest nadpisywane. Zabity proces może zostawić `.far-*.tmp` obok istniejącego pliku albo niekompletny nowy plik.
 
 Ścieżki (`pathmix`, `cvtname`) w Linuksie:
 - Jedynym separatorem jest `/`. `\` i `:` to zwykłe znaki, nie ma dysków, ścieżek UNC ani prefiksów `\\?\`. Ścieżka bezwzględna to `root_type::posix`.
@@ -60,6 +64,14 @@ Katalogi (`dirmix`) w Linuksie:
 - Testy obejmują `TestFolder`, `CutToExistingParent` oraz kod wywoływany przez `FarChDir` i `CreatePath` (`change_directory`, `create_path`). Powiadomienie konsoli i `TreeList::AddTreeName` kompilują się, ale nie da się ich zlinkować ani przetestować, dopóki nie zostaną przeniesione `interf`, `console` i `treelist`.
 - Nieprzeniesione: `drivemix`. `drives_set` mieści tylko litery A - Z, a pusty zbiór po cichu wyłączyłby menu dysków i wyszukiwanie na wszystkich dyskach. Punkty montowania Linuksa wymagają innego typu tam i w kodzie, który z niego korzysta.
 
+Interfejs użytkownika i ustawienia w Linuksie:
+- Dialogi, menu, pola edycji, filtry, kolorowanie plików, historia, makra, menedżer wtyczek i bazy danych kompilują się, ale nie ma jeszcze obsługi terminala (`console`, `interf`, `keyboard`), więc niczego z tego nie da się uruchomić.
+- Testy obejmują pola edycji, `use_forward_slashes`, `open_stream`, `copy_file` i rezerwowanie skrótów w menu. `configdb`, `fnparse`, `hilight`, `map_file`, `plugins` i `sqlitedb` są tylko kompilowane: ich testów nie da się zlinkować, dopóki nie zostaną przeniesione `console`, `log` i inne.
+- Czas podwójnego kliknięcia to 500 ms, czyli wartość domyślna w Windows: terminale go nie udostępniają.
+- Kody klawiszy mają tylko 16 bitów na znak, więc znaki powyżej U+FFFF nie mogą być jeszcze klawiszami. W ustawieniach kolorowania plików są zapisywane w `Mark`, a dawne `MarkChar` ma wartość 0.
+- Modyfikator `S` plików listy (`!@S!`) nie zmienia `\`: jest to część nazwy.
+- Adaptery wtyczek to `Adapters/*.so`.
+
 Wtyczki w Linuksie. Polecenia należy uruchamiać w katalogu `plugins`:
 
 | Polecenie | Działanie |
@@ -76,7 +88,7 @@ Wtyczki w Linuksie. Polecenia należy uruchamiać w katalogu `plugins`:
 - Linkowanie z `-z defs`: użycie nieprzeniesionego API jest błędem kompilacji lub linkowania.
 
 Uruchamianie (`main.cpp`) w Linuksie:
-- Kompiluje się, ale nie da się go jeszcze zlinkować ani uruchomić: większość wywoływanego kodu jest w nieprzeniesionych plikach, np. `console`, `configdb`, `plugins`, `treelist`, `exception_handler`.
+- Kompiluje się, ale nie da się go jeszcze zlinkować ani uruchomić: duża część wywoływanego kodu jest w nieprzeniesionych plikach, np. `console`, `interf`, `treelist`, `exception_handler`.
 - Argumenty są czytane z `/proc/self/cmdline`: mogą być potrzebne jeszcze przed `main()`.
 - Tylko `-` rozpoczyna przełącznik: `/` rozpoczyna ścieżkę. Nazwy zaczynające się od `-` należy podawać jako `./-nazwa`.
 - Domyślny profil: `$XDG_CONFIG_HOME/Far Manager/Profile` (`~/.config`), profil lokalny: `$XDG_STATE_HOME/Far Manager/Profile` (`~/.local/state`). Brakujące katalogi są tworzone z domyślnymi uprawnieniami (`umask`), a nie z zalecanymi przez specyfikację XDG 0700. Testy tworzą je tak samo jak `InitProfile`, ale samego `InitProfile` nie da się jeszcze uruchomić.

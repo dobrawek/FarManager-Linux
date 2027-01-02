@@ -60,14 +60,13 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "tinyxml.hpp"
 
 // Platform:
+#include "platform.fs.hpp"
 
 // Common:
 #include "common/2d/point.hpp"
 
 // External:
 #include "format.hpp"
-
-#include <share.h>
 
 //----------------------------------------------------------------------------
 
@@ -203,7 +202,7 @@ static void ConfigurePalette()
 
 static void list_themes(function_ref<void(string_view, string_view)> const Processor)
 {
-	const auto ThemesPath = path::join(Global->g_strFarPath, L"Addons\\Colors\\Interface"sv);
+	const auto ThemesPath = path::join(Global->g_strFarPath, L"Addons"sv, L"Colors"sv, L"Interface"sv);
 	for (const auto& i: os::fs::enum_files(path::join(ThemesPath, L"*.farconfig"sv)))
 	{
 		Processor(name_ext(i.FileName).first, path::join(ThemesPath, i.FileName));
@@ -212,7 +211,7 @@ static void list_themes(function_ref<void(string_view, string_view)> const Proce
 
 static void load_theme(string_view const File, tinyxml::XMLDocument& Document)
 {
-	const file_ptr XmlFile(_wfsopen(nt_path(File).c_str(), L"rb", _SH_DENYWR));
+	const auto XmlFile = os::fs::open_stream(File, false);
 	if (!XmlFile)
 		throw far_exception(far::format(L"Error opening file \"{}\": {}"sv, File, os::format_errno(errno)));
 

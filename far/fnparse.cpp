@@ -345,7 +345,7 @@ static void MakeListFile(panel_ptr const& Panel, string& ListFileName, bool cons
 			inplace::quote(strFileName);
 
 		if (UseForwardSlash)
-			ReplaceBackslashToSlash(strFileName);
+			use_forward_slashes(strFileName);
 	};
 
 	ListFileName = MakeTemp();

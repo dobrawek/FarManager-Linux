@@ -121,6 +121,17 @@ private:
 DWORD IsMouseButtonPressed();
 bool while_mouse_button_pressed(function_ref<bool(DWORD)> Action);
 bool IsMouseButtonEvent(DWORD EventFlags);
+
+inline std::chrono::milliseconds get_double_click_time()
+{
+#ifdef _WIN32
+	return std::chrono::milliseconds(GetDoubleClickTime());
+#else
+	// Terminals do not expose this setting. The value is the same as the default one in Windows.
+	return 500ms;
+#endif
+}
+
 int get_wheel_threshold(int ConfigValue);
 int get_wheel_scroll_lines(int ConfigValue);
 int get_wheel_scroll_chars(int ConfigValue);
@@ -130,9 +141,17 @@ string InputRecordToText(const INPUT_RECORD *Rec);
 string KeyToText(unsigned int Key);
 string KeyToLocalizedText(unsigned int Key);
 string KeysListToLocalizedText(std::span<unsigned int const> Keys);
+
+namespace detail
+{
+	// A key is either a KEY_* constant or a character. The signedness of the latter depends on the platform.
+	constexpr unsigned int key_code(unsigned int const Key) { return Key; }
+	constexpr unsigned int key_code(wchar_t const Char) { return static_cast<unsigned int>(Char); }
+}
+
 string KeysToLocalizedText(auto const... Keys)
 {
-	return KeysListToLocalizedText({{ Keys... }});
+	return KeysListToLocalizedText({{ detail::key_code(Keys)... }});
 }
 unsigned int InputRecordToKey(const INPUT_RECORD *Rec);
 bool KeyToInputRecord(int Key, INPUT_RECORD *Rec);

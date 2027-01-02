@@ -868,7 +868,7 @@ bool KeyMacro::AddMacro(const UUID& PluginId, const MacroAddMacroV1* Data)
 		PluginId,
 		{std::bit_cast<void*>(Data->Callback)},
 		Data->Id,
-		Priority
+		static_cast<long long>(Priority)
 	};
 	FarMacroCall fmc{ sizeof(fmc), std::size(values), values };
 	OpenMacroPluginInfo info{ MCT_ADDMACRO, &fmc };

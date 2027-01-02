@@ -492,13 +492,23 @@ class SQLiteDb::implementation
 public:
 	static database_ptr open(string_view const Name, const std::pair<busy_handler, void*>& BusyHandler, bool Writable = true)
 	{
+#ifdef _WIN32
+		const auto NativeName = encoding::utf8::get_bytes(Name);
+#else
+		// Names are not necessarily valid UTF-8 here
+		const auto NativeName = os::fs::to_native(Name);
+		// For SQLite an empty name means a temporary database, i.e. everything would be silently lost
+		if (NativeName.empty() && !Name.empty())
+			throw_exception(Name, SQLITE_CANTOPEN);
+#endif
+
 		database_ptr Db;
 
 		int Attempts = 0;
 
 		for (;;)
 		{
-			const auto Result = sqlite::sqlite3_open_v2(encoding::utf8::get_bytes(Name).c_str(), std::out_ptr(Db), Writable? SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE : SQLITE_OPEN_READONLY, nullptr);
+			const auto Result = sqlite::sqlite3_open_v2(NativeName.c_str(), std::out_ptr(Db), Writable? SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE : SQLITE_OPEN_READONLY, nullptr);
 			if (Result == SQLITE_OK)
 				break;
 
@@ -526,7 +536,7 @@ public:
 
 		if (WAL && !os::fs::can_create_file_in(path::parent_path(Path))) // can't open db -- copy to %TEMP%
 		{
-			const auto TmpDbPath = concat(MakeTemp(), str(GetCurrentProcessId()), L'-', PointToName(Path));
+			const auto TmpDbPath = concat(MakeTemp(), str(os::get_current_process_id()), L'-', PointToName(Path));
 			if (!os::fs::copy_file(Path, TmpDbPath, nullptr, 0))
 				throw_exception(Path, SQLITE_READONLY);
 

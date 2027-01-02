@@ -67,8 +67,6 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "format.hpp"
 #include "tinyxml.hpp"
 
-#include <share.h>
-
 //----------------------------------------------------------------------------
 
 static const auto XmlDocumentRootName = "farconfig";
@@ -78,7 +76,7 @@ class representation_source
 public:
 	explicit representation_source(string_view const File)
 	{
-		const file_ptr XmlFile(_wfsopen(nt_path(File).c_str(), L"rb", _SH_DENYWR));
+		const auto XmlFile = os::fs::open_stream(File, false);
 		if (!XmlFile)
 			throw far_known_exception(far::format(L"Error opening file \"{}\": {}"sv, File, os::format_errno(errno)));
 
@@ -131,6 +129,11 @@ static void SetAttribute(tinyxml::XMLElement& Element, const char* Name, T const
 		else
 			Element.SetAttribute(Name, null_terminated_t(StrValue).c_str());
 	}
+	else if constexpr (std::same_as<T, long long>)
+		// int64_t is not necessarily long long
+		Element.SetAttribute(Name, static_cast<int64_t>(Value));
+	else if constexpr (std::same_as<T, unsigned long long>)
+		Element.SetAttribute(Name, static_cast<uint64_t>(Value));
 	else
 		Element.SetAttribute(Name, Value);
 }
@@ -200,7 +203,7 @@ public:
 
 	void Save(string_view const File)
 	{
-		const file_ptr XmlFile(_wfsopen(nt_path(File).c_str(), L"wb", _SH_DENYWR));
+		const auto XmlFile = os::fs::open_stream(File, true);
 		if (!XmlFile)
 			throw far_known_exception(far::format(L"Error opening file \"{}\": {}"sv, File, os::format_errno(errno)));
 
@@ -2682,9 +2685,16 @@ static string rename_bad_database(string_view const Name)
 		if (os::fs::move_file(Name, Dest))
 			return Dest;
 
+#ifdef _WIN32
 		const auto ErrorState = os::last_error();
 		if (ErrorState.Win32Error == ERROR_ALREADY_EXISTS)
 			continue;
+#else
+		const auto AlreadyExists = errno == EEXIST;
+		const auto ErrorState = os::last_error();
+		if (AlreadyExists)
+			continue;
+#endif
 
 		LOGWARNING(L"move_file({}): {}"sv, Name, ErrorState);
 		return {};
